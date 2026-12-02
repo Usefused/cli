@@ -259,6 +259,31 @@ func connectSetupTestHandler(t *testing.T, existing bool, writes *int, auths ...
 	}
 }
 
+// TestConnectReceiptPrintsBucketName ensures human-readable receipts display the bucket name rather than raw UUIDs.
+func TestConnectReceiptPrintsBucketName(t *testing.T) {
+	writes := 0
+	server := httptest.NewServer(connectSetupTestHandler(t, false, &writes))
+	defer server.Close()
+	t.Cleanup(configureBucketSecretTestGlobals(server.URL))
+	t.Setenv("CI", "false")
+	NoInput = true
+
+	command := newConnectCommand()
+	output := &bytes.Buffer{}
+	command.SetOut(output)
+	command.SetErr(output)
+	command.SetArgs([]string{"crm", "--bucket", "default", "providerKey=synthetic-token"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	// Human-readable output must show the bucket name and never print the raw UUID or token.
+	got := output.String()
+	want := "Saved: api_key authentication (providerKey) in bucket default.\n"
+	if got != want {
+		t.Fatalf("receipt = %q, want %q", got, want)
+	}
+}
+
 // connectMetadataTestHandler provides either a denied read or a configured method on the second page.
 func connectMetadataTestHandler(t *testing.T, denied bool, calls *int) http.HandlerFunc {
 	// Serve only synthetic fixture data while checking exact request scope.

@@ -222,6 +222,7 @@ func runBucketSDKs(cmd *cobra.Command, nameOrID string) error {
 	return nil
 }
 
+// bucketClientAndID resolves a bucket name or UUID to a canonical bucket ID without implicit creation.
 func bucketClientAndID(nameOrID string) (*cliapi.Client, string, error) {
 	client, err := getAPIClient()
 	if err != nil {
@@ -236,6 +237,18 @@ func bucketClientAndID(nameOrID string) (*cliapi.Client, string, error) {
 		return nil, "", err
 	}
 	return client, bucketID, nil
+}
+
+// bucketDisplayName preserves the caller's validated bucket name for receipts and falls back to the UUID when an ID was supplied.
+func bucketDisplayName(reference, bucketID string) string {
+	trimmed := strings.TrimSpace(reference)
+	// A validated non-UUID reference is already the bucket's human-readable name without requiring extra bucket.read queries.
+	if trimmed != "" {
+		if _, err := uuid.Parse(trimmed); err != nil {
+			return trimmed
+		}
+	}
+	return bucketID
 }
 
 func resolveExplicitBucketID(value string) (string, error) {

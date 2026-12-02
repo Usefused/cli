@@ -123,9 +123,10 @@ func runBucketEntry(cmd *cobra.Command, kind, action string, args []string, opti
 	if err != nil {
 		return err
 	}
+	bucketName := bucketDisplayName(options.bucket, bucketID)
 	switch action { // Only set collects values; get and remove operate on names alone.
 	case "set":
-		return setBucketEntries(cmd, client, bucketID, kind, args, options)
+		return setBucketEntries(cmd, client, bucketID, bucketName, kind, args, options)
 	case "get":
 		value, err := getBucketEntry(client, bucketID, kind, args[0])
 		// Retrieval errors must never print partial or synthetic values.
@@ -145,7 +146,7 @@ func runBucketEntry(cmd *cobra.Command, kind, action string, args []string, opti
 			return err
 		}
 		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "bucket_"+kind)
-		return writeBucketEntryReceipt(cmd, bucketID, kind, []string{args[0]}, "removed")
+		return writeBucketEntryReceipt(cmd, bucketID, bucketName, kind, []string{args[0]}, "removed")
 	}
 }
 
@@ -182,7 +183,7 @@ func collectBucketEntries(cmd *cobra.Command, kind string, args []string) ([]buc
 }
 
 // setBucketEntries writes validated entries in order and reports only names, never values.
-func setBucketEntries(cmd *cobra.Command, client *api.Client, bucketID, kind string, args []string, options bucketEntryOptions) error {
+func setBucketEntries(cmd *cobra.Command, client *api.Client, bucketID, bucketName, kind string, args []string, options bucketEntryOptions) error {
 	entries, err := collectBucketEntries(cmd, kind, args)
 	// Collecting and validating the batch must finish before any mutation.
 	if err != nil {
@@ -208,7 +209,7 @@ func setBucketEntries(cmd *cobra.Command, client *api.Client, bucketID, kind str
 		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "bucket_"+kind)
 		names = append(names, entry.name)
 	}
-	return writeBucketEntryReceipt(cmd, bucketID, kind, names, "saved")
+	return writeBucketEntryReceipt(cmd, bucketID, bucketName, kind, names, "saved")
 }
 
 // bucketEntryKey keeps certificates separate from environment values sharing the same public name.
@@ -342,12 +343,17 @@ func validateBucketCertificate(value string) error {
 }
 
 // writeBucketEntryReceipt keeps mutation output useful without retaining any supplied values.
-func writeBucketEntryReceipt(cmd *cobra.Command, bucketID, kind string, names []string, status string) error {
+func writeBucketEntryReceipt(cmd *cobra.Command, bucketID, bucketName, kind string, names []string, status string) error {
+	// Fall back to the canonical UUID only when no friendly bucket label is available.
+	displayBucket := strings.TrimSpace(bucketName)
+	if displayBucket == "" {
+		displayBucket = bucketID
+	}
 	// JSON receipts contain only public identities and confirmed mutation state.
 	if wantsJSON(cmd) {
-		return writeJSON(cmd, map[string]any{"bucket_id": bucketID, "kind": kind, "names": names, "status": status})
+		return writeJSON(cmd, map[string]any{"bucket_id": bucketID, "bucket_name": displayBucket, "kind": kind, "names": names, "status": status})
 	}
-	_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %d %s entry(s) in bucket %s.\n", status, len(names), kind, bucketID)
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %d %s entry(s) in bucket %s.\n", status, len(names), kind, displayBucket)
 	return err
 }
 

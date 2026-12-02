@@ -61,9 +61,10 @@ func runConnect(cmd *cobra.Command, service string, assignments []string, option
 		return err
 	}
 	auth := &selected.auth
+	bucketName := bucketDisplayName(options.bucket, bucketID)
 	// Unattended inspection without new values may reuse a complete method; explicit input requests replacement.
 	if connectUsesAutomation(cmd) && len(fields) == 0 && selected.status == "Configured" {
-		return writeConnectResult(cmd, bucketID, auth, "configured")
+		return writeConnectResult(cmd, bucketID, bucketName, auth, "configured")
 	}
 	input, err := connectCredentialInput(cmd, auth, fields)
 	// Invalid or cancelled collection cannot reach the atomic credential write.
@@ -75,7 +76,7 @@ func runConnect(cmd *cobra.Command, service string, assignments []string, option
 		return err
 	}
 	recordAppliedChange(cmd.Context(), cmd.CommandPath(), "secret")
-	return writeConnectResult(cmd, bucketID, auth, "saved")
+	return writeConnectResult(cmd, bucketID, bucketName, auth, "saved")
 }
 
 // connectServiceChoices resolves provider metadata and exact auth selectors before any credential lookup.
@@ -154,13 +155,24 @@ func connectAuthKeySuffixes(family string) []string {
 }
 
 // writeConnectResult reports only auth metadata, never the supplied credential or field values.
-func writeConnectResult(cmd *cobra.Command, bucketID string, auth *api.AuthConfig, status string) error {
-	result := map[string]string{"bucket_id": bucketID, "auth_type": canonicalSecretAuthType(auth), "auth_name": auth.Name, "status": status}
+func writeConnectResult(cmd *cobra.Command, bucketID, bucketName string, auth *api.AuthConfig, status string) error {
+	// Fall back to the canonical UUID only when no friendly bucket label is available.
+	displayBucket := strings.TrimSpace(bucketName)
+	if displayBucket == "" {
+		displayBucket = bucketID
+	}
+	result := map[string]string{
+		"bucket_id":   bucketID,
+		"bucket_name": displayBucket,
+		"auth_type":   canonicalSecretAuthType(auth),
+		"auth_name":   auth.Name,
+		"status":      status,
+	}
 	// Structured output is suitable for automation regardless of whether a write was necessary.
 	if wantsJSON(cmd) {
 		return writeJSON(cmd, result)
 	}
-	_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s authentication (%s) in bucket %s.\n", strings.ToUpper(status[:1])+status[1:], result["auth_type"], auth.Name, bucketID)
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s authentication (%s) in bucket %s.\n", strings.ToUpper(status[:1])+status[1:], result["auth_type"], auth.Name, displayBucket)
 	return err
 }
 
