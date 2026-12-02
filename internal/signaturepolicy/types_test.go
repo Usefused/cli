@@ -116,3 +116,19 @@ func TestAuthenticatedSignatureRoundTrip(t *testing.T) {
 	assertSemanticJSON(t, encoded, payload)
 	assertYAMLRoundTrip(t, config)
 }
+
+// TestStructuredHeaderV3RoundTrip preserves v3 header field extraction, source components, and per-webhook secret refs.
+func TestStructuredHeaderV3RoundTrip(t *testing.T) {
+	payload := []byte(`{"version":3,"rules":[{"name":"stripe_signed_event","kind":"event","predicates":[],"verification":{"kind":"signature","signature":{"secret_ref":"${webhook.secret}","signature":{"location":"header","name":"Stripe-Signature","field":{"key":"v1","separator":",","assignment":"="}},"components":[{"kind":"source","source":{"location":"header","name":"Stripe-Signature","field":{"key":"t","separator":",","assignment":"="}},"names":[]},{"kind":"raw_body","names":[]}],"timestamp":{"source":{"location":"header","name":"Stripe-Signature","field":{"key":"t","separator":",","assignment":"="}},"max_age_ms":300000,"max_future_ms":60000},"algorithm":"hmac_sha256","encoding":"hex","comparison":"constant_time","component_separator":"."}}}]}`)
+	var config signaturepolicy.Config
+	// Strict decoding must admit v3 field extraction and source-backed timestamps without dropping fields.
+	if err := json.Unmarshal(payload, &config); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSemanticJSON(t, encoded, payload)
+	assertYAMLRoundTrip(t, config)
+}

@@ -37,10 +37,18 @@ type Predicate struct {
 	Value    string            `json:"value,omitempty" yaml:"value,omitempty"`
 }
 
+// HeaderFieldExtraction describes unquoted, delimiter-separated key/value members in a composite header.
+type HeaderFieldExtraction struct {
+	Key        string `json:"key" yaml:"key"`
+	Separator  string `json:"separator" yaml:"separator"`
+	Assignment string `json:"assignment" yaml:"assignment"`
+}
+
 type ValueSource struct {
-	Location ValueLocation `json:"location" yaml:"location"`
-	Name     string        `json:"name,omitempty" yaml:"name,omitempty"`
-	Path     string        `json:"path,omitempty" yaml:"path,omitempty"`
+	Field    *HeaderFieldExtraction `json:"field,omitempty" yaml:"field,omitempty"`
+	Location ValueLocation          `json:"location" yaml:"location"`
+	Name     string                 `json:"name,omitempty" yaml:"name,omitempty"`
+	Path     string                 `json:"path,omitempty" yaml:"path,omitempty"`
 }
 
 type Verification struct {
@@ -65,6 +73,7 @@ type SignatureVerification struct {
 }
 
 type InputComponent struct {
+	Source    *ValueSource  `json:"source,omitempty" yaml:"source,omitempty"`
 	Value     string        `json:"value,omitempty" yaml:"value,omitempty"`
 	Kind      ComponentKind `json:"kind" yaml:"kind"`
 	Names     []string      `json:"names" yaml:"names"`
@@ -100,7 +109,8 @@ func (config *Config) UnmarshalJSON(payload []byte) error {
 
 // SignatureTimestamp transports the Engine-owned signed timestamp freshness policy.
 type SignatureTimestamp struct {
-	Header      string `json:"header" yaml:"header"`
-	MaxAgeMs    int64  `json:"max_age_ms" yaml:"max_age_ms"`
-	MaxFutureMs int64  `json:"max_future_ms" yaml:"max_future_ms"`
+	Source      *ValueSource `json:"source,omitempty" yaml:"source,omitempty"`
+	Header      string       `json:"header,omitempty" yaml:"header,omitempty"`
+	MaxAgeMs    int64        `json:"max_age_ms" yaml:"max_age_ms"`
+	MaxFutureMs int64        `json:"max_future_ms" yaml:"max_future_ms"`
 }
