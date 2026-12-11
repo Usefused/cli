@@ -208,6 +208,8 @@ type UnifiedAppReference struct {
 }
 
 type AppConfig struct {
+	// Agents adds registered communication targets alongside ordinary service operations.
+	Agents map[string]AgentReference `yaml:"agents,omitempty" json:"agents,omitempty"`
 	// UnifiedApps adds hosted capabilities without embedding source or credentials.
 	Bridges     map[string]BridgeReference     `yaml:"bridges,omitempty" json:"bridges,omitempty"`
 	UnifiedApps map[string]UnifiedAppReference `yaml:"unified_apps,omitempty" json:"unified_apps,omitempty"`

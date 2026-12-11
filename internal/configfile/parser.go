@@ -510,7 +510,11 @@ func validateAppConfig(cfg *AppConfig, kind ConfigKind) error {
 		return err
 	}
 	// Empty consumers cannot publish a runtime with no selected capabilities.
-	if len(cfg.Services) == 0 && len(cfg.UnifiedApps) == 0 && len(cfg.Bridges) == 0 {
+	// Whole-agent selections are validated independently from provider operations.
+	if err := validateAgentReferences(cfg, kind); err != nil {
+		return err
+	}
+	if len(cfg.Services) == 0 && len(cfg.UnifiedApps) == 0 && len(cfg.Bridges) == 0 && len(cfg.Agents) == 0 {
 		return fmt.Errorf("%s config requires at least one service", kind)
 	}
 	// Per-service validation owns webhook and selection invariants for both app kinds.
@@ -605,7 +609,7 @@ func validateUnifiedAppKindFields(cfg *AppConfig) error {
 	if err := validateExecutionDeliveryFields(cfg); err != nil {
 		return err
 	}
-	return validateExecutionOperationScope(cfg.Services, len(cfg.UnifiedApps)+len(cfg.Bridges))
+	return validateExecutionOperationScope(cfg.Services, len(cfg.UnifiedApps)+len(cfg.Bridges)+len(cfg.Agents))
 }
 
 // validateExecutionCodeSource admits either Engine-compiled source or a precompiled digest, never competing authorities.
