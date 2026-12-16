@@ -9,6 +9,7 @@ import (
 )
 
 // TestSDKPlanOwnerTeamFlagUsesPlanMetadataContract verifies that SDK plan owner team flag uses plan metadata contract.
+// Team metadata must reach planning alongside a valid service binding.
 func TestSDKPlanOwnerTeamFlagUsesPlanMetadataContract(t *testing.T) {
 	sdkPlanOwnerTeam = ""
 	t.Cleanup(func() {
@@ -20,6 +21,7 @@ func TestSDKPlanOwnerTeamFlagUsesPlanMetadataContract(t *testing.T) {
 	path := writeSprintConfig(t, dir, "owner.yaml", `
 apiVersion: fused/v1
 kind: sdk
+bucket: default
 name: owner-test
 version: "1.0.0"
 language: typescript

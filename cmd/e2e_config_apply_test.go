@@ -10,11 +10,13 @@ import (
 )
 
 // TestE2ESDKPlanAndApplyWithDownload covers plan, prompt apply, Engine-owned generation polling, and package extraction.
+// Use a publishable provider scope throughout plan, apply and download.
 func TestE2ESDKPlanAndApplyWithDownload(t *testing.T) {
 	dir := t.TempDir()
 	path := writeSprintConfig(t, dir, "sdks/my-sdk.yaml", `
 apiVersion: fused/v1
 kind: sdk
+bucket: default
 name: my-sdk
 version: "1.0.0"
 language: typescript

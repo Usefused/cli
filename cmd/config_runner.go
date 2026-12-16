@@ -303,6 +303,11 @@ func planConfigWithRemediation(client *api.Client, cfg *configfile.ParsedConfig,
 // planOneConfig preserves each kind's Engine response, including app
 // credential readiness, without performing any mutation itself.
 func planOneConfig(client *api.Client, cfg *configfile.ParsedConfig, engineURL, ownerTeamSlug string) (plannedConfig, error) {
+	// Drafts may be incomplete locally. Publishing selected services always needs a provider bucket.
+	if app := readinessAppConfig(cfg); app != nil && len(app.Services) > 0 && strings.TrimSpace(app.Bucket) == "" {
+		return plannedConfig{}, fmt.Errorf("%s config requires a bucket when services are selected", cfg.Kind)
+	}
+	// Agent-only plans use the ordinary transport without inventing a default credential binding.
 	switch cfg.Kind {
 	case configfile.KindWorkspace:
 		raw, _ := json.Marshal(cfg.Workspace)

@@ -158,11 +158,13 @@ services:
 }
 
 // TestSDKPlanPreservesAppAuthReference proves generated apps use the same exact JSON reference transport as MCP.
+// A service-bearing plan must retain its explicit auth reference within the selected bucket.
 func TestSDKPlanPreservesAppAuthReference(t *testing.T) {
 	dir := t.TempDir()
 	path := writeSprintConfig(t, dir, "sdk.yaml", `
 apiVersion: fused/v1
 kind: sdk
+bucket: default
 name: github-client
 version: 1.0.0
 language: typescript
@@ -260,6 +262,7 @@ buckets:
 }
 
 // TestAggregatePlanOrdersWorkspaceBeforeSDK verifies that aggregate plan orders workspace before SDK.
+// A valid service plan lets the test isolate planning order.
 func TestAggregatePlanOrdersWorkspaceBeforeSDK(t *testing.T) {
 	dir := t.TempDir()
 	writeSprintConfig(t, dir, ".fused/workspace.yaml", `
@@ -273,6 +276,7 @@ services:
 	writeSprintConfig(t, dir, ".fused/sdks/security.yaml", `
 apiVersion: fused/v1
 kind: sdk
+bucket: default
 name: security
 version: "1.0.0"
 language: typescript
@@ -302,11 +306,13 @@ services:
 }
 
 // TestSDKPlanPrintsNotificationsFromPlanResponse verifies that SDK plan prints notifications from plan response.
+// Exercise notifications after the service draft passes credential routing validation.
 func TestSDKPlanPrintsNotificationsFromPlanResponse(t *testing.T) {
 	dir := t.TempDir()
 	path := writeSprintConfig(t, dir, "security.yaml", `
 apiVersion: fused/v1
 kind: sdk
+bucket: default
 name: security
 version: "1.0.0"
 language: typescript
@@ -421,11 +427,13 @@ services:
 }
 
 // TestSDKPlanResolvesFusedSDKShortcutAndPrintsConfigPath verifies that SDK plan resolves fused SDK shortcut and prints config path.
+// Both candidate files are service-bearing drafts so only path selection distinguishes them.
 func TestSDKPlanResolvesFusedSDKShortcutAndPrintsConfigPath(t *testing.T) {
 	dir := t.TempDir()
 	writeSprintConfig(t, dir, ".fused/sdks/security.yaml", `
 apiVersion: fused/v1
 kind: sdk
+bucket: default
 name: security
 version: "1.0.0"
 language: typescript
@@ -436,6 +444,7 @@ services:
 	writeSprintConfig(t, dir, ".fused/sdks/other.yaml", `
 apiVersion: fused/v1
 kind: sdk
+bucket: default
 name: other
 version: "1.0.0"
 language: typescript
