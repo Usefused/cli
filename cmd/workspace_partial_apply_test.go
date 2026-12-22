@@ -55,3 +55,33 @@ func TestWorkspacePartialApplyReportsFailureAndResumesSamePlan(t *testing.T) {
 		t.Fatalf("resume failed: %q %v calls=%d", output, result, calls)
 	}
 }
+
+// TestWorkspacePartialRegistryFailure keeps rejected writes and uncertain dispatches distinguishable without rendering upstream prose.
+func TestWorkspacePartialRegistryFailure(t *testing.T) {
+	for _, tc := range []struct{ status, code, reason, recovery string }{
+		{"running", "needs_reconciliation", "registry_timeout", "verify the reviewed Registry changes"},
+		{"failed", "visibility_rejected", "registry_http_403", "run workspace plan again"},
+	} {
+		// Exercise the same CLI path with both kinds of durable Registry receipts.
+		t.Run(tc.status, func(t *testing.T) {
+			// Attach an unsafe message to ensure only the trusted token fields reach the terminal.
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"status":"partially_applied","plan_id":"plan-1","services":[{"key":"registry","status":"` + tc.status + `","error_code":"` + tc.code + `"}],"error":{"message":"private-body","request_id":"engine/example-123","phase":"set_service_version_private","details":{"reason":"` + tc.reason + `","service_id":"daec241e-b042-43c1-abd4-ddf7e3543a93","service_version_id":"14d305bf-924d-4dc5-b963-faa35262e04b"}}}`))
+			}))
+			defer server.Close()
+			client := api.NewClient(server.URL, "test-key")
+			var err error
+			// Capture the command's real output as well as its non-success exit path.
+			output := captureStdout(t, func() {
+				err = applyWorkspaceConfig(client, &configfile.ParsedConfig{ConfigKey: "workspace"}, planReceipt{PlanID: "plan-1", SourceHash: "reviewed"}, &workspaceApplyPayload{})
+			})
+			// Operators need the target, cause and appropriate next step without any raw failure body.
+			if err == nil || !strings.Contains(err.Error(), tc.recovery) ||
+				!strings.Contains(output, "engine/example-123") || !strings.Contains(output, tc.reason) ||
+				!strings.Contains(output, "set_service_version_private") || !strings.Contains(output, "14d305bf-924d-4dc5-b963-faa35262e04b") || strings.Contains(output+err.Error(), "private-body") {
+				t.Fatalf("unexpected recovery output %q err=%v", output, err)
+			}
+		})
+	}
+}

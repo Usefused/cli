@@ -2089,7 +2089,24 @@ type WorkspaceApplyServiceResult struct {
 	ErrorCode string `json:"error_code,omitempty"`
 }
 
+// WorkspaceApplyFailure retains only diagnostic identifiers and excludes arbitrary upstream messages.
+type WorkspaceApplyFailure struct {
+	Phase     string `json:"phase"`
+	RequestID string `json:"request_id"`
+	Details   struct {
+		Reason           string `json:"reason"`
+		ServiceID        string `json:"service_id"`
+		ServiceVersionID string `json:"service_version_id"`
+	} `json:"details"`
+}
+
+// DiagnosticTokens filters remote values before printing, including the slash in Engine-generated request IDs.
+func (f *WorkspaceApplyFailure) DiagnosticTokens() (phase, reason, requestID string) {
+	return safeErrorMetadataToken(f.Phase), safeErrorMetadataToken(f.Details.Reason), safeErrorMetadataToken(f.RequestID)
+}
+
 type ConfigApplyResponse struct {
+	Error    *WorkspaceApplyFailure        `json:"error,omitempty"`
 	Services []WorkspaceApplyServiceResult `json:"services,omitempty"`
 	Status   string                        `json:"status"`
 	PlanID   string                        `json:"plan_id"`

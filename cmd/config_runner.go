@@ -1099,7 +1099,7 @@ func printAppliedWebhookRegistrations(baseURL, label string, registrations []api
 	}
 }
 
-// applyWorkspaceConfig sends profile bindings and generic named secrets out-of-band, never provider credentials.
+// applyWorkspaceConfig sends apply-only materials out of band and distinguishes partial receipts from completed applies.
 func applyWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt, payload *workspaceApplyPayload) error {
 	// A missing prepared payload is a local invariant failure, so it must not be
 	// presented as an Engine rejection with remote recovery metadata.
@@ -1118,6 +1118,8 @@ func applyWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, rece
 	}
 	// The Engine owns per-service completion; a decoded HTTP result is not itself proof of full success.
 	if resp.Status == "partially_applied" {
+		// Local rollbacks can resume with the current receipt unless the Registry step needs intervention.
+		recovery := "rerun workspace apply with the same receipt to resume"
 		for _, service := range resp.Services {
 			fmt.Printf("  %s: %s", safeWorkspaceRecoveryValue(service.Key), safeWorkspaceOutcomeToken(service.Status, "unknown"))
 			// Recovery codes distinguish a retryable local failure from an uncertain external write.
@@ -1125,8 +1127,32 @@ func applyWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, rece
 				fmt.Printf(" (%s)", safeWorkspaceOutcomeToken(service.ErrorCode, "unknown"))
 			}
 			fmt.Println()
+			// A rejected visibility change can be replanned, while an ambiguous dispatch needs verification first.
+			if service.Key == "registry" && service.Status == "failed" && service.ErrorCode == "visibility_rejected" {
+				recovery = "correct the Registry rejection and run workspace plan again"
+			} else if service.Key == "registry" && service.Status == "running" {
+				// Old Engines also report this state, so avoid promising an automatic retry.
+				recovery = "verify the reviewed Registry changes before resuming with the same receipt"
+			}
 		}
-		return fmt.Errorf("workspace partially applied (plan %s); rerun workspace apply with the same receipt to resume; uncertain Registry actions require reconciliation", receipt.PlanID)
+		// Display bounded machine fields only, never upstream error prose or a response body.
+		if failure := resp.Error; failure != nil && failure.Phase != "" {
+			phase, reason, requestID := failure.DiagnosticTokens()
+			fmt.Printf("  Registry action %s failed (%s)\n", safeWorkspaceOutcomeToken(phase, "unknown"), safeWorkspaceOutcomeToken(reason, "unknown"))
+			// Link the partial response to its audit entry when the Engine supplies a safe identifier.
+			if requestID != "" {
+				fmt.Printf("  Request %s\n", requestID)
+			}
+			// UUIDs identify the exact reviewed service even in a large batch.
+			if failure.Details.ServiceID != "" {
+				fmt.Printf("  Service %s\n", safeWorkspaceServiceID(failure.Details.ServiceID))
+			}
+			// A version-specific failure has its own immutable identity.
+			if failure.Details.ServiceVersionID != "" {
+				fmt.Printf("  Version %s\n", safeWorkspaceServiceID(failure.Details.ServiceVersionID))
+			}
+		}
+		return fmt.Errorf("workspace partially applied (plan %s). %s", receipt.PlanID, recovery)
 	}
 	// Unknown success shapes must not be mistaken for a completed plan.
 	if resp.Status != "applied" {
