@@ -2,8 +2,10 @@ package cmd
 
 import (
 	"fmt"
-	"github.com/google/uuid"
+	"strings"
 	"text/tabwriter"
+
+	"github.com/google/uuid"
 
 	cliapi "github.com/Usefused/cli/internal/api"
 	"github.com/spf13/cobra"
@@ -60,9 +62,12 @@ func runWebhookList(cmd *cobra.Command) error {
 		return writeJSON(cmd, page)
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 8, 2, ' ', 0)
-	fmt.Fprintln(w, "SERVICE\tLABEL\tURL\tDELIVERY\tSIGNATURE\tCREATED_AT")
+	fmt.Fprintln(w, "SERVICE\tLABEL\tURL\tDELIVERY\tSIGNATURE\tLIFECYCLE\tCREATED_AT")
 	for _, webhook := range page.Items {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", webhook.ServiceRef, webhook.Label, webhook.CallbackURL, webhook.DeliveryMode, webhook.Signature, webhook.CreatedAt)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			webhook.ServiceRef, webhook.Label, webhook.CallbackURL, webhook.DeliveryMode,
+			webhook.Signature, formatWebhookLifecycle(webhook), webhook.CreatedAt,
+		)
 	}
 	// A failed output stream cannot be reported as a successfully printed page.
 	if err := w.Flush(); err != nil {
@@ -70,6 +75,33 @@ func runWebhookList(cmd *cobra.Command) error {
 	}
 	printWebhookPageSummary(cmd, page, webhookListFlags.Offset)
 	return nil
+}
+
+// formatWebhookLifecycle renders the non-secret lifecycle mode and subscription health summary for table output.
+func formatWebhookLifecycle(webhook cliapi.WorkspaceWebhookListing) string {
+	// Managed webhooks report their active count plus any non-zero pending or failing counts.
+	if webhook.LifecycleMode == "managed" {
+		if webhook.Subscriptions == nil {
+			return "managed"
+		}
+		summary := webhook.Subscriptions
+		parts := []string{fmt.Sprintf("%d active", summary.Active)}
+		// Surface pending registrations when initial setup or backfill is still in progress.
+		if summary.Pending > 0 {
+			parts = append(parts, fmt.Sprintf("%d pending", summary.Pending))
+		}
+		// Surface failing subscriptions (renew_failed + reconnect_required) so operators spot issues immediately.
+		failing := summary.RenewFailed + summary.ReconnectRequired
+		if failing > 0 {
+			parts = append(parts, fmt.Sprintf("%d failing", failing))
+		}
+		return fmt.Sprintf("managed (%s)", strings.Join(parts, ", "))
+	}
+	// Relay registrations display their relay mode explicitly.
+	if webhook.LifecycleMode == "relay" {
+		return "relay"
+	}
+	return "manual"
 }
 
 // printWebhookPageSummary uses returned row counts so final, empty, and out-of-range pages remain truthful.

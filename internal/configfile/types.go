@@ -5,6 +5,7 @@ import (
 	"github.com/Usefused/cli/internal/ratelimitpolicy"
 	"github.com/Usefused/cli/internal/retrypolicy"
 	"github.com/Usefused/cli/internal/signaturepolicy"
+	"github.com/Usefused/cli/internal/webhooklifecycle"
 )
 
 // ConfigKind defines the type of Fused config file.
@@ -139,12 +140,13 @@ type ExecutionPolicy struct {
 // and where to find the signature. It intentionally has no secret field --
 // see ExecutionPolicy.IncomingWebhookConfig's doc comment.
 type WebhookVerify struct {
-	AuthType            string                  `yaml:"auth_type,omitempty" json:"auth_type,omitempty"`
-	AuthLocation        string                  `yaml:"auth_location,omitempty" json:"auth_location,omitempty"`
-	AuthKeyName         string                  `yaml:"auth_key_name,omitempty" json:"auth_key_name,omitempty"`
-	SignatureHeader     string                  `yaml:"signature_header,omitempty" json:"signature_header,omitempty"`
-	VerificationHeaders []string                `yaml:"verification_headers,omitempty" json:"verification_headers,omitempty"`
-	SignaturePolicy     *signaturepolicy.Config `yaml:"signature_policy,omitempty" json:"signature_policy,omitempty"`
+	AuthType            string                   `yaml:"auth_type,omitempty" json:"auth_type,omitempty"`
+	AuthLocation        string                   `yaml:"auth_location,omitempty" json:"auth_location,omitempty"`
+	AuthKeyName         string                   `yaml:"auth_key_name,omitempty" json:"auth_key_name,omitempty"`
+	SignatureHeader     string                   `yaml:"signature_header,omitempty" json:"signature_header,omitempty"`
+	VerificationHeaders []string                 `yaml:"verification_headers,omitempty" json:"verification_headers,omitempty"`
+	SignaturePolicy     *signaturepolicy.Config  `yaml:"signature_policy,omitempty" json:"signature_policy,omitempty"`
+	Lifecycle           *webhooklifecycle.Config `yaml:"lifecycle,omitempty" json:"lifecycle,omitempty"`
 }
 
 // PaginationConfig is an alias so workspace files and Registry projections
@@ -180,13 +182,29 @@ type WebhookConfig struct {
 	Services        map[string]WebhookService `yaml:"services" json:"services"`
 }
 
+// WebhookManagedAuth selects the pinned service auth scheme used by Engine
+// when invoking remote webhook lifecycle hooks (register, renew, unregister, hydrate).
+type WebhookManagedAuth struct {
+	Type string `yaml:"type" json:"type"`
+	Name string `yaml:"name,omitempty" json:"name,omitempty"`
+}
+
+// WebhookManagedConfig opts a kind: webhook service into Engine-managed remote
+// webhook registration, expiry renewal, teardown, and optional change hydration.
+type WebhookManagedConfig struct {
+	Bucket string              `yaml:"bucket" json:"bucket"`
+	Auth   *WebhookManagedAuth `yaml:"auth,omitempty" json:"auth,omitempty"`
+	Events []string            `yaml:"events,omitempty" json:"events,omitempty"`
+	Params map[string]any      `yaml:"params,omitempty" json:"params,omitempty"`
+}
+
 // WebhookService is one service's registration within a kind:
-// webhook config -- just the signing secret reference, since the config's
-// own Name (not a per-service label) is the registration's
-// identity now.
+// webhook config -- just the signing secret reference, relay policy, or managed
+// lifecycle configuration, since the config's own Name is the registration identity.
 type WebhookService struct {
-	Relay  *WebhookRelay `yaml:"relay,omitempty" json:"relay,omitempty"`
-	Secret string        `yaml:"secret,omitempty" json:"secret,omitempty"`
+	Relay   *WebhookRelay         `yaml:"relay,omitempty" json:"relay,omitempty"`
+	Secret  string                `yaml:"secret,omitempty" json:"secret,omitempty"`
+	Managed *WebhookManagedConfig `yaml:"managed,omitempty" json:"managed,omitempty"`
 }
 
 // WorkspaceDeprecationDirective keeps deprecation as explicit config intent,

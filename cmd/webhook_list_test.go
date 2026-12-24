@@ -36,3 +36,38 @@ func TestWebhookListSearchUsesOneEnginePage(t *testing.T) {
 		t.Fatalf("output=%s calls=%d error=%v", output, calls, err)
 	}
 }
+
+// TestWebhookListTableDisplaysLifecycleColumn verifies the LIFECYCLE column renders managed
+// subscription counts alongside manual and relay registrations without exposing secrets.
+func TestWebhookListTableDisplaysLifecycleColumn(t *testing.T) {
+	previousFlags, previousQuery, previousService := webhookListFlags, webhookListQuery, webhookListServiceID
+	// Reset and restore package-level command flags so prior Cobra runs do not leak --service or --json state.
+	webhookListFlags, webhookListQuery, webhookListServiceID = listFlags{}, "", ""
+	t.Cleanup(func() {
+		webhookListFlags, webhookListQuery, webhookListServiceID = previousFlags, previousQuery, previousService
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := decodeTestGraphQLBody(t, r)
+		// Ensure the CLI requests lifecycle_mode and non-secret subscriptions summary fields.
+		if !strings.Contains(body.Query, "lifecycle_mode") || !strings.Contains(body.Query, "subscriptions") {
+			t.Errorf("expected lifecycle_mode and subscriptions in query: %s", body.Query)
+		}
+		_, _ = w.Write([]byte(`{"data":{"workspaceWebhookPage":{"total":3,"items":[
+			{"service_ref":"@fused-team/googledrive","label":"drive-watch","callback_url":"https://public.example/webhook/a","delivery_mode":"direct","signature":"none","lifecycle_mode":"managed","subscriptions":{"active":3,"pending":0,"renew_failed":0,"reconnect_required":0},"created_at":"2026-12-24T00:00:00Z"},
+			{"service_ref":"@fused-team/msgraph","label":"graph-watch","callback_url":"https://public.example/webhook/b","delivery_mode":"direct","signature":"none","lifecycle_mode":"managed","subscriptions":{"active":2,"pending":1,"renew_failed":1,"reconnect_required":1},"created_at":"2026-12-24T00:00:00Z"},
+			{"service_ref":"@fused-team/github","label":"manual-hook","callback_url":"https://public.example/webhook/c","delivery_mode":"direct","signature":"set","lifecycle_mode":"manual","created_at":"2026-12-24T00:00:00Z"}
+		]}}}`))
+	}))
+	defer server.Close()
+	output := runCommandInDirOutput(t, t.TempDir(), server.URL, []string{"webhook", "list", "--json=false", "--service=", "--search="})
+	for _, want := range []string{
+		"LIFECYCLE",
+		"managed (3 active)",
+		"managed (2 active, 1 pending, 2 failing)",
+		"manual",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("expected %q in webhook list output:\n%s", want, output)
+		}
+	}
+}

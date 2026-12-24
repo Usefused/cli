@@ -40,6 +40,8 @@ checksum:
   name_template: 'checksums.txt'
 
 release:
+  # Mark pre-release semver tags (for example v0.50.0-alpha.1) as GitHub Pre-releases instead of Latest.
+  prerelease: auto
   # A retried workflow may encounter assets from a partial publish; replace only matching names before re-uploading.
   replace_existing_artifacts: true
 

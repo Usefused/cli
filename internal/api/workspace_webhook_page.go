@@ -5,14 +5,28 @@ import (
 	"strings"
 )
 
+// WebhookSubscriptionSummary holds non-secret health counts for one managed webhook registration.
+type WebhookSubscriptionSummary struct {
+	Active            int    `json:"active"`
+	Pending           int    `json:"pending"`
+	Rotating          int    `json:"rotating"`
+	RenewFailed       int    `json:"renew_failed"`
+	ReconnectRequired int    `json:"reconnect_required"`
+	Draining          int    `json:"draining"`
+	NextRenewAt       string `json:"next_renew_at,omitempty"`
+	LastErrorCode     string `json:"last_error_code,omitempty"`
+}
+
 // WorkspaceWebhookListing contains Engine-projected discovery metadata, never signing credentials.
 type WorkspaceWebhookListing struct {
 	WorkspaceWebhook
-	ServiceID    string `json:"service_id"`
-	ServiceName  string `json:"service_name"`
-	ServiceRef   string `json:"service_ref"`
-	CallbackURL  string `json:"callback_url"`
-	DeliveryMode string `json:"delivery_mode"`
+	ServiceID     string                      `json:"service_id"`
+	ServiceName   string                      `json:"service_name"`
+	ServiceRef    string                      `json:"service_ref"`
+	CallbackURL   string                      `json:"callback_url"`
+	DeliveryMode  string                      `json:"delivery_mode"`
+	LifecycleMode string                      `json:"lifecycle_mode,omitempty"`
+	Subscriptions *WebhookSubscriptionSummary `json:"subscriptions,omitempty"`
 }
 
 type WorkspaceWebhookPage struct {
@@ -29,7 +43,10 @@ func (c *Client) ListWorkspaceWebhookPage(serviceID, search string, opts PageOpt
 	query := `query WorkspaceWebhookPage($limit: Int, $offset: Int, $serviceId: String, $search: String) {
 		workspaceWebhookPage(limit: $limit, offset: $offset, service_id: $serviceId, search: $search) {
 			total
-			items { service_id service_name service_ref label slug callback_url delivery_mode signature created_at }
+			items {
+				service_id service_name service_ref label slug callback_url delivery_mode signature lifecycle_mode created_at
+				subscriptions { active pending rotating renew_failed reconnect_required draining next_renew_at last_error_code }
+			}
 		}
 	}`
 	variables := pageVars(opts)

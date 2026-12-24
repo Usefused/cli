@@ -446,23 +446,61 @@ func validateConfig(parsed *ParsedConfig) error {
 	return nil
 }
 
-// validateWebhookConfig applies the same secret-ref grammar check
-// validateWorkspaceRuntimeConfig already uses for the (now deprecated)
-// RuntimeConfig.Webhooks path -- kind: webhook's Secret field is the exact
-// same "${bucket.<name>.secret.<key>}" reference, just relocated.
+// validateWebhookConfig validates kind: webhook structure, secret-ref grammar,
+// and managed lifecycle options before hashing or sending the config to Engine.
 func validateWebhookConfig(cfg *WebhookConfig) error {
+	// Every kind: webhook bundle needs a non-empty registration identity name.
 	if strings.TrimSpace(cfg.Name) == "" {
 		return fmt.Errorf("webhook config requires a name")
 	}
+	// Empty webhook bundles cannot produce any registrations.
 	if len(cfg.Services) == 0 {
 		return fmt.Errorf("webhook config %q requires at least one service", cfg.Name)
 	}
 	for svcName, svc := range cfg.Services {
+		// Validate managed lifecycle structure and mutual exclusion with relay before checking secrets.
+		if err := validateWebhookServiceManaged(cfg.Name, svcName, svc); err != nil {
+			return err
+		}
+		// Secret is optional for unsigned providers, relay sources, and managed webhooks.
 		if strings.TrimSpace(svc.Secret) == "" {
 			continue
 		}
 		if !isBucketSecretRef(svc.Secret) {
 			return fmt.Errorf(`webhook config %q service %q secret must be "${bucket.<name>.secret.<key>}" or "${bucket.secret.<key>}"`, cfg.Name, svcName)
+		}
+	}
+	return nil
+}
+
+// validateWebhookServiceManaged enforces structural invariants on services.<slug>.managed in CLI config files.
+func validateWebhookServiceManaged(configName, svcName string, svc WebhookService) error {
+	// Non-managed webhook services retain their existing manual or relay behavior.
+	if svc.Managed == nil {
+		return nil
+	}
+	// Relay sources already own remote registration through a broker, so managed and relay are mutually exclusive.
+	if svc.Relay != nil {
+		return fmt.Errorf("webhook config %q service %q cannot set both managed and relay", configName, svcName)
+	}
+	// Managed webhooks require an explicit bucket to source provider or OAuth credentials.
+	if strings.TrimSpace(svc.Managed.Bucket) == "" {
+		return fmt.Errorf("webhook config %q service %q managed.bucket is required", configName, svcName)
+	}
+	// An explicit managed.auth block must declare an auth type.
+	if svc.Managed.Auth != nil && strings.TrimSpace(svc.Managed.Auth.Type) == "" {
+		return fmt.Errorf("webhook config %q service %q managed.auth.type is required", configName, svcName)
+	}
+	// Reject blank event entries so provider subscription filters stay clean.
+	for _, event := range svc.Managed.Events {
+		if strings.TrimSpace(event) == "" {
+			return fmt.Errorf("webhook config %q service %q managed.events cannot contain empty values", configName, svcName)
+		}
+	}
+	// Reject blank parameter keys before Engine validates them against the service contract.
+	for key := range svc.Managed.Params {
+		if strings.TrimSpace(key) == "" {
+			return fmt.Errorf("webhook config %q service %q managed.params cannot contain an empty key", configName, svcName)
 		}
 	}
 	return nil
