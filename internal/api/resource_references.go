@@ -48,6 +48,17 @@ type AppRequiredAuth struct {
 	BasicPasswordMode string `json:"basic_password_mode"`
 }
 
+// AppSDKArtifact mirrors Engine's GraphQL sdk_artifacts projection for multi-language builds.
+type AppSDKArtifact struct {
+	Language         string `json:"language"`
+	Status           string `json:"status"`
+	GeneratorVersion string `json:"generator_version,omitempty"`
+	ChecksumSHA256   string `json:"checksum_sha256,omitempty"`
+	SizeBytes        int64  `json:"size_bytes,omitempty"`
+	FailureCode      string `json:"failure_code,omitempty"`
+	ReadyAt          string `json:"ready_at,omitempty"`
+}
+
 type AppSummary struct {
 	AppFamilyID           string            `json:"app_family_id"`
 	AppID                 string            `json:"app_id"`
@@ -61,6 +72,7 @@ type AppSummary struct {
 	GeneratorVersion      string            `json:"generator_version"`
 	GenerationStatus      string            `json:"generation_status,omitempty"`
 	GenerationJobID       string            `json:"generation_job_id,omitempty"`
+	SDKArtifacts          []AppSDKArtifact  `json:"sdk_artifacts,omitempty"`
 	Readme                string            `json:"readme"`
 	Selections            []AppSelection    `json:"selections"`
 	PlannedDeactivationAt string            `json:"planned_deactivation_at"`
@@ -108,6 +120,7 @@ const appSummaryFields = `
 	target_language generator_version readme planned_deactivation_at
 	default_transport stable stable_version_id
 	transport_urls { streamable_http sse versioned_streamable_http versioned_sse }
+	sdk_artifacts { language status generator_version checksum_sha256 size_bytes failure_code ready_at }
 	selections {
 		service_id service_version_id schema_version
 		endpoint_ids operation_names webhook_ids webhook_names

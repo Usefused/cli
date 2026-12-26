@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -48,6 +49,7 @@ type unifiedApplyOutput struct {
 	ExecutionToken   string                `json:"execution_token,omitempty"`
 	HostedMCP        bool                  `json:"hosted_mcp,omitempty"`
 	MCPTransportURLs *api.MCPTransportURLs `json:"mcp_transport_urls,omitempty"`
+	SDKArtifacts     []api.AppSDKArtifact  `json:"sdk_artifacts,omitempty"`
 }
 
 // applyExecutionVersion retains deployment UUIDs while advertising the named family execution URL.
@@ -59,7 +61,7 @@ func applyExecutionVersion(client *api.Client, cfg *configfile.ParsedConfig, rec
 		return unifiedApplyOutput{}, fmt.Errorf("failed to apply Unified App %s: %w", name, err)
 	}
 	result := unifiedApplyOutput{ConfigKey: cfg.ConfigKey, PlanID: resp.PlanID, Status: resp.Status,
-		AppFamilyID: resp.AppFamilyID, AppID: resp.AppID, ExecutionURL: unifiedAppExecutionURL(client.BaseURL, resp.AppFamilyID, name), ExecutionToken: resp.ExecutionToken, HostedMCP: resp.HostedMCP}
+		AppFamilyID: resp.AppFamilyID, AppID: resp.AppID, ExecutionURL: unifiedAppExecutionURL(client.BaseURL, resp.AppFamilyID, name), ExecutionToken: resp.ExecutionToken, HostedMCP: resp.HostedMCP, SDKArtifacts: resp.SDKArtifacts}
 	// The optional transport shares this exact App version and family token.
 	if resp.HostedMCP {
 		result.MCPTransportURLs = &resp.MCPTransportURLs
@@ -97,14 +99,23 @@ func applyPreparedExecution(client *api.Client, cfg *configfile.ParsedConfig, re
 	if err != nil {
 		return err
 	}
+	printUnifiedApplyResult(os.Stdout, cfg, result)
+	return nil
+}
+
+// printUnifiedApplyResult writes human-readable Unified App apply metadata including per-language SDK artifacts.
+func printUnifiedApplyResult(out io.Writer, cfg *configfile.ParsedConfig, result unifiedApplyOutput) {
 	name, version := unifiedAppIdentity(cfg)
-	fmt.Printf("Applied Unified App %s (version %s).\n", name, version)
-	fmt.Printf("  App ID: %s\n  Execution URL: %s\n", result.AppFamilyID, result.ExecutionURL)
+	fmt.Fprintf(out, "Applied Unified App %s (version %s).\n", name, version)
+	fmt.Fprintf(out, "  App ID: %s\n  Execution URL: %s\n", result.AppFamilyID, result.ExecutionURL)
 	// Plaintext tokens cannot be recovered from Engine after this response.
 	if result.ExecutionToken != "" {
-		fmt.Printf("  Execution token (shown once): %s\n", result.ExecutionToken)
+		fmt.Fprintf(out, "  Execution token (shown once): %s\n", result.ExecutionToken)
 	}
-	return nil
+	// Surface per-language build statuses when Engine reports SDK artifacts during apply.
+	if len(result.SDKArtifacts) > 0 {
+		printAppSDKArtifacts(out, result.SDKArtifacts)
+	}
 }
 
 // applyUnifiedAppConfigsJSON keeps structured deployment output independent of SDK package fields.

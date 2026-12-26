@@ -31,6 +31,7 @@ var (
 	sdkInvokeEnvironment    string
 	sdkInvokeIdempotencyKey string
 	sdkInvokeSelector       string
+	sdkInvokeMaxPages       int
 )
 
 var sdkInvokeCmd = &cobra.Command{
@@ -55,12 +56,18 @@ type sdkInvokeSelectorValue struct {
 	ResourceID  string `json:"resource_id,omitempty"`
 }
 
+// sdkInvokePaginationValue encodes caller-bounded pagination controls for Engine REST execution.
+type sdkInvokePaginationValue struct {
+	MaxPages int `json:"max_pages"`
+}
+
 type sdkInvokeRequest struct {
-	ExpectedAppID string                  `json:"expected_app_id,omitempty"`
-	BucketID      string                  `json:"bucket_id,omitempty"`
-	Operation     string                  `json:"operation"`
-	Input         json.RawMessage         `json:"input"`
-	Selector      *sdkInvokeSelectorValue `json:"selector,omitempty"`
+	ExpectedAppID string                    `json:"expected_app_id,omitempty"`
+	BucketID      string                    `json:"bucket_id,omitempty"`
+	Operation     string                    `json:"operation"`
+	Input         json.RawMessage           `json:"input"`
+	Selector      *sdkInvokeSelectorValue   `json:"selector,omitempty"`
+	Pagination    *sdkInvokePaginationValue `json:"pagination,omitempty"`
 }
 
 type preparedSDKInvocation struct {
@@ -234,6 +241,7 @@ func init() {
 	sdkInvokeCmd.Flags().StringVar(&sdkInvokeEnvironment, "environment", "", "Physical operation environment selector")
 	sdkInvokeCmd.Flags().StringVar(&sdkInvokeIdempotencyKey, "idempotency-key", "", "Stable logical-request idempotency key (generated when omitted)")
 	sdkInvokeCmd.Flags().StringVar(&sdkInvokeSelector, "selector", "", "Physical execution selector as a strict JSON object or @file")
+	sdkInvokeCmd.Flags().IntVar(&sdkInvokeMaxPages, "max-pages", 0, "Maximum pages to fetch for paginated native operations")
 }
 
 // runSDKInvoke performs one measured physical REST execution and renders its response.
@@ -261,7 +269,7 @@ func runSDKInvoke(cmd *cobra.Command, target sdkDownloadTarget, operation string
 
 // prepareSDKInvocation resolves exact app identity separately from the execution-token REST request.
 func prepareSDKInvocation(cmd *cobra.Command, target sdkDownloadTarget, operation string) (preparedSDKInvocation, error) {
-	request, err := buildSDKInvokeRequest(operation, cmd.InOrStdin())
+	request, err := buildSDKInvokeRequestForCommand(cmd, operation)
 	if err != nil {
 		return preparedSDKInvocation{}, err
 	}
@@ -287,21 +295,55 @@ func prepareSDKInvocation(cmd *cobra.Command, target sdkDownloadTarget, operatio
 	}, nil
 }
 
-// buildSDKInvokeRequest admits the physical execution fields supported by Engine REST.
+// buildSDKInvokeRequestForCommand reads command flags alongside stdin so explicit --max-pages=0 is rejected.
+func buildSDKInvokeRequestForCommand(cmd *cobra.Command, operation string) (sdkInvokeRequest, error) {
+	flag := cmd.Flags().Lookup("max-pages")
+	// Track explicit flag presence so callers passing --max-pages=0 fail validation instead of silently omitting pagination.
+	explicitMaxPages := flag != nil && flag.Changed
+	return buildSDKInvokeRequestWithPagination(operation, cmd.InOrStdin(), explicitMaxPages)
+}
+
+// buildSDKInvokeRequest admits the execution fields supported by Engine REST for direct helper callers.
 func buildSDKInvokeRequest(operation string, stdin io.Reader) (sdkInvokeRequest, error) {
+	return buildSDKInvokeRequestWithPagination(operation, stdin, false)
+}
+
+// buildSDKInvokeRequestWithPagination validates params, selector, and optional pagination controls.
+func buildSDKInvokeRequestWithPagination(operation string, stdin io.Reader, explicitMaxPages bool) (sdkInvokeRequest, error) {
 	input, err := readSDKInvokeParams(sdkInvokeParams, sdkInvokeTokenStdin, stdin)
+	// Reject malformed JSON params before sending an execution request.
 	if err != nil {
 		return sdkInvokeRequest{}, err
 	}
 	selector, err := readSDKInvokeSelector(sdkInvokeSelector)
+	// Reject invalid selector fields before invoking Engine.
 	if err != nil {
 		return sdkInvokeRequest{}, err
 	}
 	selector, err = mergeSDKInvokeEnvironment(selector, sdkInvokeEnvironment)
+	// Reject conflicting environment selectors before building the final request payload.
 	if err != nil {
 		return sdkInvokeRequest{}, err
 	}
-	return sdkInvokeRequest{Operation: operation, Input: input, Selector: selector}, nil
+	pagination, err := buildSDKInvokePagination(sdkInvokeMaxPages, explicitMaxPages)
+	// Fail fast on non-positive page bounds before making any network call.
+	if err != nil {
+		return sdkInvokeRequest{}, err
+	}
+	return sdkInvokeRequest{Operation: operation, Input: input, Selector: selector, Pagination: pagination}, nil
+}
+
+// buildSDKInvokePagination omits pagination when unset and rejects non-positive page bounds locally.
+func buildSDKInvokePagination(maxPages int, explicitlySet bool) (*sdkInvokePaginationValue, error) {
+	// Keep request payloads unchanged when the caller did not specify --max-pages.
+	if !explicitlySet && maxPages == 0 {
+		return nil, nil
+	}
+	// Reject zero or negative limits locally before sending a request that Engine must reject.
+	if maxPages < 1 {
+		return nil, errors.New("--max-pages must be a positive integer")
+	}
+	return &sdkInvokePaginationValue{MaxPages: maxPages}, nil
 }
 
 // readSDKInvokeSelector decodes the closed physical selector vocabulary.

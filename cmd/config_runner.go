@@ -106,6 +106,7 @@ type sdkApplyOutput struct {
 	MCPTransportURLs *api.MCPTransportURLs  `json:"mcp_transport_urls,omitempty"`
 	Generation       sdkApplyStageOutput    `json:"generation"`
 	Download         sdkApplyDownloadOutput `json:"download"`
+	SDKArtifacts     []api.AppSDKArtifact   `json:"sdk_artifacts,omitempty"`
 }
 
 type sdkApplyStageOutput struct {
@@ -513,11 +514,45 @@ func printPlanResultTo(out io.Writer, planned []plannedConfig, jsonOut bool) err
 			}
 		}
 		printPlanDenials(out, result.denials)
+		printPlannedSDKLanguages(out, result.summary, result.diff)
 		printRequiredPermissions(out, result.requiredPermissions)
 		printCredentialReadiness(out, displayConfigKey, result.credentialReadiness)
 		printNotificationInbox(out, displayConfigKey, result.notifications)
 	}
 	return nil
+}
+
+// printPlannedSDKLanguages surfaces Engine-reported target SDK languages during plan review.
+func printPlannedSDKLanguages(out io.Writer, summary, diff map[string]interface{}) {
+	raw, ok := summary["sdk_languages"]
+	// Fall back to top-level diff when v2 project plans place SDK metadata outside summary.
+	if !ok || raw == nil {
+		raw, ok = diff["sdk_languages"]
+	}
+	// Omit the heading when the plan does not declare any SDK language outputs.
+	if !ok || raw == nil {
+		return
+	}
+	var languages []string
+	// Accept both native string slices and JSON-decoded arrays without panicking on unexpected shapes.
+	switch typed := raw.(type) {
+	// Direct Go callers pass typed slices when constructing plan metadata in memory.
+	case []string:
+		languages = append(languages, typed...)
+	// Remote JSON plans decode string arrays as []interface{}, so filter out empty or non-string entries.
+	case []interface{}:
+		for _, item := range typed {
+			// Skip blank or non-string items rather than rendering misleading empty entries.
+			if lang, ok := item.(string); ok && strings.TrimSpace(lang) != "" {
+				languages = append(languages, strings.TrimSpace(lang))
+			}
+		}
+	}
+	// Avoid rendering an empty label if the field was present as an empty array.
+	if len(languages) == 0 {
+		return
+	}
+	fmt.Fprintf(out, "Planned SDK languages: %s\n", strings.Join(languages, ", "))
 }
 
 // planResultOutputs keeps structured readiness beside the exact plan receipt
@@ -968,8 +1003,9 @@ func applyPreparedSDKJSON(client *api.Client, cfg *configfile.ParsedConfig, rece
 		ConfigKey: cfg.ConfigKey, PlanID: resp.PlanID, Status: resp.Status,
 		SDKID: resp.AppFamilyID, VersionID: resp.AppID, ExecutionToken: resp.ExecutionToken,
 		// Engine distinguishes a durable queue from an immediate cache-hit completion.
-		Generation: sdkApplyStageOutput{Status: sdkApplyGenerationStageStatus(resp, sdkGeneratesPackage(cfg.SDK)), JobID: resp.JobID},
-		Download:   sdkApplyDownloadOutput{Status: "not_requested"},
+		Generation:   sdkApplyStageOutput{Status: sdkApplyGenerationStageStatus(resp, sdkGeneratesPackage(cfg.SDK)), JobID: resp.JobID},
+		Download:     sdkApplyDownloadOutput{Status: "not_requested"},
+		SDKArtifacts: resp.SDKArtifacts,
 	}
 	// Structured output binds hosted endpoints to the same immutable SDK-kind App version.
 	if resp.HostedMCP {
@@ -1230,8 +1266,9 @@ func applyPreparedSDKWithResult(client *api.Client, cfg *configfile.ParsedConfig
 	result := sdkApplyOutput{
 		ConfigKey: cfg.ConfigKey, PlanID: resp.PlanID, Status: resp.Status,
 		SDKID: resp.AppFamilyID, VersionID: resp.AppID, ExecutionToken: resp.ExecutionToken,
-		Generation: sdkApplyStageOutput{Status: sdkApplyGenerationStageStatus(resp, sdkGeneratesPackage(cfg.SDK)), JobID: resp.JobID},
-		Download:   sdkApplyDownloadOutput{Status: "not_requested"},
+		Generation:   sdkApplyStageOutput{Status: sdkApplyGenerationStageStatus(resp, sdkGeneratesPackage(cfg.SDK)), JobID: resp.JobID},
+		Download:     sdkApplyDownloadOutput{Status: "not_requested"},
+		SDKArtifacts: resp.SDKArtifacts,
 	}
 	// One apply receipt carries all delivery endpoints and one family token.
 	if resp.HostedMCP {
@@ -1262,6 +1299,10 @@ func applyPreparedSDKWithResult(client *api.Client, cfg *configfile.ParsedConfig
 	// A normal apply returns after durable publication and reports whether generation queued or completed immediately.
 	if !download {
 		fmt.Printf("  Package generation: %s\n", sdkApplyGenerationStageStatus(resp, true))
+		// Display per-language build states when Engine returns multi-language artifact metadata.
+		if len(resp.SDKArtifacts) > 0 {
+			printAppSDKArtifacts(os.Stdout, resp.SDKArtifacts)
+		}
 		return result, nil
 	}
 	generation, err := waitForSDKGeneration(client, resp.AppID)
@@ -1578,29 +1619,59 @@ func retryableSDKGenerationStatusRead(err error) bool {
 	return apiErr.Retryable || apiErr.HTTPStatus == 0 || apiErr.HTTPStatus >= http.StatusInternalServerError
 }
 
-func downloadSDKByID(client *api.Client, appID, sdkName, outDir string) error {
-	if err := downloadSDKByIDQuiet(client, appID, sdkName, outDir); err != nil {
+// downloadSDKByID downloads, extracts, and prints the exact extracted path for one SDK version.
+func downloadSDKByID(client *api.Client, appID, sdkName, outDir string, language ...string) error {
+	extractDir, err := downloadAndExtractSDK(client, appID, sdkName, outDir, optionalLanguageArg(language))
+	// Abort before printing success so stdout never reports a path that was not extracted.
+	if err != nil {
 		return err
 	}
-	extractDir := filepath.Join(outDir, "fused-sdks", sdkName)
 	fmt.Printf("Downloaded and extracted sdk:%s to %s\n", sdkName, extractDir)
 	return nil
 }
 
 // downloadSDKByIDQuiet downloads and extracts an exact SDK version without human output.
-func downloadSDKByIDQuiet(client *api.Client, appID, sdkName, outDir string) error {
+func downloadSDKByIDQuiet(client *api.Client, appID, sdkName, outDir string, language ...string) error {
+	_, err := downloadAndExtractSDK(client, appID, sdkName, outDir, optionalLanguageArg(language))
+	return err
+}
+
+// downloadAndExtractSDK centralizes language validation, archive transfer, and safe extraction
+// so sdk download, app download, and apply --download share one code path.
+func downloadAndExtractSDK(client *api.Client, appID, sdkName, outDir, language string) (string, error) {
+	// Require an immutable version ID before hitting Engine download endpoints.
 	if strings.TrimSpace(appID) == "" {
-		return fmt.Errorf("sdk ID is required for download")
+		return "", fmt.Errorf("sdk ID is required for download")
 	}
-	data, err := client.DownloadSDK(appID)
+	normalizedLanguage, err := normalizeSDKDownloadLanguage(language)
+	// Reject invalid or traversal-shaped language selectors before network transfer or path construction.
 	if err != nil {
-		return fmt.Errorf("failed to download sdk:%s: %w", sdkName, err)
+		return "", err
 	}
-	extractDir := filepath.Join(outDir, "fused-sdks", sdkName)
+	extractDir, err := sdkExtractDir(outDir, sdkName, normalizedLanguage)
+	// Validate the destination directory before downloading so invalid names fail fast with no wasted transfer.
+	if err != nil {
+		return "", &sdkApplyStageError{Stage: "extract", SDKName: sdkName, VersionID: appID, Err: err}
+	}
+	data, err := client.DownloadSDK(appID, normalizedLanguage)
+	// Tag transfer failures with the download stage so structured JSON errors identify the failing phase.
+	if err != nil {
+		return "", &sdkApplyStageError{Stage: "download", SDKName: sdkName, VersionID: appID, Err: fmt.Errorf("failed to download sdk:%s: %w", sdkName, err)}
+	}
+	// Tag archive failures with the extract stage so callers distinguish corrupt archives from transfer failures.
 	if err := extractSDKZip(data, extractDir); err != nil {
-		return fmt.Errorf("failed to extract sdk:%s: %w", sdkName, err)
+		return "", &sdkApplyStageError{Stage: "extract", SDKName: sdkName, VersionID: appID, Err: fmt.Errorf("failed to extract sdk:%s: %w", sdkName, err)}
 	}
-	return nil
+	return extractDir, nil
+}
+
+// optionalLanguageArg extracts one trimmed optional language selector from variadic download helpers.
+func optionalLanguageArg(language []string) string {
+	// Absent arguments preserve single-language archive URLs and extraction paths.
+	if len(language) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(language[0])
 }
 
 func extractSDKZip(zipData []byte, outDir string) error {

@@ -22,6 +22,7 @@ import (
 var sdkInput io.Reader = os.Stdin
 
 var sdkDownloadOutDir string
+var sdkDownloadLanguage string
 var sdkListFlags listFlags
 var sdkVersionsFlags listFlags
 var sdkPlanJSON bool
@@ -499,19 +500,63 @@ var sdkDownloadCmd = &cobra.Command{
 type sdkDownloadOutput struct {
 	SDK       string `json:"sdk"`
 	VersionID string `json:"version_id"`
+	Language  string `json:"language,omitempty"`
 	Status    string `json:"status"`
 	Path      string `json:"path"`
 }
 
-// runSDKDownloadTargets downloads exact SDK versions and renders one output mode.
+// normalizeSDKDownloadLanguage validates the optional multi-language download selector before hitting Engine.
+func normalizeSDKDownloadLanguage(raw string) (string, error) {
+	lang := strings.ToLower(strings.TrimSpace(raw))
+	// Omitting --language preserves legacy single-language SDK downloads.
+	if lang == "" {
+		return "", nil
+	}
+	// Restrict downloads to Engine's supported SDK target languages to fail fast on typos.
+	switch lang {
+	case "typescript", "python", "go":
+		return lang, nil
+	// Reject unsupported targets explicitly so callers see the valid language choices.
+	default:
+		return "", fmt.Errorf("unsupported --language %q: choose typescript, python, or go", raw)
+	}
+}
+
+// sdkExtractDir isolates multi-language archives into sibling directories while keeping
+// the resolved target strictly confined beneath <outDir>/fused-sdks.
+func sdkExtractDir(outDir, sdkName, language string) (string, error) {
+	// Reject empty, dot, or separator-bearing names so malformed app references cannot escape the output root.
+	if strings.TrimSpace(sdkName) == "" || sdkName == "." || sdkName == ".." || strings.ContainsAny(sdkName, `/\`) {
+		return "", fmt.Errorf("invalid sdk directory name %q", sdkName)
+	}
+	dirName := sdkName
+	// Only suffix when a language was explicitly selected so single-language kind: sdk paths remain unchanged.
+	if language != "" {
+		dirName = sdkName + "-" + language
+	}
+	baseDir := filepath.Clean(filepath.Join(outDir, "fused-sdks"))
+	targetDir := filepath.Clean(filepath.Join(baseDir, dirName))
+	// Confirm containment after cleaning so relative segments can never escape baseDir.
+	if !strings.HasPrefix(targetDir, baseDir+string(os.PathSeparator)) {
+		return "", fmt.Errorf("invalid sdk extract path for %q", sdkName)
+	}
+	return targetDir, nil
+}
+
+// runSDKDownloadTargets downloads exact SDK or Unified App versions and renders one output mode.
 func runSDKDownloadTargets(cmd *cobra.Command, targets []sdkDownloadTarget) error {
+	language, err := normalizeSDKDownloadLanguage(sdkDownloadLanguage)
+	// Reject invalid language values locally before resolving references or requesting archives.
+	if err != nil {
+		return err
+	}
 	client, err := getAPIClient()
 	if err != nil {
 		return err
 	}
 	results := make([]sdkDownloadOutput, 0, len(targets))
 	for _, target := range targets {
-		result, err := downloadSDKTarget(client, target)
+		result, err := downloadSDKTarget(client, target, language)
 		if err != nil {
 			return err
 		}
@@ -526,24 +571,27 @@ func runSDKDownloadTargets(cmd *cobra.Command, targets []sdkDownloadTarget) erro
 	return nil
 }
 
-// downloadSDKTarget resolves, downloads, and extracts one exact SDK version.
-func downloadSDKTarget(client *api.Client, target sdkDownloadTarget) (sdkDownloadOutput, error) {
-	appID, err := client.ResolveSDKAppReference(target.Name, target.Version)
+// downloadSDKTarget resolves across app kinds, downloads one optional-language archive, and extracts it safely.
+func downloadSDKTarget(client *api.Client, target sdkDownloadTarget, language string) (sdkDownloadOutput, error) {
+	// Cross-kind resolution lets both kind: sdk and kind: unified_app share one exact-version download path.
+	appID, err := client.ResolveAppReference(target.Name, target.Version)
 	if err != nil {
 		return sdkDownloadOutput{}, &sdkApplyStageError{Stage: "resolve", SDKName: target.Name, Err: err}
 	}
 	if strings.TrimSpace(appID) == "" {
 		return sdkDownloadOutput{}, &sdkApplyStageError{Stage: "resolve", SDKName: target.Name, Err: errors.New("generated SDK not found")}
 	}
-	data, err := client.DownloadSDK(appID)
+	extractDir, err := downloadAndExtractSDK(client, appID, target.Name, sdkDownloadOutDir, language)
+	// Report stage-attributed failures so callers can distinguish download and extraction errors in JSON output.
 	if err != nil {
+		var stageErr *sdkApplyStageError
+		// Return existing stage errors verbatim to avoid double-wrapping extraction or transfer failures.
+		if errors.As(err, &stageErr) {
+			return sdkDownloadOutput{}, stageErr
+		}
 		return sdkDownloadOutput{}, &sdkApplyStageError{Stage: "download", SDKName: target.Name, VersionID: appID, Err: err}
 	}
-	extractDir := filepath.Join(sdkDownloadOutDir, "fused-sdks", target.Name)
-	if err := extractSDKZip(data, extractDir); err != nil {
-		return sdkDownloadOutput{}, &sdkApplyStageError{Stage: "extract", SDKName: target.Name, VersionID: appID, Err: err}
-	}
-	return sdkDownloadOutput{SDK: target.Name, VersionID: appID, Status: "completed", Path: extractDir}, nil
+	return sdkDownloadOutput{SDK: target.Name, VersionID: appID, Language: language, Status: "completed", Path: extractDir}, nil
 }
 
 var sdkServiceCmd = commandGroup("service", "Manage services in SDK config")
@@ -1021,6 +1069,7 @@ func init() {
 	sdkApplyCmd.Flags().StringVar(&sdkApplyPlanID, "plan-id", "", "Apply a specific remote plan ID")
 	sdkApplyCmd.Flags().StringVar(&sdkApplyReceiptPath, "receipt", "", "Read a plan receipt from this path")
 	sdkDownloadCmd.Flags().StringVarP(&sdkDownloadOutDir, "out", "o", ".", "Output directory for the SDK")
+	sdkDownloadCmd.Flags().StringVar(&sdkDownloadLanguage, "language", "", "Target SDK language to download (typescript, python, or go)")
 	addJSONOutputFlag(sdkDownloadCmd)
 
 	sdkCmd.AddCommand(sdkServiceCmd)

@@ -2002,10 +2002,17 @@ func (c *Client) ParsePromptIntentWithContext(q, appContext string) (*IntentPayl
 	return &resp.ParsePromptIntent, nil
 }
 
-// DownloadSDK leaves successful package bytes uncapped while bounding only an
-// Engine error response before parsing it.
-func (c *Client) DownloadSDK(appID string) ([]byte, error) {
-	req, err := http.NewRequest("GET", c.BaseURL+"/sdks/"+appID+"/download", nil)
+// DownloadSDK fetches a generated package archive, optionally scoped to one target language.
+// It leaves successful package bytes uncapped while bounding only an Engine error response before parsing it.
+func (c *Client) DownloadSDK(appID string, language ...string) ([]byte, error) {
+	endpoint := c.BaseURL + "/sdks/" + url.PathEscape(appID) + "/download"
+	// Append the optional language selector only when explicitly requested so legacy single-language URLs stay unchanged.
+	if len(language) > 0 {
+		if lang := strings.TrimSpace(language[0]); lang != "" {
+			endpoint += "?language=" + url.QueryEscape(lang)
+		}
+	}
+	req, err := http.NewRequest("GET", endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2331,6 +2338,8 @@ type SDKConfigApplyResponse struct {
 	ExecutionToken   string           `json:"execution_token"`
 	HostedMCP        bool             `json:"hosted_mcp,omitempty"`
 	MCPTransportURLs MCPTransportURLs `json:"mcp_transport_urls,omitempty"`
+	// SDKArtifacts reports per-language generation status when returned by Engine apply.
+	SDKArtifacts     []AppSDKArtifact `json:"sdk_artifacts,omitempty"`
 }
 
 // SDKGenerationStatusResponse reports Engine-owned progress for one immutable SDK version.

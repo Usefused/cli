@@ -374,7 +374,8 @@ func TestSDKNameDownloadResolvesExactEngineAppBeforeDownload(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Fatalf("decode graphql request: %v", err)
 			}
-			if body.Variables["reference"] != "security-sdk" || body.Variables["version"] != "1.2.0" || body.Variables["kind"] != "sdk" {
+			// app download now resolves across app kinds via ResolveAppReference (kind="") so both SDKs and Unified Apps share one exact-version lookup.
+			if body.Variables["reference"] != "security-sdk" || body.Variables["version"] != "1.2.0" || body.Variables["kind"] != "" {
 				t.Fatalf("unexpected SDK reference variables: %+v", body.Variables)
 			}
 			_, _ = w.Write([]byte(`{"data":{"appReference":{"id":"sdk-record-123","kind":"app"}}}`))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"text/tabwriter"
@@ -147,7 +148,43 @@ func runAppShow(cmd *cobra.Command, client *api.Client, id string) error {
 	if result.Kind == "sdk" {
 		fmt.Fprintf(cmd.OutOrStdout(), "generation_status:\t%s\ngeneration_job_id:\t%s\n", result.GenerationStatus, result.GenerationJobID)
 	} // Keep build diagnostics visible.
+	// Unified Apps publish per-language SDK artifacts rather than a single legacy generation status.
+	if result.Kind == "unified_app" {
+		printAppSDKArtifacts(cmd.OutOrStdout(), result.SDKArtifacts)
+	}
 	return nil
+}
+
+// printAppSDKArtifacts renders per-language build outcomes concisely for app show and apply output.
+func printAppSDKArtifacts(out io.Writer, artifacts []api.AppSDKArtifact) {
+	// Show an explicit empty marker when a Unified App has not recorded any SDK artifacts yet.
+	if len(artifacts) == 0 {
+		fmt.Fprintln(out, "sdk_artifacts:\tnone")
+		return
+	}
+	fmt.Fprintln(out, "sdk_artifacts:")
+	writer := tabwriter.NewWriter(out, 0, 8, 2, ' ', 0)
+	fmt.Fprintln(writer, "  LANGUAGE\tSTATUS\tGENERATOR\tSIZE_BYTES\tFAILURE_CODE\tREADY_AT")
+	for _, artifact := range artifacts {
+		fmt.Fprintf(writer, "  %s\t%s\t%s\t%d\t%s\t%s\n",
+			artifact.Language,
+			artifact.Status,
+			artifactDisplayValue(artifact.GeneratorVersion),
+			artifact.SizeBytes,
+			artifactDisplayValue(artifact.FailureCode),
+			artifactDisplayValue(artifact.ReadyAt),
+		)
+	}
+	_ = writer.Flush()
+}
+
+// artifactDisplayValue substitutes a dash for empty optional metadata so sparse table rows stay column-aligned.
+func artifactDisplayValue(value string) string {
+	// Keep unset cells visually explicit in tabwriter output.
+	if value == "" {
+		return "-"
+	}
+	return value
 }
 
 // runAppServices reads immutable selections for any app kind.
@@ -239,7 +276,7 @@ func appTokenCommand() *cobra.Command {
 
 // runSharedAppInvoke limits CLI execution to SDK/REST and Unified Apps; MCP calls belong to MCP clients.
 func runSharedAppInvoke(cmd *cobra.Command, args []string) error {
-	request, err := buildSDKInvokeRequest(args[1], cmd.InOrStdin())
+	request, err := buildSDKInvokeRequestForCommand(cmd, args[1])
 	if err != nil {
 		return err
 	} // Malformed input must not reach a phone or provider.
@@ -308,7 +345,7 @@ func configureAppSurface() {
 	// MCP capability inspection remains type-specific because it includes resources and prompts.
 	operations := commandGroup("operation", "Inspect MCP capabilities or edit SDK/API operation selections")
 	appCmd.AddCommand(operations)
-	relocateCommand(operations, mcpOperationsCmd, "list <app-name@version-or-version-id>", "List exact MCP app capabilities")
+	relocateCommand(operations, mcpOperationsCmd, "list <app-name@version-or-version-id>", "List exact MCP or Unified App operations")
 	configureAppAuthoring(service, operations)
 }
 
@@ -476,7 +513,7 @@ func configureAppAuthoring(service, operations *cobra.Command) {
 	sdkPlanCmd.Short, sdkApplyCmd.Short, sdkValidateCmd.Short = "Plan the app type declared by config", "Apply the app type declared by config", "Validate the selected app config"
 	sdkPlanCmd.RunE, sdkApplyCmd.RunE, sdkValidateCmd.RunE = runAppPlan, runAppApply, runAppValidate
 	sdkDownloadCmd.Use = "download [app-name@version-or-version-id]"
-	sdkDownloadCmd.Short = "Download a generated SDK app package"
+	sdkDownloadCmd.Short = "Download a generated SDK or Unified App client package"
 	for _, c := range sdkServiceCmd.Commands() {
 		relocateCommand(service, c, c.Use, c.Short)
 	}

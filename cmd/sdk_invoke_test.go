@@ -58,15 +58,18 @@ func resetSDKInvokeTestState(t *testing.T) {
 	oldParams, oldTokenEnv, oldTokenStdin := sdkInvokeParams, sdkInvokeTokenEnv, sdkInvokeTokenStdin
 	oldEnvironment, oldIdempotency := sdkInvokeEnvironment, sdkInvokeIdempotencyKey
 	oldSelector := sdkInvokeSelector
+	oldMaxPages := sdkInvokeMaxPages
 	t.Cleanup(func() {
 		EngineURL, APIKey, RequestID, RequestTimeout = oldEngineURL, oldAPIKey, oldRequestID, oldTimeout
 		sdkInvokeParams, sdkInvokeTokenEnv, sdkInvokeTokenStdin = oldParams, oldTokenEnv, oldTokenStdin
 		sdkInvokeEnvironment, sdkInvokeIdempotencyKey = oldEnvironment, oldIdempotency
 		sdkInvokeSelector = oldSelector
+		sdkInvokeMaxPages = oldMaxPages
 	})
 	sdkInvokeParams, sdkInvokeTokenEnv, sdkInvokeTokenStdin = "{}", defaultSDKTokenEnvironment, false
 	sdkInvokeEnvironment, sdkInvokeIdempotencyKey = "", ""
 	sdkInvokeSelector = ""
+	sdkInvokeMaxPages = 0
 	RequestID, RequestTimeout = "", 5*time.Second
 }
 

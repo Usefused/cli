@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"text/tabwriter"
 
+	"github.com/Usefused/cli/internal/api"
 	"github.com/Usefused/cli/internal/configfile"
 	"github.com/spf13/cobra"
 )
@@ -177,24 +179,64 @@ func runMCPVersions(cmd *cobra.Command, target string) error {
 	return nil
 }
 
-// runMCPOperations resolves one immutable MCP version and renders its Engine-authoritative callable catalogue.
+// resolveMCPOperationsAppID resolves MCP apps first to preserve kind-scoped lookups,
+// falling back to Unified Apps only when no MCP version matches.
+func resolveMCPOperationsAppID(client *api.Client, name, version string) (string, error) {
+	appID, err := client.ResolveMCPAppReference(name, version)
+	// Return immediately on success so MCP lookups preserve the single kind-scoped Engine query.
+	if err == nil {
+		return appID, nil
+	}
+	// Do not mask permission, auth, or transport failures by querying another app kind.
+	if !isAppReferenceNotFoundError(err) {
+		return "", err
+	}
+	unifiedID, unifiedErr := client.ResolveUnifiedAppReference(name, version)
+	// Return immediately when the Unified App fallback matches the requested version.
+	if unifiedErr == nil {
+		return unifiedID, nil
+	}
+	// Preserve non-not-found Unified App failures (such as authorization errors) instead of hiding them.
+	if !isAppReferenceNotFoundError(unifiedErr) {
+		return "", unifiedErr
+	}
+	return "", err
+}
+
+// isAppReferenceNotFoundError distinguishes missing/kind-mismatched references from transport or auth failures.
+func isAppReferenceNotFoundError(err error) bool {
+	// Absent errors must never be misclassified as missing-reference fallbacks.
+	if err == nil {
+		return false
+	}
+	var apiErr *api.APIError
+	// Trust structured Engine error codes verbatim so non-not-found APIErrors
+	// (such as permission_denied or resource_ambiguous) never fall through to substring matching.
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == "resource_not_found"
+	}
+	// Retain substring matching only for unstructured local or legacy errors without an APIError code.
+	return strings.Contains(strings.ToLower(err.Error()), "not found")
+}
+
+// runMCPOperations resolves one immutable MCP or Unified App version and renders its Engine-authoritative operation catalogue.
 func runMCPOperations(cmd *cobra.Command, target string) error {
 	if err := validateExactAppReference(target, "app operations"); err != nil {
 		return err
 	}
 	client, err := getAPIClient()
-	// Local client configuration must be valid before attempting exact MCP resolution.
+	// Local client configuration must be valid before attempting exact app resolution.
 	if err != nil {
 		return err
 	}
 	name, version := parseSDKDownloadName(strings.TrimSpace(target))
-	appID, err := client.ResolveMCPAppReference(name, version)
-	// Exact kind-scoped resolution prevents an SDK version UUID from crossing into MCP discovery.
+	appID, err := resolveMCPOperationsAppID(client, name, version)
+	// Resolution accepts MCP and Unified Apps while rejecting unrelated SDK/REST targets and floating family names.
 	if err != nil {
-		return fmt.Errorf("resolve MCP server %q: %w", target, err)
+		return fmt.Errorf("resolve app %q: %w", target, err)
 	}
 	catalogue, err := client.ListMCPAppOperations(appID)
-	// Engine owns select-all expansion and Unified descriptor integrity, so no local fallback is safe.
+	// Engine owns select-all expansion and Unified App Manifest v2 public exports, so never read raw private selections.
 	if err != nil {
 		return fmt.Errorf("list MCP operations: %w", err)
 	}
