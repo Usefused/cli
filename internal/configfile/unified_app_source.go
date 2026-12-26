@@ -8,6 +8,9 @@ import (
 	"regexp"
 )
 
+// maxUnifiedAppSourceBytes mirrors Engine's inline source size cap before any plan request allocates compiler resources.
+const maxUnifiedAppSourceBytes = 256 * 1024
+
 var fusedConfigDeclaration = regexp.MustCompile(`(?m)^[ \t]*export[ \t]+const[ \t]+fusedConfig[ \t]*=`)
 
 var unifiedAppOptions = regexp.MustCompile(`\bexport\s+default\s+buildUnifiedApp\s*\(\s*\{`)
@@ -157,7 +160,7 @@ func EmbedUnifiedAppConfig(source []byte, metadata []byte) ([]byte, error) {
 // ParseUnifiedAppSource turns a literal app metadata property into the existing Engine plan shape.
 func ParseUnifiedAppSource(source []byte, path string) (*ParsedConfig, error) {
 	// Bound the full declaration and code before passing it to Engine compilation.
-	if len(source) == 0 || len(source) > 256*1024 {
+	if len(source) == 0 || len(source) > maxUnifiedAppSourceBytes {
 		return nil, fmt.Errorf("Unified App TypeScript source must be nonempty and at most 256 KiB")
 	}
 	declarations, err := sourceConfigDeclarations(source)

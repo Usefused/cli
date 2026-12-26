@@ -143,3 +143,27 @@ func TestInlineUnifiedAppRejectsCompetingMetadata(t *testing.T) {
 		}
 	}
 }
+
+// TestUnifiedAppRejectsBundleDigest ensures legacy precompiled bundle digests are denied on Unified Apps.
+func TestUnifiedAppRejectsBundleDigest(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	for _, testCase := range []struct {
+		name           string
+		source, digest string
+		wantErr        bool
+	}{
+		{name: "digest without source", digest: digest, wantErr: true},
+		{name: "digest with source", source: "export default {};", digest: digest, wantErr: true},
+		{name: "empty source", wantErr: true},
+		{name: "inline source only", source: "export default {};"},
+	} {
+		// Each case checks that only inline source without a caller-supplied digest is accepted.
+		t.Run(testCase.name, func(t *testing.T) {
+			cfg := &AppConfig{Name: "app", Version: "1.0.0", Bucket: "default", Source: testCase.source, BundleDigest: testCase.digest, Services: map[string]AppService{"crm": {Version: "v1", Operations: []string{"list"}}}}
+			err := validateUnifiedAppKindFields(cfg)
+			if (err != nil) != testCase.wantErr {
+				t.Fatalf("validateUnifiedAppKindFields() error = %v, wantErr = %t", err, testCase.wantErr)
+			}
+		})
+	}
+}

@@ -235,7 +235,7 @@ type AppConfig struct {
 	// so the choice is declared, which means flipping it changes SourceHash
 	// and needs a version bump -- the same rule as any other scope change.
 	Generate *bool `yaml:"generate,omitempty" json:"generate,omitempty"`
-	// BundleDigest pins the exact hosted TypeScript compiler output in the immutable Engine plan.
+	// BundleDigest is retained solely so config parsers can reject legacy precompiled bundle_digest inputs.
 	BundleDigest string `yaml:"bundle_digest,omitempty" json:"bundle_digest,omitempty"`
 	// Source is compiled by Engine during plan; keeping it in desired state binds review and source_hash to the exact code.
 	Source string `yaml:"source,omitempty" json:"source,omitempty"`

@@ -13,8 +13,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var canonicalSHA256Pattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-
 // LoadRun loads the config files required for a CLI run.
 // If path is empty, it discovers from the .fused/ directory.
 func LoadRun(path string) (*Run, error) {
@@ -584,9 +582,8 @@ func validateSDKBundleDigest(cfg *AppConfig) error {
 	return nil
 }
 
-// validateUnifiedAppKindFields admits one immutable compiler bundle under its own hosted App kind.
+// validateUnifiedAppKindFields admits inline TypeScript source under its own hosted App kind.
 func validateUnifiedAppKindFields(cfg *AppConfig) error {
-	// The Engine bundle route compares exact emitted bytes to this planned compiler identity.
 	// The runtime is TypeScript by kind, including normalized source-owned declarations.
 	if cfg.Language != "" && cfg.Language != "typescript" {
 		return fmt.Errorf("Unified App config supports only TypeScript")
@@ -612,18 +609,15 @@ func validateUnifiedAppKindFields(cfg *AppConfig) error {
 	return validateExecutionOperationScope(cfg.Services, len(cfg.UnifiedApps)+len(cfg.Bridges)+len(cfg.Agents))
 }
 
-// validateExecutionCodeSource admits either Engine-compiled source or a precompiled digest, never competing authorities.
+// validateExecutionCodeSource requires bounded inline source and rejects caller-supplied bundle digests.
 func validateExecutionCodeSource(cfg *AppConfig) error {
-	// Inline source is bounded before any plan request allocates compiler resources.
-	if cfg.Source != "" {
-		if len(cfg.Source) > 256*1024 || strings.TrimSpace(cfg.Source) == "" || cfg.BundleDigest != "" {
-			return fmt.Errorf("execution source must be nonempty, at most 256 KiB, and must not set bundle_digest")
-		}
-		return nil
+	// Precompiled bundle attachment is removed; Unified Apps must let Engine compile inline source.
+	if cfg.BundleDigest != "" {
+		return fmt.Errorf("Unified App config must not set bundle_digest")
 	}
-	// Manual precompiled workflows retain immutable digest admission.
-	if !canonicalSHA256Pattern.MatchString(cfg.BundleDigest) {
-		return fmt.Errorf("Unified App config requires source or canonical bundle_digest")
+	// Inline source is required and bounded before any plan request allocates compiler resources.
+	if strings.TrimSpace(cfg.Source) == "" || len(cfg.Source) > maxUnifiedAppSourceBytes {
+		return fmt.Errorf("execution source must be nonempty and at most 256 KiB")
 	}
 	return nil
 }
