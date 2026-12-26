@@ -64,6 +64,7 @@ file that Registry will validate and canonicalize with the source.`,
 			version:            importPlanVersion,
 			destinationVersion: importPlanDestinationVersion,
 			target:             importPlanTarget,
+			targetExplicit:     cmd.Flags().Changed("target"),
 			isPublic:           isPublic,
 			cloud:              importPlanCloud,
 			category:           importPlanCategory,
@@ -124,8 +125,8 @@ func init() {
 	importPlanCmd.MarkFlagRequired("slug")
 	importPlanCmd.Flags().StringVar(&importPlanURL, "url", "", "Import from an online http(s) source")
 	importPlanCmd.Flags().StringVar(&importPlanVersion, "version", "", "Source provider version fallback when the specification does not declare one")
-	importPlanCmd.Flags().StringVar(&importPlanDestinationVersion, "destination-version", "", "Existing provider version to augment (requires --target webhooks)")
-	importPlanCmd.Flags().StringVar(&importPlanTarget, "target", "endpoints", "Contract content to import: all, endpoints, or webhooks")
+	importPlanCmd.Flags().StringVar(&importPlanDestinationVersion, "destination-version", "", "Existing provider version to augment (requires --target webhooks, mcp, or agent)")
+	importPlanCmd.Flags().StringVar(&importPlanTarget, "target", "endpoints", "Contract content to import: all, endpoints, webhooks, mcp, or agent")
 	importPlanCmd.Flags().BoolVar(&importPlanPublic, "public", false, "Registry visibility: a new service defaults private; its first version is available when the service is public. For a new version of an existing service, defaults public unless --public=false. Re-importing an existing version preserves its visibility.")
 	importPlanCmd.Flags().BoolVar(&importPlanCloud, "cloud", false, "Publish publicly to Fused Cloud Registry instead of the Enterprise Local Registry")
 	importPlanCmd.Flags().StringVar(&importPlanCategory, "category", "", "Category for a new service")
