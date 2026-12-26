@@ -69,15 +69,18 @@ type ProjectEntryMeta struct {
 
 // ProjectServiceSourceDecl captures a static defineServiceSource(...) declaration for sync.
 type ProjectServiceSourceDecl struct {
-	Name        string            `json:"name"`
-	FromKind    string            `json:"from_kind"`
-	Location    string            `json:"location"`
-	AuthJSON    string            `json:"auth_json,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
-	SourceFile  string            `json:"source_file"`
-	HasAuth     bool              `json:"has_auth,omitempty"`
-	HasHeaders  bool              `json:"has_headers,omitempty"`
-	RawAuthSpec string            `json:"-"`
+	Name            string            `json:"name"`
+	FromKind        string            `json:"from_kind"`
+	Location        string            `json:"location"`
+	AuthJSON        string            `json:"auth_json,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	SourceFile      string            `json:"source_file"`
+	HasAuth         bool              `json:"has_auth,omitempty"`
+	HasSecurity     bool              `json:"has_security,omitempty"`
+	HasHeaders      bool              `json:"has_headers,omitempty"`
+	RawAuthSpec     string            `json:"-"`
+	RawSecuritySpec string            `json:"-"`
+	ParseError      string            `json:"-"`
 }
 
 // ProjectServiceRefDecl captures a static useService(...) reference for sync contract resolution.
@@ -115,7 +118,7 @@ var (
 	v1FusedConfigPattern     = regexp.MustCompile(`(?m)^[ \t]*export[ \t]+const[ \t]+fusedConfig[ \t]*=`)
 	exportDefaultAppPattern  = regexp.MustCompile(`\bexport\s+default\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(`)
 	importBindingsRe         = regexp.MustCompile(`(?s)\bimport\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']`)
-	safeConfigKeyPartPattern    = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	safeConfigKeyPartPattern = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 	// safeConfigKeyVersionPattern preserves '+' so SemVer build metadata (e.g. 1.0.0+build.1) matches Engine config_key.
 	safeConfigKeyVersionPattern = regexp.MustCompile(`[^a-zA-Z0-9._+-]+`)
 )
@@ -248,15 +251,30 @@ func ParseProjectEntryFile(entryPath string) (*ParsedConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	parsed := &ParsedConfig{
-		Kind:        KindUnifiedApp,
-		Path:        entryPath,
-		ConfigKey:   projectConfigKey(proj.Meta, proj.Envelope.EntryPath),
-		SourceHash:  proj.Envelope.SourceHash,
-		Project:     &proj.Envelope,
-		ProjectMeta: &proj.Meta,
+	return newParsedProjectConfig(*proj, entryPath), nil
+}
+
+// newParsedProjectConfig wraps a discovered v2 TypeScript project entry into a ParsedConfig preserving its root kind and digests.
+func newParsedProjectConfig(proj DiscoveredProject, configPath string) *ParsedConfig {
+	meta := proj.Meta
+	env := proj.Envelope
+	return &ParsedConfig{
+		Kind:        projectConfigKind(meta.Kind),
+		Path:        configPath,
+		ConfigKey:   projectConfigKey(meta, env.EntryPath),
+		SourceHash:  env.SourceHash,
+		Project:     &env,
+		ProjectMeta: &meta,
 	}
-	return parsed, nil
+}
+
+// projectConfigKind maps a discovered TypeScript root kind onto its CLI config routing kind.
+func projectConfigKind(rootKind ProjectRootKind) ConfigKind {
+	// Route service(...) roots to published-service plan/publish endpoints rather than Unified App endpoints.
+	if rootKind == ProjectRootService {
+		return KindPublishedService
+	}
+	return KindUnifiedApp
 }
 
 // inferProjectRoot locates the enclosing project directory containing a fused/ folder, defaulting to the entry file's parent.
@@ -318,6 +336,14 @@ func ReadProjectFromEntry(rootDir, entryPath string) (*DiscoveredProject, error)
 	// Direct entry parsing requires a default app(...) or service(...) declaration so helpers cannot deploy alone.
 	if !ok {
 		return nil, fmt.Errorf("entry file %q must export default app(...) or export default service(...); helper modules cannot be deployed standalone", relEntry)
+	}
+	// Enforce canonical root directory ownership on explicit -f paths to match directory discovery invariants.
+	if strings.HasPrefix(relEntry, "fused/apps/") && kind != ProjectRootApp {
+		return nil, fmt.Errorf("file %q exports default %s(...), expected %s(...) in this directory", relEntry, kind, ProjectRootApp)
+	}
+	// Prevent app(...) roots inside fused/services/ from bypassing directory validation when selected via -f.
+	if strings.HasPrefix(relEntry, "fused/services/") && kind != ProjectRootService {
+		return nil, fmt.Errorf("file %q exports default %s(...), expected %s(...) in this directory", relEntry, kind, ProjectRootService)
 	}
 	collector := &projectCollector{
 		absRoot:   absRoot,
@@ -1316,10 +1342,24 @@ func skipBalancedBraceClause(src []byte, pos int) (int, bool) {
 
 // skipQuotedLiteral advances past a single-, double-, or backtick-quoted string literal respecting escapes and `${...}`.
 func skipQuotedLiteral(src []byte, pos int) int {
+	end, _ := skipQuotedLiteralClosed(src, pos)
+	return end
+}
+
+// skipQuotedLiteralClosed advances past a quoted or template literal starting at pos and reports whether it closed cleanly.
+func skipQuotedLiteralClosed(src []byte, pos int) (int, bool) {
+	// Guard against out-of-bounds callers so empty slices fail closed immediately.
+	if pos < 0 || pos >= len(src) {
+		return pos, false
+	}
 	quote := src[pos]
 	pos++
 	for pos < len(src) {
-		if src[pos] == '\\' && pos+1 < len(src) {
+		// Consume backslash-escaped character pairs; a trailing backslash at EOF leaves the literal unclosed.
+		if src[pos] == '\\' {
+			if pos+1 >= len(src) {
+				return len(src), false
+			}
 			pos += 2
 			continue
 		}
@@ -1329,10 +1369,16 @@ func skipQuotedLiteral(src []byte, pos int) int {
 			depth := 1
 			for pos < len(src) && depth > 0 {
 				ch := src[pos]
+				// Nested strings inside `${...}` must also close cleanly before brace depth resumes.
 				if ch == '\'' || ch == '"' || ch == '`' {
-					pos = skipQuotedLiteral(src, pos)
+					nextPos, innerClosed := skipQuotedLiteralClosed(src, pos)
+					if !innerClosed {
+						return nextPos, false
+					}
+					pos = nextPos
 					continue
 				}
+				// Track object/block braces inside the interpolation until the matching `}` returns to template text.
 				if ch == '{' {
 					depth++
 				} else if ch == '}' {
@@ -1340,35 +1386,24 @@ func skipQuotedLiteral(src []byte, pos int) int {
 				}
 				pos++
 			}
+			// An unclosed `${...}` expression at EOF leaves the outer template literal unterminated.
+			if depth != 0 {
+				return pos, false
+			}
 			continue
 		}
+		// Matching unescaped closing quote terminates the literal cleanly.
 		if src[pos] == quote {
-			return pos + 1
+			return pos + 1, true
 		}
 		pos++
 	}
-	return pos
+	return pos, false
 }
 
-// readStringLiteral reads the raw content of a single- or double-quoted string literal.
+// readStringLiteral decodes a single- or double-quoted JS/TS string literal via the shared escape-aware literal decoder.
 func readStringLiteral(src []byte, pos int) (string, int, bool) {
-	quote := src[pos]
-	pos++
-	var b strings.Builder
-	for pos < len(src) {
-		ch := src[pos]
-		if ch == '\\' && pos+1 < len(src) {
-			b.WriteByte(src[pos+1])
-			pos += 2
-			continue
-		}
-		if ch == quote {
-			return b.String(), pos + 1, true
-		}
-		b.WriteByte(ch)
-		pos++
-	}
-	return "", pos, false
+	return decodeQuotedTSString(src, pos)
 }
 
 // skipWS advances past ASCII whitespace characters.
@@ -1535,97 +1570,248 @@ func projectConfigKey(meta ProjectEntryMeta, entryPath string) string {
 }
 
 var (
-	defineServiceSourceRe = regexp.MustCompile(`\bdefineServiceSource\s*\(\s*["']([^"']+)["']\s*,\s*\{`)
-	useServiceRe          = regexp.MustCompile(`\buseService\s*\(\s*["']([^"']+)["']`)
-	useAppRe              = regexp.MustCompile(`\buseApp\s*\(\s*["']([^"']+)["']`)
+	useServiceRe = regexp.MustCompile(`\buseService\s*\(\s*["']([^"']+)["']`)
+	useAppRe     = regexp.MustCompile(`\buseApp\s*\(\s*["']([^"']+)["']`)
 )
+
+// ExtractAndValidateProjectDeclarations extracts defineServiceSource, useService, and useApp declarations
+// and fails closed if any defineServiceSource call contains invalid protocols, templated headers, or dynamic expressions.
+func ExtractAndValidateProjectDeclarations(files []ProjectSourceFile) ([]ProjectServiceSourceDecl, []ProjectServiceRefDecl, []ProjectAppRefDecl, error) {
+	sources, svcRefs, appRefs := ExtractProjectDeclarations(files)
+	// Reject malformed, dynamic, conflicting, or template-header service source declarations immediately.
+	if err := ValidateServiceSourceDecls(sources); err != nil {
+		return nil, nil, nil, err
+	}
+	return sources, svcRefs, appRefs, nil
+}
 
 // ExtractProjectDeclarations statically scans project files for defineServiceSource, useService, and useApp references.
 func ExtractProjectDeclarations(files []ProjectSourceFile) ([]ProjectServiceSourceDecl, []ProjectServiceRefDecl, []ProjectAppRefDecl) {
 	var sources []ProjectServiceSourceDecl
 	var serviceRefs []ProjectServiceRefDecl
 	var appRefs []ProjectAppRefDecl
-	seenSource := make(map[string]bool)
+	seenSourceFingerprint := make(map[string]string)
 	seenSvc := make(map[string]bool)
 	seenApp := make(map[string]bool)
 
 	for _, f := range files {
-		stripped := maskTypeScript([]byte(f.Content), false)
-		masked := maskTypeScript([]byte(f.Content), true)
+		rawBytes := []byte(f.Content)
+		stripped := maskTypeScript(rawBytes, false)
+		masked := maskTypeScript(rawBytes, true)
 
-		// Extract defineServiceSource("name", { from: { kind, location }, auth?, headers? }).
-		for _, m := range defineServiceSourceRe.FindAllSubmatchIndex(stripped, -1) {
-			name := string(stripped[m[2]:m[3]])
-			optsStart := m[1] - 1
-			optsEnd := matchingBraceEnd(masked, optsStart)
-			if optsEnd <= optsStart {
+		// Extract defineServiceSource("name", { from, auth?, security?, headers? }) across both full and shorthand forms.
+		for _, decl := range extractFileServiceSources(rawBytes, stripped, masked, f.Path) {
+			// Retain invalid declarations verbatim so downstream validation surfaces their exact ParseError.
+			if decl.ParseError != "" {
+				sources = append(sources, decl)
 				continue
 			}
-			optsText := stripped[optsStart+1 : optsEnd]
-			decl := ProjectServiceSourceDecl{
-				Name:       name,
-				SourceFile: f.Path,
-			}
-			// Parse nested `from: { kind, location }`.
-			if fromBody, ok := extractNamedObjectProperty(optsText, masked[optsStart+1:optsEnd], "from"); ok {
-				for _, kv := range findTopLevelObjectStringFields(fromBody) {
-					if kv.key == "kind" {
-						decl.FromKind = kv.value
-					} else if kv.key == "location" {
-						decl.Location = kv.value
-					}
+			fingerprint := serviceSourceFingerprint(decl)
+			// Flag conflicting definitions under the same name (across resolved location, headers, auth, or security)
+			// instead of silently dropping the second declaration.
+			if prev, exists := seenSourceFingerprint[decl.Name]; exists {
+				if prev != fingerprint {
+					decl.ParseError = fmt.Sprintf("conflicting defineServiceSource definition for %q", decl.Name)
+					sources = append(sources, decl)
 				}
+				continue
 			}
-			// Parse nested `headers: { "Header": "value" }`.
-			if headersBody, ok := extractNamedObjectProperty(optsText, masked[optsStart+1:optsEnd], "headers"); ok {
-				headers := make(map[string]string)
-				for _, kv := range findTopLevelObjectStringFields(headersBody) {
-					headers[kv.key] = kv.value
-				}
-				if len(headers) > 0 {
-					decl.Headers = headers
-					decl.HasHeaders = true
-				}
-			}
-			// Preserve static auth object literal text for import overlay compilation.
-			if authBody, ok := extractNamedPropertyRaw(optsText, masked[optsStart+1:optsEnd], "auth"); ok {
-				decl.HasAuth = true
-				decl.RawAuthSpec = strings.TrimSpace(string(authBody))
-			}
-			key := name + "\x00" + decl.FromKind + "\x00" + decl.Location
-			if !seenSource[key] {
-				seenSource[key] = true
-				sources = append(sources, decl)
-			}
+			seenSourceFingerprint[decl.Name] = fingerprint
+			sources = append(sources, decl)
 		}
 
-		// Extract useService("ref", { version?: "..." }).
+		// Extract useService("ref" | "ref@version", { version?: "..." }).
 		for _, m := range useServiceRe.FindAllSubmatchIndex(stripped, -1) {
-			ref := string(stripped[m[2]:m[3]])
-			version := extractOptionalSecondArgVersion(stripped, masked, m[1])
-			key := ref + "\x00" + version
-			if !seenSvc[key] {
-				seenSvc[key] = true
-				serviceRefs = append(serviceRefs, ProjectServiceRefDecl{Ref: ref, Version: version, SourceFile: f.Path})
+			ref, inlineVer := splitInlineVersionedRef(string(stripped[m[2]:m[3]]))
+			explicitVer := extractOptionalSecondArgVersion(stripped, masked, m[1])
+			for _, version := range effectiveRefVersions(inlineVer, explicitVer) {
+				key := ref + "\x00" + version
+				// Deduplicate identical (ref, version) pairs across repeated useService calls in the project.
+				if !seenSvc[key] {
+					seenSvc[key] = true
+					serviceRefs = append(serviceRefs, ProjectServiceRefDecl{Ref: ref, Version: version, SourceFile: f.Path})
+				}
 			}
 		}
 
-		// Extract useApp("name", { version?: "...", team?: "..." }).
+		// Extract useApp("name" | "name@version", { version?: "...", team?: "..." }).
 		for _, m := range useAppRe.FindAllSubmatchIndex(stripped, -1) {
-			name := string(stripped[m[2]:m[3]])
-			version, team := extractOptionalSecondArgVersionTeam(stripped, masked, m[1])
-			key := name + "\x00" + version + "\x00" + team
-			if !seenApp[key] {
-				seenApp[key] = true
-				appRefs = append(appRefs, ProjectAppRefDecl{Name: name, Version: version, Team: team, SourceFile: f.Path})
+			name, inlineVer := splitInlineVersionedRef(string(stripped[m[2]:m[3]]))
+			explicitVer, team := extractOptionalSecondArgVersionTeam(stripped, masked, m[1])
+			for _, version := range effectiveRefVersions(inlineVer, explicitVer) {
+				key := name + "\x00" + version + "\x00" + team
+				// Deduplicate identical (name, version, team) tuples across repeated useApp calls in the project.
+				if !seenApp[key] {
+					seenApp[key] = true
+					appRefs = append(appRefs, ProjectAppRefDecl{Name: name, Version: version, Team: team, SourceFile: f.Path})
+				}
 			}
 		}
 	}
 
-	sort.Slice(sources, func(i, j int) bool { return sources[i].Name < sources[j].Name })
-	sort.Slice(serviceRefs, func(i, j int) bool { return serviceRefs[i].Ref < serviceRefs[j].Ref })
-	sort.Slice(appRefs, func(i, j int) bool { return appRefs[i].Name < appRefs[j].Name })
+	sort.Slice(sources, func(i, j int) bool {
+		// Sort primarily by service source name, breaking ties deterministically by declaring file path.
+		if sources[i].Name != sources[j].Name {
+			return sources[i].Name < sources[j].Name
+		}
+		return sources[i].SourceFile < sources[j].SourceFile
+	})
+	sort.Slice(serviceRefs, func(i, j int) bool {
+		// Sort service refs deterministically by ref and version for stable GraphQL queries.
+		if serviceRefs[i].Ref != serviceRefs[j].Ref {
+			return serviceRefs[i].Ref < serviceRefs[j].Ref
+		}
+		return serviceRefs[i].Version < serviceRefs[j].Version
+	})
+	sort.Slice(appRefs, func(i, j int) bool {
+		// Sort app refs deterministically by name and version for stable GraphQL queries.
+		if appRefs[i].Name != appRefs[j].Name {
+			return appRefs[i].Name < appRefs[j].Name
+		}
+		return appRefs[i].Version < appRefs[j].Version
+	})
 	return sources, serviceRefs, appRefs
+}
+
+// splitInlineVersionedRef splits an optional trailing "@version" selector while preserving leading "@scope/name".
+func splitInlineVersionedRef(raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	at := strings.LastIndex(trimmed, "@")
+	// Ignore missing or leading '@' characters so scoped names like "@acme/jira" stay intact when unversioned.
+	if at <= 0 {
+		return trimmed, ""
+	}
+	base := strings.TrimSpace(trimmed[:at])
+	ver := strings.TrimSpace(trimmed[at+1:])
+	// Keep malformed dangling '@' references whole so downstream validation rejects them explicitly.
+	if base == "" || ver == "" {
+		return trimmed, ""
+	}
+	return base, ver
+}
+
+// effectiveRefVersions merges inline "@version" and explicit `{ version }` pins, preserving conflicts so sync rejects them.
+func effectiveRefVersions(inlineVer, explicitVer string) []string {
+	// Return both versions when inline and explicit pins disagree so sync's conflict check fails closed.
+	if inlineVer != "" && explicitVer != "" && inlineVer != explicitVer {
+		return []string{inlineVer, explicitVer}
+	}
+	// Prefer the populated pin when at most one version source was specified.
+	if inlineVer != "" {
+		return []string{inlineVer}
+	}
+	return []string{explicitVer}
+}
+
+// extractFileServiceSources scans one comment/string-masked TypeScript file for defineServiceSource(...) calls.
+func extractFileServiceSources(rawSource, stripped, masked []byte, filePath string) []ProjectServiceSourceDecl {
+	callees := resolveDefineServiceSourceCallees(rawSource)
+	var out []ProjectServiceSourceDecl
+	n := len(masked)
+	for i := 0; i < n; i++ {
+		// Skip non-identifier bytes when scanning for defineServiceSource call sites.
+		if !isIdentStart(masked[i]) {
+			continue
+		}
+		// Avoid matching substrings inside a longer identifier token.
+		if i > 0 && isIdentPart(masked[i-1]) {
+			continue
+		}
+		ident, identEnd, ok := readIdentAt(masked, i)
+		// Skip positions that failed to form a complete identifier token.
+		if !ok {
+			continue
+		}
+		// Advance the outer loop cursor to the end of the current identifier token.
+		start := i
+		i = identEnd - 1
+		// Ignore unrelated identifiers that are not bound to defineServiceSource.
+		if !callees[ident] {
+			continue
+		}
+		// Ignore member calls such as `registry.defineServiceSource(...)` and local `function defineServiceSource(...)` defs.
+		if isPropertyAccess(masked, start) || isPrecededByKeyword(masked, start, "function") {
+			continue
+		}
+		openParen := skipWS(masked, identEnd)
+		// Ignore bare identifier references (such as imports or re-exports) that are not call expressions.
+		if openParen >= n || masked[openParen] != '(' {
+			continue
+		}
+		// Ignore `import { defineServiceSource }` or type signatures where `(` is absent; here `(` starts a call.
+		closeParen := matchingParenEnd(stripped, openParen)
+		// Record unterminated call expressions explicitly so sync fails closed rather than skipping them.
+		if closeParen <= openParen {
+			out = append(out, ProjectServiceSourceDecl{
+				SourceFile: filePath,
+				ParseError: "unterminated defineServiceSource(...) call",
+			})
+			break
+		}
+		rawArgs := string(stripped[openParen+1 : closeParen])
+		out = append(out, parseDefineServiceSourceCall(rawArgs, filePath))
+		i = closeParen
+	}
+	return out
+}
+
+// resolveDefineServiceSourceCallees returns local identifier names bound to defineServiceSource from @fused/services.
+func resolveDefineServiceSourceCallees(rawSource []byte) map[string]bool {
+	callees := map[string]bool{"defineServiceSource": true}
+	for _, b := range parseImportBindings(rawSource) {
+		// Honor aliased imports like `import { defineServiceSource as defSrc } from "@fused/services"`.
+		if b.pkg == "@fused/services" && b.imported == "defineServiceSource" && b.local != "" {
+			callees[b.local] = true
+		}
+	}
+	return callees
+}
+
+// isPrecededByKeyword reports whether the token at idx is immediately preceded by the given ASCII keyword.
+func isPrecededByKeyword(masked []byte, idx int, keyword string) bool {
+	end := idx
+	for end > 0 && (masked[end-1] == ' ' || masked[end-1] == '\t' || masked[end-1] == '\n' || masked[end-1] == '\r') {
+		end--
+	}
+	start := end - len(keyword)
+	// Reject when there are too few preceding bytes or when the keyword is part of a longer identifier.
+	if start < 0 || (start > 0 && isIdentPart(masked[start-1])) {
+		return false
+	}
+	return string(masked[start:end]) == keyword
+}
+
+// matchingParenEnd finds the closing ')' index matching openIdx on comment-stripped source bytes while skipping strings.
+func matchingParenEnd(stripped []byte, openIdx int) int {
+	// Require openIdx to point directly at '(' before counting nested parentheses.
+	if openIdx < 0 || openIdx >= len(stripped) || stripped[openIdx] != '(' {
+		return -1
+	}
+	depth := 0
+	for i := openIdx; i < len(stripped); i++ {
+		ch := stripped[i]
+		// Skip quoted and template literals so embedded parentheses never skew call boundary detection.
+		if ch == '\'' || ch == '"' || ch == '`' {
+			end, closed := skipQuotedLiteralClosed(stripped, i)
+			// Fail closed when an unterminated string literal prevents unambiguous parenthesis matching.
+			if !closed {
+				return -1
+			}
+			i = end - 1
+			continue
+		}
+		// Track nested parenthesis depth until the matching outer ')' closes the call expression.
+		if ch == '(' {
+			depth++
+		} else if ch == ')' {
+			depth--
+			// Return immediately upon closing the outermost call parenthesis.
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // extractOptionalSecondArgVersion reads an optional literal version from `, { version: "..." })`.
@@ -1657,90 +1843,4 @@ func extractOptionalSecondArgVersionTeam(stripped, masked []byte, afterFirstArg 
 		}
 	}
 	return version, team
-}
-
-// extractNamedObjectProperty locates a direct `prop: { ... }` member and returns its inner bytes.
-func extractNamedObjectProperty(stripped, masked []byte, propName string) ([]byte, bool) {
-	raw, ok := extractNamedPropertyRaw(stripped, masked, propName)
-	if !ok {
-		return nil, false
-	}
-	trimmed := strings.TrimSpace(string(raw))
-	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
-		return nil, false
-	}
-	return []byte(trimmed[1 : len(trimmed)-1]), true
-}
-
-// extractNamedPropertyRaw returns the raw expression slice for a direct object property at depth 0.
-func extractNamedPropertyRaw(stripped, masked []byte, propName string) ([]byte, bool) {
-	depth := 0
-	i := 0
-	n := len(stripped)
-	for i < n {
-		ch := stripped[i]
-		if ch == '\'' || ch == '"' || ch == '`' {
-			i = skipQuotedLiteral(stripped, i)
-			continue
-		}
-		switch ch {
-		case '{', '[', '(':
-			depth++
-			i++
-		case '}', ']', ')':
-			if depth > 0 {
-				depth--
-			}
-			i++
-		default:
-			if depth == 0 && isIdentStart(ch) {
-				start := i
-				for i < n && isIdentPart(stripped[i]) {
-					i++
-				}
-				if string(stripped[start:i]) == propName {
-					colon := skipWS(stripped, i)
-					if colon < n && stripped[colon] == ':' {
-						valStart := skipWS(stripped, colon+1)
-						valEnd := findValueEnd(stripped, masked, valStart)
-						if valEnd > valStart {
-							return stripped[valStart:valEnd], true
-						}
-					}
-				}
-				continue
-			}
-			i++
-		}
-	}
-	return nil, false
-}
-
-// findValueEnd scans from valStart to the matching delimiter end or top-level comma.
-func findValueEnd(stripped, masked []byte, valStart int) int {
-	depth := 0
-	for i := valStart; i < len(stripped); i++ {
-		ch := stripped[i]
-		if ch == '\'' || ch == '"' || ch == '`' {
-			i = skipQuotedLiteral(stripped, i) - 1
-			continue
-		}
-		switch ch {
-		case '{', '[', '(':
-			depth++
-		case '}', ']', ')':
-			if depth == 0 {
-				return i
-			}
-			depth--
-			if depth == 0 && (masked[valStart] == '{' || masked[valStart] == '[') {
-				return i + 1
-			}
-		case ',':
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return len(stripped)
 }

@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Usefused/cli/internal/api"
@@ -82,14 +85,14 @@ type contractDiffEntry struct {
 
 // projectSyncReport is emitted in both human output and --json mode.
 type projectSyncReport struct {
-	Mode              string              `json:"mode"`
-	InSync            bool                `json:"in_sync"`
-	ImportsApplied    []string            `json:"imports_applied,omitempty"`
-	GeneratedFiles    []string            `json:"generated_files"`
-	RemovedFiles      []string            `json:"removed_files,omitempty"`
-	PreservedPins     []string            `json:"preserved_pins,omitempty"`
-	ContractDiff      []contractDiffEntry `json:"contract_diff,omitempty"`
-	Drift             []string            `json:"drift,omitempty"`
+	Mode           string              `json:"mode"`
+	InSync         bool                `json:"in_sync"`
+	ImportsApplied []string            `json:"imports_applied,omitempty"`
+	GeneratedFiles []string            `json:"generated_files"`
+	RemovedFiles   []string            `json:"removed_files,omitempty"`
+	PreservedPins  []string            `json:"preserved_pins,omitempty"`
+	ContractDiff   []contractDiffEntry `json:"contract_diff,omitempty"`
+	Drift          []string            `json:"drift,omitempty"`
 }
 
 // projectSyncOptions controls read-only checking, pin updates, and project root selection.
@@ -154,6 +157,10 @@ func runProjectSync(client *api.Client, opts projectSyncOptions) (projectSyncRep
 	}
 	allFiles := collectUniqueProjectFiles(projects)
 	sources, svcRefs, appRefs := configfile.ExtractProjectDeclarations(allFiles)
+	// Reject malformed, dynamic, conflicting, or templated-header defineServiceSource declarations in all modes.
+	if err := configfile.ValidateServiceSourceDecls(sources); err != nil {
+		return projectSyncReport{}, err
+	}
 	mode := "sync"
 	// Surface the active execution mode accurately for both human and JSON reports.
 	if opts.check {
@@ -163,9 +170,14 @@ func runProjectSync(client *api.Client, opts projectSyncOptions) (projectSyncRep
 	}
 	report := projectSyncReport{Mode: mode}
 
-	// Only mutating sync runs submit defineServiceSource contracts and compiled overlays.
-	if !opts.check && len(sources) > 0 {
-		applied, err := submitDefinedServiceSources(client, absRoot, sources)
+	// Build and validate all local defineServiceSource requests and compiled overlays in every mode (including --check).
+	preparedImports, err := prepareDefinedServiceSourceImports(absRoot, sources)
+	if err != nil {
+		return report, err
+	}
+	// Only mutating sync runs submit prepared defineServiceSource contracts to Registry.
+	if !opts.check && len(preparedImports) > 0 {
+		applied, err := submitPreparedServiceSources(client, preparedImports)
 		// Import failures abort before lockfile or generated declarations are updated.
 		if err != nil {
 			return report, err
@@ -259,41 +271,65 @@ func collectUniqueProjectFiles(projects []configfile.DiscoveredProject) []config
 	return out
 }
 
-// submitDefinedServiceSources compiles ImportOverlay metadata and submits each declared source through import plan/apply.
-func submitDefinedServiceSources(client *api.Client, absRoot string, sources []configfile.ProjectServiceSourceDecl) ([]string, error) {
-	applied := make([]string, 0, len(sources))
+type preparedServiceSourceImport struct {
+	name string
+	req  api.SpecImportPlanRequest
+}
+
+// prepareDefinedServiceSourceImports validates local spec paths and compiles ImportOverlay v2 payloads read-only before network calls.
+func prepareDefinedServiceSourceImports(absRoot string, sources []configfile.ProjectServiceSourceDecl) ([]preparedServiceSourceImport, error) {
+	prepared := make([]preparedServiceSourceImport, 0, len(sources))
 	for _, src := range sources {
 		req, err := buildServiceSourceImportRequest(absRoot, src)
-		// Local source or overlay errors stop before contacting Registry.
+		// Fail closed locally when a spec path escapes root, is missing, or has invalid auth/security/headers.
 		if err != nil {
-			return applied, fmt.Errorf("defineServiceSource %q: %w", src.Name, err)
+			return nil, fmt.Errorf("defineServiceSource %q: %w", src.Name, err)
 		}
-		planResp, err := client.PlanSpecImport(req)
+		prepared = append(prepared, preparedServiceSourceImport{name: src.Name, req: req})
+	}
+	return prepared, nil
+}
+
+// submitPreparedServiceSources submits pre-validated defineServiceSource import requests through Registry import plan/apply.
+func submitPreparedServiceSources(client *api.Client, prepared []preparedServiceSourceImport) ([]string, error) {
+	applied := make([]string, 0, len(prepared))
+	for _, item := range prepared {
+		planResp, err := client.PlanSpecImport(item.req)
 		// A failed import plan never proceeds to apply.
 		if err != nil {
-			return applied, fmt.Errorf("plan import for defineServiceSource %q: %w", src.Name, err)
+			return applied, fmt.Errorf("plan import for defineServiceSource %q: %w", item.name, err)
 		}
 		// Apply only when Registry produced a reviewable plan with mutations to commit.
 		if planResp.PlanID != "" && planResp.Action != "noop" && planResp.Action != "unchanged" {
 			if _, err := client.ApplySpecImport(planResp.PlanID, planResp.ReviewHash); err != nil {
-				return applied, fmt.Errorf("apply import for defineServiceSource %q: %w", src.Name, err)
+				return applied, fmt.Errorf("apply import for defineServiceSource %q: %w", item.name, err)
 			}
 		}
-		applied = append(applied, src.Name)
+		applied = append(applied, item.name)
 	}
 	return applied, nil
 }
 
 // buildServiceSourceImportRequest translates a static defineServiceSource declaration into a SpecImportPlanRequest plus compiled ImportOverlay.
 func buildServiceSourceImportRequest(absRoot string, src configfile.ProjectServiceSourceDecl) (api.SpecImportPlanRequest, error) {
+	// Surface static parse or header validation failures captured during declaration scanning immediately.
+	if src.ParseError != "" {
+		return api.SpecImportPlanRequest{}, errors.New(src.ParseError)
+	}
 	slug := safeConfigFileName(src.Name)
 	// Reject declarations without a usable service name or source location.
 	if slug == "" || strings.TrimSpace(src.Location) == "" {
 		return api.SpecImportPlanRequest{}, errors.New("requires a valid name and from.location")
 	}
+	sourceFormat, err := mapServiceSourceFormat(src.FromKind)
+	// Reject unsupported or missing defineServiceSource protocol kinds before reading specs or contacting Registry.
+	if err != nil {
+		return api.SpecImportPlanRequest{}, err
+	}
 	req := api.SpecImportPlanRequest{
-		Name: src.Name,
-		Slug: slug,
+		Name:         src.Name,
+		Slug:         slug,
+		SourceFormat: sourceFormat,
 	}
 	loc := strings.TrimSpace(src.Location)
 	// Remote URLs pass through as source_url; local files are read strictly within absRoot.
@@ -339,287 +375,980 @@ func buildServiceSourceImportRequest(absRoot string, src configfile.ProjectServi
 	return req, nil
 }
 
-// compileServiceSourceImportOverlay compiles auth and header declarations into ImportOverlay schema version 2.
-func compileServiceSourceImportOverlay(src configfile.ProjectServiceSourceDecl) (*importOverlayPayload, error) {
-	// Return nil when neither auth nor headers were declared so ordinary specs skip an empty overlay.
-	if !src.HasAuth && !src.HasHeaders {
-		return nil, nil
+// mapServiceSourceFormat maps a defineServiceSource protocol kind to its canonical import source_format identifier.
+func mapServiceSourceFormat(fromKind string) (string, error) {
+	// Map each supported authoring protocol onto its canonical Registry/Engine wire source_format token.
+	switch strings.TrimSpace(fromKind) {
+	case "openapi":
+		return "openapi", nil
+	case "mcp":
+		return "mcp", nil
+	case "a2a":
+		return "a2a", nil
+	case "googleDiscovery", "google_discovery":
+		// Normalize camelCase TS googleDiscovery onto snake_case wire format matching Registry ImportSourceFormatGoogleDiscovery.
+		return "google_discovery", nil
+	case "graphql":
+		return "graphql", nil
+	case "swagger2":
+		return "swagger2", nil
+	case "postman":
+		return "postman", nil
+	case "asyncapi":
+		return "asyncapi", nil
+	case "":
+		return "", errors.New("requires a valid from.kind protocol")
+	default:
+		return "", fmt.Errorf("unsupported defineServiceSource protocol %q", fromKind)
 	}
-	overlay := &importOverlayPayload{SchemaVersion: 2}
-	// Compile static default headers using Registry's canonical default_headers shape.
-	if src.HasHeaders && len(src.Headers) > 0 {
-		headers := make(map[string]string, len(src.Headers))
-		for k, v := range src.Headers {
-			trimmedKey := strings.TrimSpace(k)
-			if trimmedKey == "" {
-				return nil, errors.New("header name must not be empty")
-			}
-			headers[trimmedKey] = v
-		}
-		overlay.DefaultHeaders = headers
-	}
-	// Compile literal auth object or array specs without executing TypeScript.
-	if src.HasAuth && strings.TrimSpace(src.RawAuthSpec) != "" {
-		authConfigs, err := parseStaticAuthSpecToOverlay(src.RawAuthSpec)
-		if err != nil {
-			return nil, fmt.Errorf("compile auth overlay: %w", err)
-		}
-		overlay.AuthConfigs = authConfigs
-	}
-	return overlay, nil
+}
+
+// overlayOAuth2Flow mirrors Registry models.OAuth2FlowContract JSON wire fields.
+type overlayOAuth2Flow struct {
+	AuthorizationURL       string            `json:"authorization_url,omitempty"`
+	DeviceAuthorizationURL string            `json:"device_authorization_url,omitempty"`
+	TokenURL               string            `json:"token_url,omitempty"`
+	RefreshURL             string            `json:"refresh_url,omitempty"`
+	Scopes                 map[string]string `json:"scopes"`
+}
+
+// overlayAuthConfig mirrors Registry models.AuthConfig JSON wire fields accepted by importoverlay.Decode.
+type overlayAuthConfig struct {
+	Name                    string                       `json:"name"`
+	Type                    string                       `json:"type"`
+	Scheme                  string                       `json:"scheme,omitempty"`
+	BasicPasswordMode       string                       `json:"basic_password_mode,omitempty"`
+	Location                string                       `json:"location,omitempty"`
+	KeyName                 string                       `json:"key_name,omitempty"`
+	OpenIDConnectURL        string                       `json:"open_id_connect_url,omitempty"`
+	OAuth2MetadataURL       string                       `json:"oauth2_metadata_url,omitempty"`
+	OAuth2Flows             map[string]overlayOAuth2Flow `json:"oauth2_flows,omitempty"`
+	PKCERequired            bool                         `json:"pkce_required,omitempty"`
+	ScopesDelimiter         string                       `json:"scopes_delimiter,omitempty"`
+	TokenEndpointAuthMethod string                       `json:"token_endpoint_auth_method,omitempty"`
+}
+
+// overlaySecurityRequirement mirrors Registry models.SecurityRequirement JSON wire fields.
+type overlaySecurityRequirement struct {
+	Scheme string   `json:"scheme"`
+	Scopes []string `json:"scopes"`
+}
+
+// overlaySecurityAlternative mirrors Registry models.SecurityAlternative JSON wire fields.
+type overlaySecurityAlternative struct {
+	Schemes []overlaySecurityRequirement `json:"schemes"`
 }
 
 // importOverlayPayload mirrors backend/internal/registry/importoverlay ImportOverlay schema v2 fields needed for sync.
 type importOverlayPayload struct {
-	SchemaVersion  int               `json:"schema_version"`
-	DefaultHeaders map[string]string `json:"default_headers,omitempty"`
-	AuthConfigs    []map[string]any  `json:"auth_configs,omitempty"`
+	SchemaVersion        int                          `json:"schema_version"`
+	DefaultHeaders       map[string]string            `json:"default_headers,omitempty"`
+	AuthConfigs          []overlayAuthConfig          `json:"auth_configs,omitempty"`
+	SecurityRequirements []overlaySecurityAlternative `json:"security_requirements,omitempty"`
 }
 
-// parseStaticAuthSpecToOverlay extracts literal auth objects from TS syntax into ImportOverlay auth_configs entries.
-func parseStaticAuthSpecToOverlay(raw string) ([]map[string]any, error) {
-	trimmed := strings.TrimSpace(raw)
-	// Support both single object `{ type: "bearer", ... }` and array `[{ ... }, ...]`.
-	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-		inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-		if inner == "" {
-			return nil, nil
-		}
-		return splitAuthObjectLiterals(inner)
+// compileServiceSourceImportOverlay compiles static headers, auth schemes, and security tuples into ImportOverlay schema v2.
+func compileServiceSourceImportOverlay(src configfile.ProjectServiceSourceDecl) (*importOverlayPayload, error) {
+	// Propagate any parse error recorded during static TypeScript scanning.
+	if src.ParseError != "" {
+		return nil, errors.New(src.ParseError)
 	}
-	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
-		entry, err := parseSimpleTSObjectToMap(trimmed[1 : len(trimmed)-1])
+	// Security tuples reference declared auth scheme names and cannot appear without an auth block.
+	if src.HasSecurity && (!src.HasAuth || strings.TrimSpace(src.RawAuthSpec) == "") {
+		return nil, errors.New("compile security overlay: security requires an auth declaration")
+	}
+	// Explicit auth flags with blank specs indicate malformed input rather than an omitted auth policy.
+	if src.HasAuth && strings.TrimSpace(src.RawAuthSpec) == "" {
+		return nil, errors.New("compile auth overlay: auth declaration cannot be empty")
+	}
+	// Return nil when neither auth, security, nor headers were declared so ordinary specs skip an empty overlay.
+	if !src.HasAuth && !src.HasSecurity && !src.HasHeaders && len(src.Headers) == 0 {
+		return nil, nil
+	}
+	overlay := &importOverlayPayload{SchemaVersion: 2}
+	// Validate and copy static default headers using Registry's canonical default_headers rules.
+	if src.HasHeaders || len(src.Headers) > 0 {
+		if err := configfile.ValidateServiceSourceHeaders(src.Headers); err != nil {
+			return nil, fmt.Errorf("compile headers overlay: %w", err)
+		}
+		if len(src.Headers) > 0 {
+			headers := make(map[string]string, len(src.Headers))
+			for k, v := range src.Headers {
+				headers[k] = v
+			}
+			overlay.DefaultHeaders = headers
+		}
+	}
+	// Lower ergonomic TS auth declarations and security tuples into canonical Registry AuthConfigs + SecurityRequirements.
+	if src.HasAuth {
+		authConfigs, secReqs, err := lowerStaticAuthPolicyToOverlay(src.RawAuthSpec, src.HasSecurity, src.RawSecuritySpec)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("compile auth overlay: %w", err)
 		}
-		return []map[string]any{entry}, nil
+		overlay.AuthConfigs = authConfigs
+		overlay.SecurityRequirements = secReqs
 	}
-	return nil, fmt.Errorf("auth declaration must be a static object or array literal")
+	// Omit the overlay envelope completely if only an empty headers `{}` literal was supplied without auth.
+	if len(overlay.DefaultHeaders) == 0 && len(overlay.AuthConfigs) == 0 && len(overlay.SecurityRequirements) == 0 {
+		return nil, nil
+	}
+	return overlay, nil
 }
 
-// splitAuthObjectLiterals splits top-level object literals inside an auth array declaration while skipping strings.
-func splitAuthObjectLiterals(inner string) ([]map[string]any, error) {
-	var out []map[string]any
-	depth := 0
-	start := -1
-	inQuote := byte(0)
-	for i := 0; i < len(inner); i++ {
-		ch := inner[i]
-		// Ignore braces and commas embedded inside quoted literals so string values cannot corrupt object boundaries.
-		if inQuote != 0 {
-			if ch == '\\' && i+1 < len(inner) {
-				i++
-				continue
-			}
-			if ch == inQuote {
-				inQuote = 0
-			}
-			continue
+type normalizedAuthEntry struct {
+	defaultName     string
+	explicitName    string
+	hasExplicitName bool
+	defaultIsAuto   bool
+	kind            string
+	obj             configfile.TSObject
+}
+
+// lowerStaticAuthPolicyToOverlay parses static TS auth and optional security literals into canonical ImportOverlay v2 structures.
+func lowerStaticAuthPolicyToOverlay(rawAuth string, hasSecurity bool, rawSecurity string) ([]overlayAuthConfig, []overlaySecurityAlternative, error) {
+	parsedAuth, err := configfile.ParseStaticTSLiteral(rawAuth)
+	// Reject dynamic identifiers, function calls, template interpolations, or syntax errors in auth literals.
+	if err != nil {
+		return nil, nil, err
+	}
+	entries, err := normalizeAuthDeclarations(parsedAuth)
+	if err != nil {
+		return nil, nil, err
+	}
+	authConfigs := make([]overlayAuthConfig, 0, len(entries))
+	configsByName := make(map[string]overlayAuthConfig, len(entries))
+	for _, entry := range entries {
+		cfg, lowerErr := lowerOneAuthEntry(entry)
+		if lowerErr != nil {
+			return nil, nil, lowerErr
 		}
-		if ch == '\'' || ch == '"' || ch == '`' {
-			inQuote = ch
-			continue
+		// Reject duplicate scheme names so security requirement tuples stay unambiguous.
+		if _, exists := configsByName[cfg.Name]; exists {
+			return nil, nil, fmt.Errorf("duplicate auth scheme name %q", cfg.Name)
 		}
-		if ch == '{' {
-			if depth == 0 {
-				start = i
-			}
-			depth++
-			continue
+		configsByName[cfg.Name] = cfg
+		authConfigs = append(authConfigs, cfg)
+	}
+	// Default to OR across all declared auth schemes when explicit security tuples are omitted,
+	// preventing formats without native auth metadata (GraphQL, MCP) from leaving operations anonymous.
+	if !hasSecurity {
+		reqs := make([]overlaySecurityAlternative, 0, len(authConfigs))
+		for _, cfg := range authConfigs {
+			reqs = append(reqs, overlaySecurityAlternative{
+				Schemes: []overlaySecurityRequirement{
+					{Scheme: cfg.Name, Scopes: []string{}},
+				},
+			})
 		}
-		if ch == '}' {
-			depth--
-			// Reject stray closing braces rather than silently accepting malformed auth arrays.
-			if depth < 0 {
-				return nil, errors.New("unbalanced braces in auth array literal")
+		return authConfigs, reqs, nil
+	}
+	// Explicit security matrices must be a static non-empty array of OR requirement tuples.
+	if strings.TrimSpace(rawSecurity) == "" {
+		return nil, nil, errors.New("security declaration cannot be empty")
+	}
+	parsedSec, err := configfile.ParseStaticTSLiteral(rawSecurity)
+	if err != nil {
+		return nil, nil, fmt.Errorf("security: %w", err)
+	}
+	secArr, ok := parsedSec.([]any)
+	// Reject non-array security specifications (such as bare strings or objects) that violate OR-of-AND structure.
+	if !ok {
+		return nil, nil, errors.New("security must be a static array of requirement tuples")
+	}
+	// Forbid an empty `security: []` slice so omitempty never drops security_requirements silently.
+	if len(secArr) == 0 {
+		return nil, nil, errors.New("security must contain at least one requirement tuple")
+	}
+	reqs := make([]overlaySecurityAlternative, 0, len(secArr))
+	for _, tuple := range secArr {
+		alt, tupleErr := lowerSecurityTuple(tuple, configsByName)
+		if tupleErr != nil {
+			return nil, nil, tupleErr
+		}
+		reqs = append(reqs, alt)
+	}
+	return authConfigs, reqs, nil
+}
+
+// normalizeAuthDeclarations normalizes array, single tagged-object, and ergonomic keyed-map auth forms into ordered entries.
+func normalizeAuthDeclarations(rawAuth any) ([]normalizedAuthEntry, error) {
+	switch v := rawAuth.(type) {
+	case []any:
+		// Empty auth arrays leave authentication undefined and must fail loudly.
+		if len(v) == 0 {
+			return nil, errors.New("auth declaration requires at least one scheme")
+		}
+		out := make([]normalizedAuthEntry, 0, len(v))
+		for idx, item := range v {
+			obj, ok := item.(configfile.TSObject)
+			// Every element of an auth array must be a tagged static object literal.
+			if !ok {
+				return nil, errors.New("auth array elements must be static object literals")
 			}
-			if depth == 0 && start >= 0 {
-				entry, err := parseSimpleTSObjectToMap(inner[start+1 : i])
+			entry, err := normalizeTaggedAuthObject(obj, idx)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, entry)
+		}
+		return out, nil
+	case configfile.TSObject:
+		// Empty auth objects declare zero schemes and must fail rather than leaving operations anonymous.
+		if len(v.Fields) == 0 {
+			return nil, errors.New("auth declaration cannot be empty")
+		}
+		// Distinguish a single tagged object `{ type: "bearer", ... }` from a keyed auth map `{ bearer: { ... } }`.
+		if typeField, hasTopType := v.Lookup("type"); hasTopType {
+			// A non-object `type` value indicates a tagged auth object (or malformed `{ type: true }` to be rejected there).
+			if _, typeValIsObj := typeField.Value.(configfile.TSObject); !typeValIsObj {
+				entry, err := normalizeTaggedAuthObject(v, 0)
 				if err != nil {
 					return nil, err
 				}
-				out = append(out, entry)
-				start = -1
+				return []normalizedAuthEntry{entry}, nil
 			}
-			continue
 		}
-		// Outside object literals only whitespace and separating commas are valid array elements.
-		if depth == 0 && ch != ',' && ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' {
-			return nil, fmt.Errorf("auth array elements must be static object literals (unexpected %q)", ch)
+		out := make([]normalizedAuthEntry, 0, len(v.Fields))
+		for _, field := range v.Fields {
+			entry, err := expandKeyedAuthField(field)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, entry)
 		}
+		return out, nil
+	default:
+		return nil, errors.New("auth declaration must be a static object or array literal")
 	}
-	// Fail closed on unclosed strings or braces.
-	if inQuote != 0 {
-		return nil, errors.New("unterminated string literal in auth array literal")
-	}
-	if depth != 0 {
-		return nil, errors.New("unbalanced braces in auth array literal")
-	}
-	return out, nil
 }
 
-// parseSimpleTSObjectToMap converts static string/boolean key-value pairs inside a TS auth object literal,
-// failing closed on unsupported expression shapes so fields are never silently dropped.
-func parseSimpleTSObjectToMap(body string) (map[string]any, error) {
-	result := make(map[string]any)
-	// Split top-level comma-separated members while respecting quoted values and nested braces.
-	parts := splitTopLevelComma(body)
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+// normalizeTaggedAuthObject validates a single `{ type: "...", name?: "...", ... }` auth declaration.
+func normalizeTaggedAuthObject(obj configfile.TSObject, index int) (normalizedAuthEntry, error) {
+	typeField, ok := obj.Lookup("type")
+	// Tagged auth objects require an explicit non-empty string discriminator.
+	if !ok {
+		return normalizedAuthEntry{}, errors.New("auth entry requires a non-empty static type string")
+	}
+	rawType, isStr := typeField.Value.(string)
+	// Reject boolean, array, or blank `type` values so scheme dispatch stays deterministic.
+	if !isStr || strings.TrimSpace(rawType) == "" {
+		return normalizedAuthEntry{}, errors.New("auth entry requires a non-empty static type string")
+	}
+	rawType = strings.TrimSpace(rawType)
+	kind, known := canonicalAuthKind(rawType)
+	// Reject unrecognized scheme types before lowering into Registry models.AuthConfig.
+	if !known {
+		return normalizedAuthEntry{}, fmt.Errorf("unsupported auth type %q", rawType)
+	}
+	explicitName, hasExplicit, err := readOptionalAuthName(obj)
+	if err != nil {
+		return normalizedAuthEntry{}, err
+	}
+	return normalizedAuthEntry{
+		defaultName:     fmt.Sprintf("%s_%d", rawType, index),
+		explicitName:    explicitName,
+		hasExplicitName: hasExplicit,
+		defaultIsAuto:   true,
+		kind:            kind,
+		obj:             obj,
+	}, nil
+}
+
+// expandKeyedAuthField expands one entry from an ergonomic keyed auth map such as `{ bearer: { scheme: "bearer" } }`.
+func expandKeyedAuthField(field configfile.TSObjectField) (normalizedAuthEntry, error) {
+	key := strings.TrimSpace(field.Key)
+	// Reject blank map keys that cannot serve as scheme names.
+	if key == "" {
+		return normalizedAuthEntry{}, errors.New("auth map key must be non-empty")
+	}
+	keyKind, isKnownKind := canonicalAuthKind(key)
+	// Support boolean shorthand `{ bearer: true }`, `{ basic: true }`, or `{ mtls: true }` for parameterless schemes.
+	if boolVal, isBool := field.Value.(bool); isBool {
+		if !isKnownKind || !boolVal {
+			return normalizedAuthEntry{}, fmt.Errorf("unsupported boolean auth declaration entry %q", field.Key)
 		}
-		colonIdx := indexTopLevelColon(part)
-		// Reject shorthand properties, spreads, and malformed members instead of dropping them silently.
-		if colonIdx <= 0 {
-			return nil, fmt.Errorf("unsupported auth entry member %q; use static key: value pairs", part)
-		}
-		rawKey := strings.TrimSpace(part[:colonIdx])
-		key, err := parseTSObjectKey(rawKey)
-		if err != nil {
-			return nil, fmt.Errorf("invalid auth entry key %q: %w", rawKey, err)
-		}
-		val := strings.TrimSpace(part[colonIdx+1:])
-		// Accept only unescaped static string literals and booleans; fail closed on expressions or nested objects.
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			unquoted, uErr := unquoteTSStringLiteral(val)
-			if uErr != nil {
-				return nil, fmt.Errorf("invalid string value for auth field %q: %w", key, uErr)
+		return normalizedAuthEntry{
+			defaultName: key,
+			kind:        keyKind,
+			obj:         configfile.TSObject{},
+		}, nil
+	}
+	obj, isObj := field.Value.(configfile.TSObject)
+	// Non-boolean keyed auth entries must be static object literals.
+	if !isObj {
+		return normalizedAuthEntry{}, fmt.Errorf("unsupported auth declaration entry %q; expected an object or true", field.Key)
+	}
+	explicitName, hasExplicit, err := readOptionalAuthName(obj)
+	if err != nil {
+		return normalizedAuthEntry{}, err
+	}
+	// When the map key itself names a canonical auth kind (e.g. `bearer`, `apiKey`, `oauth2`), default `type` to that kind.
+	if isKnownKind {
+		if typeField, hasInnerType := obj.Lookup("type"); hasInnerType {
+			innerType, isStr := typeField.Value.(string)
+			// Reject non-string or blank inner `type` overrides on keyed auth entries.
+			if !isStr || strings.TrimSpace(innerType) == "" {
+				return normalizedAuthEntry{}, fmt.Errorf("auth entry %q type must be a non-empty string", key)
 			}
-			result[key] = unquoted
-		} else if val == "true" {
-			result[key] = true
-		} else if val == "false" {
-			result[key] = false
+			innerKind, innerKnown := canonicalAuthKind(strings.TrimSpace(innerType))
+			// Reject unknown inner auth types rather than falling back to the outer map key.
+			if !innerKnown {
+				return normalizedAuthEntry{}, fmt.Errorf("unsupported auth type %q on entry %q", innerType, key)
+			}
+			// Reject contradictory keyed entries such as `{ bearer: { type: "oauth2" } }`.
+			if !compatibleAuthKinds(keyKind, innerKind) {
+				return normalizedAuthEntry{}, fmt.Errorf("auth entry %q conflicts with inner type %q", key, innerType)
+			}
+			keyKind = innerKind
+		}
+		return normalizedAuthEntry{
+			defaultName:     key,
+			explicitName:    explicitName,
+			hasExplicitName: hasExplicit,
+			kind:            keyKind,
+			obj:             obj,
+		}, nil
+	}
+	// Custom-named map entries like `{ primaryAuth: { type: "oauth2", ... } }` require an explicit inner `type`.
+	typeField, hasInnerType := obj.Lookup("type")
+	if !hasInnerType {
+		return normalizedAuthEntry{}, fmt.Errorf("auth declaration entry %q requires a type field", key)
+	}
+	innerType, isStr := typeField.Value.(string)
+	// Require a non-empty string `type` discriminator on custom-named auth entries.
+	if !isStr || strings.TrimSpace(innerType) == "" {
+		return normalizedAuthEntry{}, fmt.Errorf("auth entry %q requires a non-empty static type string", key)
+	}
+	innerKind, innerKnown := canonicalAuthKind(strings.TrimSpace(innerType))
+	// Reject unrecognized auth scheme discriminators on custom-named map entries.
+	if !innerKnown {
+		return normalizedAuthEntry{}, fmt.Errorf("unsupported auth type %q on entry %q", innerType, key)
+	}
+	return normalizedAuthEntry{
+		defaultName:     key,
+		explicitName:    explicitName,
+		hasExplicitName: hasExplicit,
+		kind:            innerKind,
+		obj:             obj,
+	}, nil
+}
+
+// canonicalAuthKind maps authored TS/OpenAPI scheme discriminators onto the 6 canonical lowerer families (plus http).
+func canonicalAuthKind(raw string) (string, bool) {
+	// Normalize ergonomic camelCase, snake_case, and OpenAPI 3 securityScheme type aliases onto internal lowerer keys.
+	switch raw {
+	case "bearer":
+		return "bearer", true
+	case "basic":
+		return "basic", true
+	case "http":
+		return "http", true
+	case "apiKey", "api_key":
+		return "apiKey", true
+	case "oauth2":
+		return "oauth2", true
+	case "oidc", "openIdConnect", "open_id_connect":
+		return "oidc", true
+	case "mtls", "mutualTLS", "mutual_tls":
+		return "mtls", true
+	default:
+		return "", false
+	}
+}
+
+// compatibleAuthKinds reports whether a keyed map key kind and inner type kind agree.
+func compatibleAuthKinds(keyKind, innerKind string) bool {
+	// Exact family match is always consistent.
+	if keyKind == innerKind {
+		return true
+	}
+	// Allow `{ bearer: { type: "http", scheme: "bearer" } }` and `{ http: { type: "bearer" } }`.
+	if (keyKind == "bearer" || keyKind == "basic") && innerKind == "http" {
+		return true
+	}
+	if keyKind == "http" && (innerKind == "bearer" || innerKind == "basic") {
+		return true
+	}
+	return false
+}
+
+// readOptionalAuthName reads and trims an optional `name` property on an auth object literal.
+func readOptionalAuthName(obj configfile.TSObject) (string, bool, error) {
+	field, ok := obj.Lookup("name")
+	// Omitted `name` lets the caller apply the map key or positional default scheme name.
+	if !ok {
+		return "", false, nil
+	}
+	str, isStr := field.Value.(string)
+	// Reject non-string or blank scheme names early.
+	if !isStr || strings.TrimSpace(str) == "" {
+		return "", false, errors.New("auth field \"name\" must be a non-empty string")
+	}
+	return strings.TrimSpace(str), true, nil
+}
+
+// resolveAuthSchemeName picks explicit `name` when present, otherwise falling back to the entry's default name.
+func resolveAuthSchemeName(entry normalizedAuthEntry) string {
+	// Explicit author scheme names override positional or keyed defaults so security tuples can reference them.
+	if entry.hasExplicitName {
+		return entry.explicitName
+	}
+	return entry.defaultName
+}
+
+// lowerOneAuthEntry dispatches a normalized auth entry to its scheme-specific canonical models.AuthConfig lowerer.
+func lowerOneAuthEntry(entry normalizedAuthEntry) (overlayAuthConfig, error) {
+	// Dispatch each normalized entry to the lowerer owning its canonical Registry models.AuthConfig fields.
+	switch entry.kind {
+	case "bearer":
+		return lowerBearerAuthEntry(resolveAuthSchemeName(entry), entry.obj)
+	case "basic":
+		return lowerBasicAuthEntry(resolveAuthSchemeName(entry), entry.obj)
+	case "http":
+		return lowerHTTPAuthEntry(resolveAuthSchemeName(entry), entry.obj)
+	case "apiKey":
+		return lowerAPIKeyAuthEntry(entry)
+	case "oauth2":
+		return lowerOAuth2AuthEntry(resolveAuthSchemeName(entry), entry.obj)
+	case "oidc":
+		return lowerOIDCAuthEntry(resolveAuthSchemeName(entry), entry.obj)
+	case "mtls":
+		return lowerMTLSAuthEntry(resolveAuthSchemeName(entry), entry.obj)
+	default:
+		return overlayAuthConfig{}, fmt.Errorf("unsupported auth type %q", entry.kind)
+	}
+}
+
+// ensureAllowedAuthFields rejects unknown properties on an auth object so typos or invalid fields fail closed.
+func ensureAllowedAuthFields(schemeName string, obj configfile.TSObject, allowed map[string]bool) error {
+	for _, f := range obj.Fields {
+		// Reject any property outside the closed per-scheme vocabulary before emitting strict ImportOverlay JSON.
+		if !allowed[f.Key] {
+			return fmt.Errorf("unsupported property %q on auth scheme %q", f.Key, schemeName)
+		}
+	}
+	return nil
+}
+
+var (
+	allowedBearerFields = map[string]bool{
+		"type": true, "name": true, "scheme": true, "bearerFormat": true, "bearer_format": true,
+	}
+	allowedBasicFields = map[string]bool{
+		"type": true, "name": true, "scheme": true, "emptyPassword": true,
+		"basicPasswordMode": true, "basic_password_mode": true,
+	}
+	allowedAPIKeyFields = map[string]bool{
+		"type": true, "name": true, "in": true, "location": true,
+		"paramName": true, "keyName": true, "key_name": true,
+	}
+	allowedOAuth2Fields = map[string]bool{
+		"type": true, "name": true, "flows": true, "oauth2Flows": true, "oauth2_flows": true,
+		"oauth2MetadataUrl": true, "oauth2_metadata_url": true,
+		"tokenEndpointAuthMethod": true, "token_endpoint_auth_method": true,
+		"pkceRequired": true, "pkce_required": true,
+		"scopesDelimiter": true, "scopes_delimiter": true,
+	}
+	allowedOAuth2FlowFields = map[string]bool{
+		"authorizationUrl": true, "authorization_url": true,
+		"deviceAuthorizationUrl": true, "device_authorization_url": true,
+		"tokenUrl": true, "token_url": true,
+		"refreshUrl": true, "refresh_url": true,
+		"scopes": true,
+	}
+	allowedOIDCFields = map[string]bool{
+		"type": true, "name": true,
+		"openIdConnectUrl": true, "open_id_connect_url": true,
+		"discoveryUrl": true, "discovery_url": true, "url": true,
+		"issuerUrl": true, "issuer_url": true,
+	}
+	allowedMTLSFields = map[string]bool{
+		"type": true, "name": true,
+	}
+)
+
+// lowerHTTPAuthEntry dispatches `{ type: "http", scheme: "bearer" | "basic" }` to the matching HTTP scheme lowerer.
+func lowerHTTPAuthEntry(name string, obj configfile.TSObject) (overlayAuthConfig, error) {
+	scheme, hasScheme, err := readOptionalScalarAlias[string](obj, "string", "scheme")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	// HTTP auth configs require an explicit "bearer" or "basic" scheme discriminator.
+	if !hasScheme {
+		return overlayAuthConfig{}, fmt.Errorf("http auth %q requires scheme \"bearer\" or \"basic\"", name)
+	}
+	// Route HTTP auth strictly to the supported bearer or basic transport scheme lowerers.
+	switch scheme {
+	case "bearer":
+		return lowerBearerAuthEntry(name, obj)
+	case "basic":
+		return lowerBasicAuthEntry(name, obj)
+	default:
+		return overlayAuthConfig{}, fmt.Errorf("http auth %q scheme must be \"bearer\" or \"basic\", got %q", name, scheme)
+	}
+}
+
+// lowerBearerAuthEntry lowers a bearer auth spec into canonical `{ name, type: "http", scheme: "bearer" }`.
+func lowerBearerAuthEntry(name string, obj configfile.TSObject) (overlayAuthConfig, error) {
+	if err := ensureAllowedAuthFields(name, obj, allowedBearerFields); err != nil {
+		return overlayAuthConfig{}, err
+	}
+	// Reject contradictory explicit scheme hints such as `{ bearer: { scheme: "basic" } }`.
+	if scheme, hasScheme, err := readOptionalScalarAlias[string](obj, "string", "scheme"); err != nil {
+		return overlayAuthConfig{}, err
+	} else if hasScheme && scheme != "bearer" {
+		return overlayAuthConfig{}, fmt.Errorf("bearer auth %q scheme must be \"bearer\"", name)
+	}
+	// Validate optional bearerFormat as a string while omitting it from wire JSON because models.AuthConfig has no bearer_format field.
+	if _, _, err := readOptionalScalarAlias[string](obj, "string", "bearerFormat", "bearer_format"); err != nil {
+		return overlayAuthConfig{}, err
+	}
+	return overlayAuthConfig{
+		Name:   name,
+		Type:   "http",
+		Scheme: "bearer",
+	}, nil
+}
+
+// lowerBasicAuthEntry lowers a basic auth spec into canonical `{ name, type: "http", scheme: "basic", basic_password_mode? }`.
+func lowerBasicAuthEntry(name string, obj configfile.TSObject) (overlayAuthConfig, error) {
+	if err := ensureAllowedAuthFields(name, obj, allowedBasicFields); err != nil {
+		return overlayAuthConfig{}, err
+	}
+	// Reject contradictory explicit scheme hints on basic auth declarations.
+	if scheme, hasScheme, err := readOptionalScalarAlias[string](obj, "string", "scheme"); err != nil {
+		return overlayAuthConfig{}, err
+	} else if hasScheme && scheme != "basic" {
+		return overlayAuthConfig{}, fmt.Errorf("basic auth %q scheme must be \"basic\"", name)
+	}
+	emptyPwd, hasEmptyPwd, err := readOptionalScalarAlias[bool](obj, "boolean", "emptyPassword")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	mode, hasMode, err := readOptionalScalarAlias[string](obj, "string", "basicPasswordMode", "basic_password_mode")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	// Validate explicit basic_password_mode against Registry's closed enum.
+	if hasMode && mode != "empty" && mode != "required" && mode != "optional" {
+		return overlayAuthConfig{}, fmt.Errorf("basic auth %q basic_password_mode %q must be required, optional, or empty", name, mode)
+	}
+	// Reject conflicting emptyPassword: true alongside basic_password_mode: "required"/"optional".
+	if hasEmptyPwd && emptyPwd {
+		if hasMode && mode != "empty" {
+			return overlayAuthConfig{}, fmt.Errorf("basic auth %q emptyPassword conflicts with basic_password_mode %q", name, mode)
+		}
+		mode = "empty"
+	}
+	return overlayAuthConfig{
+		Name:              name,
+		Type:              "http",
+		Scheme:            "basic",
+		BasicPasswordMode: mode,
+	}, nil
+}
+
+// lowerAPIKeyAuthEntry lowers an apiKey auth spec into canonical `{ name, type: "apiKey", location, key_name }`.
+func lowerAPIKeyAuthEntry(entry normalizedAuthEntry) (overlayAuthConfig, error) {
+	schemeName := resolveAuthSchemeName(entry)
+	if err := ensureAllowedAuthFields(schemeName, entry.obj, allowedAPIKeyFields); err != nil {
+		return overlayAuthConfig{}, err
+	}
+	loc, hasLoc, err := readOptionalScalarAlias[string](entry.obj, "string", "in", "location")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	// Restrict API key transport strictly to header, query, or cookie locations.
+	if !hasLoc || (loc != "header" && loc != "query" && loc != "cookie") {
+		return overlayAuthConfig{}, fmt.Errorf("apiKey auth %q requires in/location: \"header\" | \"query\" | \"cookie\"", schemeName)
+	}
+	keyName, hasKeyName, err := readOptionalScalarAlias[string](entry.obj, "string", "paramName", "keyName", "key_name")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	// When paramName/keyName is omitted, fall back to an explicit OpenAPI-style `name` field for key_name.
+	if !hasKeyName || strings.TrimSpace(keyName) == "" {
+		if entry.hasExplicitName {
+			keyName = entry.explicitName
+			// Preserve the outer keyed-map key as the scheme name when `name` supplied the header/query parameter name.
+			if !entry.defaultIsAuto {
+				schemeName = entry.defaultName
+			}
 		} else {
-			return nil, fmt.Errorf("unsupported value %q for auth field %q; only static strings and booleans are supported", val, key)
+			return overlayAuthConfig{}, fmt.Errorf("apiKey auth %q requires a non-empty paramName", schemeName)
 		}
 	}
-	// Every auth config entry must specify an explicit non-empty type string rather than a boolean or blank value.
-	typeVal, ok := result["type"].(string)
-	if !ok || strings.TrimSpace(typeVal) == "" {
-		return nil, errors.New("auth entry requires a non-empty static type string")
-	}
-	return result, nil
+	return overlayAuthConfig{
+		Name:     schemeName,
+		Type:     "apiKey",
+		Location: loc,
+		KeyName:  strings.TrimSpace(keyName),
+	}, nil
 }
 
-// indexTopLevelColon locates the first ':' outside quoted key strings.
-func indexTopLevelColon(s string) int {
-	inQuote := byte(0)
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		// Skip escaped characters and literal contents inside quoted property keys.
-		if inQuote != 0 {
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if ch == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if ch == '\'' || ch == '"' {
-			inQuote = ch
-			continue
-		}
-		if ch == ':' {
-			return i
-		}
-	}
-	return -1
+// isValidHTTPSAuthURL mirrors Registry securitycontract.validHTTPSURL (absolute https:// URL with host and no userinfo).
+func isValidHTTPSAuthURL(value string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	return err == nil && parsed.Scheme == "https" && parsed.Host != "" && parsed.User == nil
 }
 
-// parseTSObjectKey accepts either a quoted literal key (unescaped) or a simple identifier key.
-func parseTSObjectKey(raw string) (string, error) {
-	if raw == "" {
-		return "", errors.New("empty key")
+// lowerOAuth2AuthEntry lowers an oauth2 auth spec and nested flows into canonical Registry models.AuthConfig shape.
+func lowerOAuth2AuthEntry(name string, obj configfile.TSObject) (overlayAuthConfig, error) {
+	if err := ensureAllowedAuthFields(name, obj, allowedOAuth2Fields); err != nil {
+		return overlayAuthConfig{}, err
 	}
-	if len(raw) >= 2 && ((raw[0] == '"' && raw[len(raw)-1] == '"') || (raw[0] == '\'' && raw[len(raw)-1] == '\'')) {
-		return unquoteTSStringLiteral(raw)
+	flowsObj, err := readRequiredObjectAlias(obj, name, "flows", "oauth2Flows", "oauth2_flows")
+	if err != nil {
+		return overlayAuthConfig{}, err
 	}
-	return raw, nil
+	// Require at least one flow definition so OAuth2 policies remain actionable.
+	if len(flowsObj.Fields) == 0 {
+		return overlayAuthConfig{}, fmt.Errorf("oauth2 auth %q requires at least one flow definition", name)
+	}
+	rawMetadataURL, _, err := readOptionalScalarAlias[string](obj, "string", "oauth2MetadataUrl", "oauth2_metadata_url")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	metadataURL := strings.TrimSpace(rawMetadataURL)
+	// Enforce Registry securitycontract's HTTPS-without-userinfo rule on oauth2_metadata_url pre-flight.
+	if metadataURL != "" && !isValidHTTPSAuthURL(metadataURL) {
+		return overlayAuthConfig{}, fmt.Errorf("oauth2 auth %q oauth2_metadata_url must be an absolute HTTPS URL without credentials", name)
+	}
+	rawTokenAuthMethod, _, err := readOptionalScalarAlias[string](obj, "string", "tokenEndpointAuthMethod", "token_endpoint_auth_method")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	tokenAuthMethod := strings.TrimSpace(rawTokenAuthMethod)
+	// Enforce Registry securitycontract's closed TokenEndpointAuthMethod enum pre-flight.
+	if tokenAuthMethod != "" && tokenAuthMethod != "client_secret_basic" && tokenAuthMethod != "client_secret_post" {
+		return overlayAuthConfig{}, fmt.Errorf("oauth2 auth %q token_endpoint_auth_method must be \"client_secret_basic\" or \"client_secret_post\"", name)
+	}
+	pkceRequired, _, err := readOptionalScalarAlias[bool](obj, "boolean", "pkceRequired", "pkce_required")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	scopesDelim, hasDelim, err := readOptionalScalarAlias[string](obj, "string", "scopesDelimiter", "scopes_delimiter")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	// Registry securitycontract accepts only "space" or "comma" for scopes_delimiter.
+	if hasDelim && scopesDelim != "space" && scopesDelim != "comma" {
+		return overlayAuthConfig{}, fmt.Errorf("oauth2 auth %q scopesDelimiter must be \"space\" or \"comma\"", name)
+	}
+	flows := make(map[string]overlayOAuth2Flow, len(flowsObj.Fields))
+	for _, ff := range flowsObj.Fields {
+		canonFlowName, ok := canonicalOAuth2FlowName(ff.Key)
+		// Reject unrecognized flow identifiers before emitting overlay JSON.
+		if !ok {
+			return overlayAuthConfig{}, fmt.Errorf("oauth2 auth %q has unsupported flow %q", name, ff.Key)
+		}
+		// Prevent camelCase and snake_case spellings of the same flow from colliding silently.
+		if _, dup := flows[canonFlowName]; dup {
+			return overlayAuthConfig{}, fmt.Errorf("oauth2 auth %q has duplicate flow %q", name, canonFlowName)
+		}
+		flowSpec, isObj := ff.Value.(configfile.TSObject)
+		// Each flow entry under `flows` must be a static object literal containing URLs and optional scopes.
+		if !isObj {
+			return overlayAuthConfig{}, fmt.Errorf("oauth2 flow %q on %q must be an object", ff.Key, name)
+		}
+		loweredFlow, flowErr := lowerOneOAuth2Flow(name, canonFlowName, flowSpec)
+		if flowErr != nil {
+			return overlayAuthConfig{}, flowErr
+		}
+		flows[canonFlowName] = loweredFlow
+	}
+	// Mirror Registry securitycontract.validateOAuthFlowPolicy: pkce_required unconditionally requires authorizationCode with authorization_url.
+	if pkceRequired {
+		authCodeFlow, ok := flows["authorizationCode"]
+		if !ok || authCodeFlow.AuthorizationURL == "" {
+			return overlayAuthConfig{}, fmt.Errorf("oauth2 auth %q pkce_required requires an authorizationCode flow with authorization_url", name)
+		}
+	}
+	return overlayAuthConfig{
+		Name:                    name,
+		Type:                    "oauth2",
+		OAuth2MetadataURL:       metadataURL,
+		OAuth2Flows:             flows,
+		PKCERequired:            pkceRequired,
+		ScopesDelimiter:         scopesDelim,
+		TokenEndpointAuthMethod: tokenAuthMethod,
+	}, nil
 }
 
-// unquoteTSStringLiteral strips matching single or double quotes and decodes common backslash escapes.
-func unquoteTSStringLiteral(raw string) (string, error) {
-	// Require matching opener and closer quotes.
-	if len(raw) < 2 || raw[0] != raw[len(raw)-1] || (raw[0] != '"' && raw[0] != '\'') {
-		return "", errors.New("expected matching single or double quotes")
+// canonicalOAuth2FlowName normalizes TS/wire flow names onto Registry securitycontract's exact flow keys.
+func canonicalOAuth2FlowName(raw string) (string, bool) {
+	// Map both camelCase and snake_case OAuth2 grant names onto Registry securitycontract's accepted flow keys.
+	switch strings.TrimSpace(raw) {
+	case "authorizationCode", "authorization_code":
+		return "authorizationCode", true
+	case "clientCredentials", "client_credentials":
+		return "clientCredentials", true
+	case "deviceAuthorization", "device_authorization", "deviceCode", "device_code":
+		return "deviceAuthorization", true
+	case "implicit":
+		return "implicit", true
+	case "password":
+		return "password", true
+	default:
+		return "", false
 	}
-	quote := raw[0]
-	var b strings.Builder
-	for i := 1; i < len(raw)-1; i++ {
-		ch := raw[i]
-		// Reject unescaped matching quotes inside the literal body.
-		if ch == quote {
-			return "", errors.New("unescaped quote inside string literal")
-		}
-		if ch == '\\' {
-			// Trailing backslash before closing quote is malformed.
-			if i+1 >= len(raw)-1 {
-				return "", errors.New("trailing escape in string literal")
-			}
-			i++
-			switch raw[i] {
-			case '\\', '"', '\'':
-				b.WriteByte(raw[i])
-			case 'n':
-				b.WriteByte('\n')
-			case 'r':
-				b.WriteByte('\r')
-			case 't':
-				b.WriteByte('\t')
-			default:
-				return "", fmt.Errorf("unsupported escape sequence \\%c", raw[i])
-			}
-			continue
-		}
-		b.WriteByte(ch)
-	}
-	return b.String(), nil
 }
 
-// splitTopLevelComma splits a JS object body on commas outside quotes and nested delimiters.
-func splitTopLevelComma(s string) []string {
-	var parts []string
-	depth := 0
-	inQuote := byte(0)
-	start := 0
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if inQuote != 0 {
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if ch == inQuote {
-				inQuote = 0
-			}
-			continue
+// lowerOneOAuth2Flow lowers one OAuth2 flow object with snake_case URLs, endpoint validation, and a non-nil scopes map.
+func lowerOneOAuth2Flow(schemeName, flowName string, obj configfile.TSObject) (overlayOAuth2Flow, error) {
+	if err := ensureAllowedAuthFields(schemeName+"."+flowName, obj, allowedOAuth2FlowFields); err != nil {
+		return overlayOAuth2Flow{}, err
+	}
+	rawAuthURL, _, err := readOptionalScalarAlias[string](obj, "string", "authorizationUrl", "authorization_url")
+	if err != nil {
+		return overlayOAuth2Flow{}, err
+	}
+	rawDeviceURL, _, err := readOptionalScalarAlias[string](obj, "string", "deviceAuthorizationUrl", "device_authorization_url")
+	if err != nil {
+		return overlayOAuth2Flow{}, err
+	}
+	rawTokenURL, _, err := readOptionalScalarAlias[string](obj, "string", "tokenUrl", "token_url")
+	if err != nil {
+		return overlayOAuth2Flow{}, err
+	}
+	rawRefreshURL, _, err := readOptionalScalarAlias[string](obj, "string", "refreshUrl", "refresh_url")
+	if err != nil {
+		return overlayOAuth2Flow{}, err
+	}
+	authURL := strings.TrimSpace(rawAuthURL)
+	deviceURL := strings.TrimSpace(rawDeviceURL)
+	tokenURL := strings.TrimSpace(rawTokenURL)
+	refreshURL := strings.TrimSpace(rawRefreshURL)
+	// Enforce HTTPS-without-userinfo whenever a device_authorization_url is supplied on any flow.
+	if deviceURL != "" && !isValidHTTPSAuthURL(deviceURL) {
+		return overlayOAuth2Flow{}, fmt.Errorf("oauth2 flow %q on %q requires an HTTPS device_authorization_url without credentials", flowName, schemeName)
+	}
+	// Browser-redirect flows (implicit and authorizationCode) unconditionally require authorization_url in Registry securitycontract.
+	if (flowName == "implicit" || flowName == "authorizationCode") && authURL == "" {
+		return overlayOAuth2Flow{}, fmt.Errorf("oauth2 flow %q on %q requires authorization_url", flowName, schemeName)
+	}
+	// Token-exchanging flows (all grants except implicit) unconditionally require token_url in Registry securitycontract.
+	if flowName != "implicit" && tokenURL == "" {
+		return overlayOAuth2Flow{}, fmt.Errorf("oauth2 flow %q on %q requires token_url", flowName, schemeName)
+	}
+	// Device authorization flows unconditionally require an HTTPS device_authorization_url without embedded credentials.
+	if flowName == "deviceAuthorization" && !isValidHTTPSAuthURL(deviceURL) {
+		return overlayOAuth2Flow{}, fmt.Errorf("oauth2 flow %q on %q requires an HTTPS device_authorization_url", flowName, schemeName)
+	}
+	// Registry securitycontract requires scopes to serialize as a non-nil JSON object `{}` on every OAuth2 flow.
+	scopes := make(map[string]string)
+	if scopesField, hasScopes := obj.Lookup("scopes"); hasScopes {
+		scopesObj, isObj := scopesField.Value.(configfile.TSObject)
+		// Reject array or primitive `scopes` values because OpenAPI/Registry flows map scope names to descriptions.
+		if !isObj {
+			return overlayOAuth2Flow{}, fmt.Errorf("oauth2 flow %q scopes on %q must be an object", flowName, schemeName)
 		}
-		if ch == '\'' || ch == '"' {
-			inQuote = ch
-			continue
-		}
-		switch ch {
-		case '{', '[', '(':
-			depth++
-		case '}', ']', ')':
-			if depth > 0 {
-				depth--
+		for _, sf := range scopesObj.Fields {
+			desc, isStr := sf.Value.(string)
+			// Every scope description in the map must be a static string literal.
+			if !isStr {
+				return overlayOAuth2Flow{}, fmt.Errorf("oauth2 flow %q scope %q description must be a string", flowName, sf.Key)
 			}
-		case ',':
-			if depth == 0 {
-				parts = append(parts, s[start:i])
-				start = i + 1
-			}
+			scopes[sf.Key] = desc
 		}
 	}
-	if start < len(s) {
-		parts = append(parts, s[start:])
+	return overlayOAuth2Flow{
+		AuthorizationURL:       authURL,
+		DeviceAuthorizationURL: deviceURL,
+		TokenURL:               tokenURL,
+		RefreshURL:             refreshURL,
+		Scopes:                 scopes,
+	}, nil
+}
+
+// lowerOIDCAuthEntry lowers an OIDC auth spec into canonical `{ name, type: "openIdConnect", open_id_connect_url? }`.
+func lowerOIDCAuthEntry(name string, obj configfile.TSObject) (overlayAuthConfig, error) {
+	if err := ensureAllowedAuthFields(name, obj, allowedOIDCFields); err != nil {
+		return overlayAuthConfig{}, err
 	}
-	return parts
+	discoveryURL, hasDiscovery, err := readOptionalScalarAlias[string](obj, "string", "openIdConnectUrl", "open_id_connect_url", "discoveryUrl", "discovery_url", "url")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	issuerURL, hasIssuer, err := readOptionalScalarAlias[string](obj, "string", "issuerUrl", "issuer_url")
+	if err != nil {
+		return overlayAuthConfig{}, err
+	}
+	cfg := overlayAuthConfig{
+		Name: name,
+		Type: "openIdConnect",
+	}
+	// Prefer an explicit discovery document URL; otherwise derive standard OIDC discovery from issuerUrl.
+	if hasDiscovery && strings.TrimSpace(discoveryURL) != "" {
+		cfg.OpenIDConnectURL = strings.TrimSpace(discoveryURL)
+	} else if hasIssuer && strings.TrimSpace(issuerURL) != "" {
+		cfg.OpenIDConnectURL = strings.TrimRight(strings.TrimSpace(issuerURL), "/") + "/.well-known/openid-configuration"
+	}
+	return cfg, nil
+}
+
+// lowerMTLSAuthEntry lowers an mTLS auth spec into canonical `{ name, type: "mutualTLS" }`.
+func lowerMTLSAuthEntry(name string, obj configfile.TSObject) (overlayAuthConfig, error) {
+	if err := ensureAllowedAuthFields(name, obj, allowedMTLSFields); err != nil {
+		return overlayAuthConfig{}, err
+	}
+	return overlayAuthConfig{
+		Name: name,
+		Type: "mutualTLS",
+	}, nil
+}
+
+// lowerSecurityTuple converts one OR-branch tuple (string array or scheme->scopes object) into an AND requirement list.
+func lowerSecurityTuple(tuple any, configsByName map[string]overlayAuthConfig) (overlaySecurityAlternative, error) {
+	switch v := tuple.(type) {
+	case []any:
+		schemes := make([]overlaySecurityRequirement, 0, len(v))
+		seen := make(map[string]bool, len(v))
+		for _, item := range v {
+			scheme, ok := item.(string)
+			scheme = strings.TrimSpace(scheme)
+			// Every tuple element must reference a declared auth config name.
+			if !ok || scheme == "" {
+				return overlaySecurityAlternative{}, fmt.Errorf("security requirement references unknown auth scheme %q", fmt.Sprint(item))
+			}
+			if _, exists := configsByName[scheme]; !exists {
+				return overlaySecurityAlternative{}, fmt.Errorf("security requirement references unknown auth scheme %q", scheme)
+			}
+			// Reject duplicate scheme names inside the same AND requirement alternative.
+			if seen[scheme] {
+				return overlaySecurityAlternative{}, fmt.Errorf("duplicate requirement scheme %q in security tuple", scheme)
+			}
+			seen[scheme] = true
+			schemes = append(schemes, overlaySecurityRequirement{Scheme: scheme, Scopes: []string{}})
+		}
+		return overlaySecurityAlternative{Schemes: schemes}, nil
+	case configfile.TSObject:
+		schemes := make([]overlaySecurityRequirement, 0, len(v.Fields))
+		seen := make(map[string]bool, len(v.Fields))
+		for _, field := range v.Fields {
+			scheme := strings.TrimSpace(field.Key)
+			cfg, exists := configsByName[scheme]
+			// Reject dangling scheme references before emitting ImportOverlay JSON.
+			if scheme == "" || !exists {
+				return overlaySecurityAlternative{}, fmt.Errorf("security requirement references unknown auth scheme %q", field.Key)
+			}
+			// Reject duplicate scheme entries within the same AND alternative.
+			if seen[scheme] {
+				return overlaySecurityAlternative{}, fmt.Errorf("duplicate requirement scheme %q in security tuple", scheme)
+			}
+			seen[scheme] = true
+			rawScopes, isArr := field.Value.([]any)
+			// Scopes must be a static string array so downstream Registry scope validation remains typed.
+			if !isArr {
+				return overlaySecurityAlternative{}, fmt.Errorf("security scopes for %q must be a string array", scheme)
+			}
+			scopes := make([]string, 0, len(rawScopes))
+			for _, rs := range rawScopes {
+				s, isStr := rs.(string)
+				// Reject non-string scope elements inside a scheme's scope list.
+				if !isStr {
+					return overlaySecurityAlternative{}, fmt.Errorf("security scopes for %q must be strings", scheme)
+				}
+				// Mirror Registry securitycontract by rejecting empty or whitespace-only scope tokens.
+				if strings.TrimSpace(s) == "" {
+					return overlaySecurityAlternative{}, fmt.Errorf("security scopes for %q cannot contain an empty scope", scheme)
+				}
+				scopes = append(scopes, s)
+			}
+			// Validate scope compatibility against the referenced scheme type and declared OAuth2 flows.
+			if err := validateSecurityRequirementScopes(scheme, scopes, cfg); err != nil {
+				return overlaySecurityAlternative{}, err
+			}
+			schemes = append(schemes, overlaySecurityRequirement{Scheme: scheme, Scopes: scopes})
+		}
+		return overlaySecurityAlternative{Schemes: schemes}, nil
+	default:
+		return overlaySecurityAlternative{}, errors.New("security requirement tuple must be an array or object")
+	}
+}
+
+// validateSecurityRequirementScopes mirrors Registry securitycontract.validateRequirementScopes pre-flight checks.
+func validateSecurityRequirementScopes(scheme string, scopes []string, cfg overlayAuthConfig) error {
+	// Empty scope lists are valid across all auth scheme types.
+	if len(scopes) == 0 {
+		return nil
+	}
+	// Only oauth2 and openIdConnect schemes accept non-empty security scopes in Registry securitycontract.
+	if cfg.Type != "oauth2" && cfg.Type != "openIdConnect" {
+		return fmt.Errorf("auth scheme %q (type %q) does not accept security scopes", scheme, cfg.Type)
+	}
+	// OpenIdConnect discovers supported scopes dynamically; OAuth2 always checks declared flow scopes regardless of oauth2_metadata_url.
+	if cfg.Type != "oauth2" {
+		return nil
+	}
+	declared := make(map[string]bool)
+	for _, flow := range cfg.OAuth2Flows {
+		for scopeName := range flow.Scopes {
+			declared[scopeName] = true
+		}
+	}
+	for _, s := range scopes {
+		// Every required OAuth2 scope must be declared in at least one static flow's scopes map.
+		if !declared[s] {
+			return fmt.Errorf("auth scheme %q does not declare required security scope %q", scheme, s)
+		}
+	}
+	return nil
+}
+
+// readOptionalScalarAlias reads at most one matching scalar field of type T among aliases, rejecting type mismatches and conflicting duplicates.
+func readOptionalScalarAlias[T comparable](obj configfile.TSObject, typeLabel string, aliases ...string) (T, bool, error) {
+	var zero T
+	var foundVal T
+	var foundKey string
+	for _, key := range aliases {
+		field, ok := obj.Lookup(key)
+		// Skip alias spellings absent from this object literal.
+		if !ok {
+			continue
+		}
+		typed, isTyped := field.Value.(T)
+		// Enforce expected scalar type so booleans or nested objects cannot masquerade as strings (or vice versa).
+		if !isTyped {
+			return zero, false, fmt.Errorf("auth field %q must be a %s", key, typeLabel)
+		}
+		// Reject conflicting values when both camelCase and snake_case aliases are supplied on one object.
+		if foundKey != "" && typed != foundVal {
+			return zero, false, fmt.Errorf("conflicting values for %q and %q", foundKey, key)
+		}
+		foundKey = key
+		foundVal = typed
+	}
+	return foundVal, foundKey != "", nil
+}
+
+// readRequiredObjectAlias locates one required nested TSObject among aliases.
+func readRequiredObjectAlias(obj configfile.TSObject, schemeName string, aliases ...string) (configfile.TSObject, error) {
+	var found configfile.TSObject
+	var foundKey string
+	for _, key := range aliases {
+		field, ok := obj.Lookup(key)
+		// Skip alias spellings absent from this object literal.
+		if !ok {
+			continue
+		}
+		nested, isObj := field.Value.(configfile.TSObject)
+		// Require a nested static object literal for structured properties such as `flows`.
+		if !isObj {
+			return configfile.TSObject{}, fmt.Errorf("auth field %q on %q must be an object", key, schemeName)
+		}
+		// Forbid supplying multiple alias spellings of the same required nested object simultaneously.
+		if foundKey != "" {
+			return configfile.TSObject{}, fmt.Errorf("duplicate flow fields %q and %q on %q", foundKey, key, schemeName)
+		}
+		foundKey = key
+		found = nested
+	}
+	// Fail closed when none of the accepted alias names were declared.
+	if foundKey == "" {
+		return configfile.TSObject{}, fmt.Errorf("oauth2 auth %q requires a %s object", schemeName, aliases[0])
+	}
+	return found, nil
 }
 
 // readContractsLockFile loads an existing lockfile or returns an empty v1 lock when absent.
@@ -956,6 +1685,8 @@ func buildGeneratedArtifacts(services []api.SyncServiceContract, apps []api.Sync
 	}
 	svcCallMap := callMap["services"].(map[string]any)
 	appCallMap := callMap["apps"].(map[string]any)
+	usedServicePrefixes := make(map[string]int, len(sortedServices))
+	usedAppPrefixes := make(map[string]int, len(sortedApps))
 
 	for _, svc := range sortedServices {
 		base, err := validateGeneratedBaseName("service", svc.Slug)
@@ -963,7 +1694,8 @@ func buildGeneratedArtifacts(services []api.SyncServiceContract, apps []api.Sync
 			return nil, err
 		}
 		fileName := base + ".d.ts"
-		if err := registerFile(fileName, "service:"+svc.Slug, renderServiceDTS(svc)); err != nil {
+		prefix := uniquePascalPrefix(usedServicePrefixes, pascalCaseIdent(svc.Slug))
+		if err := registerFile(fileName, "service:"+svc.Slug, renderServiceDTSWithPrefix(svc, prefix)); err != nil {
 			return nil, err
 		}
 		indexLines = append(indexLines, fmt.Sprintf(`export * from "./%s";`, base))
@@ -990,7 +1722,8 @@ func buildGeneratedArtifacts(services []api.SyncServiceContract, apps []api.Sync
 			return nil, err
 		}
 		rel := "apps/" + base + ".d.ts"
-		if err := registerFile(rel, "app:"+app.Name, renderAppDTS(app)); err != nil {
+		prefix := uniquePascalPrefix(usedAppPrefixes, pascalCaseIdent(app.Name))
+		if err := registerFile(rel, "app:"+app.Name, renderAppDTSWithPrefix(app, prefix)); err != nil {
 			return nil, err
 		}
 		indexLines = append(indexLines, fmt.Sprintf(`export * from "./apps/%s";`, base))
@@ -1049,38 +1782,411 @@ type dtsMethod struct {
 	outputType string
 }
 
-// renderInterfaceDTS emits a deterministic TypeScript interface declaration with single-line sanitized header comments.
-func renderInterfaceDTS(header, iface string, methods []dtsMethod) []byte {
+var (
+	// dtsAlnumWordsPattern splits provider operation IDs into ASCII alphanumeric words for camelCase alias derivation.
+	dtsAlnumWordsPattern = regexp.MustCompile(`[A-Za-z0-9]+`)
+	// dtsSemverMajorPattern extracts the leading major SemVer component (with optional leading 'v') for @major overload emission.
+	dtsSemverMajorPattern = regexp.MustCompile(`^(v)?(0|[1-9][0-9]*)\.`)
+	// dtsServiceRefOwnKeys lists own ServiceRef metadata properties that must never be overwritten by operation declarations.
+	dtsServiceRefOwnKeys = map[string]bool{
+		"kind": true, "ref": true, "version": true, "bucket": true, "policies": true, "operationPolicies": true,
+	}
+	// dtsServiceRefReservedKeys lists JS/prototype keys blocked from synthesized camelCase operation aliases on ServiceRef proxies.
+	dtsServiceRefReservedKeys = map[string]bool{
+		"then": true, "toJSON": true, "__proto__": true, "constructor": true, "prototype": true,
+		"toString": true, "valueOf": true, "hasOwnProperty": true, "isPrototypeOf": true,
+		"propertyIsEnumerable": true, "toLocaleString": true,
+		"__defineGetter__": true, "__defineSetter__": true, "__lookupGetter__": true, "__lookupSetter__": true,
+	}
+	// dtsAppRefOwnKeys lists own AppDependencyHandle metadata properties that must remain intact on generated App interfaces.
+	dtsAppRefOwnKeys = map[string]bool{
+		"kind": true, "name": true, "version": true, "team": true, "localId": true,
+	}
+)
+
+// uniquePascalPrefix disambiguates PascalCase interface prefixes so re-exports in index.d.ts never collide.
+func uniquePascalPrefix(seen map[string]int, candidate string) string {
+	seen[candidate]++
+	// Preserve the clean base identifier on first occurrence and append a numeric suffix only when needed.
+	if seen[candidate] == 1 {
+		return candidate
+	}
+	return fmt.Sprintf("%s%d", candidate, seen[candidate])
+}
+
+// renderServiceDTS emits TypeScript declarations for one service version's operations, .use(...) handles, and useService overloads.
+func renderServiceDTS(svc api.SyncServiceContract) []byte {
+	return renderServiceDTSWithPrefix(svc, pascalCaseIdent(svc.Slug))
+}
+
+// renderServiceDTSWithPrefix emits callable NativeOperationRef handles, .use(...policies) signatures, and module augmentations.
+func renderServiceDTSWithPrefix(svc api.SyncServiceContract, prefix string) []byte {
 	var b strings.Builder
-	sorted := append([]dtsMethod(nil), methods...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].name < sorted[j].name })
+	cleanSlug := strings.TrimSpace(sanitizeDTSLine(svc.Slug))
+	cleanVer := strings.TrimSpace(sanitizeDTSLine(svc.Version))
+	header := fmt.Sprintf("Generated by fused-cli sync for service %s@%s. Do not edit manually.", cleanSlug, cleanVer)
 	fmt.Fprintf(&b, "// %s\n", sanitizeDTSLine(header))
-	fmt.Fprintf(&b, "export interface %s {\n", iface)
-	for _, m := range sorted {
-		fmt.Fprintf(&b, "  %q(input: %s): Promise<%s>;\n", m.name, fallbackTSType(m.inputType), fallbackTSType(m.outputType))
+	b.WriteString("import type {\n")
+	b.WriteString("  NativeOperationCallOptions,\n")
+	b.WriteString("  NativeOperationRef,\n")
+	b.WriteString("  ServicePolicy,\n")
+	b.WriteString("  ServiceRef,\n")
+	b.WriteString("  UseServiceOptions,\n")
+	b.WriteString("} from \"@fused/services\";\n\n")
+
+	svcIface := prefix + "Service"
+	reqHandle := svcIface + "OperationHandle"
+	optHandle := svcIface + "OptionalOperationHandle"
+
+	writeServiceOperationHandleDTS(&b, reqHandle, false)
+	writeServiceOperationHandleDTS(&b, optHandle, true)
+
+	methods := collectServiceDTSMethods(svc.Operations)
+	fmt.Fprintf(&b, "export interface %s extends ServiceRef {\n", svcIface)
+	for _, m := range methods {
+		inType := fallbackTSType(m.inputType)
+		outType := fallbackTSType(m.outputType)
+		handleName := optHandle
+		// Require an explicit input argument whenever the input type declares at least one required field.
+		if inputTypeRequiresArg(inType) {
+			handleName = reqHandle
+		}
+		fmt.Fprintf(&b, "  readonly %s: %s<%s, %s>;\n", strconv.Quote(sanitizeDTSLine(m.name)), handleName, inType, outType)
 	}
 	b.WriteString("}\n")
+
+	events := collectServiceDTSEvents(svc.Events)
+	eventsIface := svcIface + "Events"
+	// Emit typed event payload declarations when the synced service contract includes inbound webhook events.
+	if len(events) > 0 {
+		fmt.Fprintf(&b, "\nexport interface %s {\n", eventsIface)
+		for _, ev := range events {
+			fmt.Fprintf(&b, "  readonly %s: %s;\n", strconv.Quote(sanitizeDTSLine(ev.Name)), fallbackTSType(ev.PayloadType))
+		}
+		b.WriteString("}\n")
+	}
+
+	selectors := versionSelectorVariants(cleanSlug, cleanVer)
+	b.WriteString("\ndeclare module \"@fused/services\" {\n")
+	for _, sel := range selectors {
+		fmt.Fprintf(&b, "  export function useService(ref: %s, opts?: UseServiceOptions): %s;\n", strconv.Quote(sel), svcIface)
+	}
+	fmt.Fprintf(&b, "  export function useService(ref: %s, opts?: UseServiceOptions): %s;\n", svcIface, svcIface)
+	b.WriteString("}\n")
+
+	// Augment @fused/unified-app useEvent overloads only when typed webhook events exist on this service.
+	if len(events) > 0 {
+		b.WriteString("\ndeclare module \"@fused/unified-app\" {\n")
+		fmt.Fprintf(&b, "  export function useEvent<K extends keyof %s & string>(serviceRef: %s, eventName: K, handler: (event: %s[K]) => unknown): void;\n", eventsIface, svcIface, eventsIface)
+		fmt.Fprintf(&b, "  export function useEvent<K extends keyof %s & string>(serviceRef: %s, eventName: K, opts: { id: string }, handler: (event: %s[K]) => unknown): void;\n", eventsIface, svcIface, eventsIface)
+		b.WriteString("}\n")
+	}
 	return []byte(b.String())
 }
 
-// renderServiceDTS emits TypeScript declarations for one service version's operations.
-func renderServiceDTS(svc api.SyncServiceContract) []byte {
-	methods := make([]dtsMethod, 0, len(svc.Operations))
-	for _, op := range svc.Operations {
-		methods = append(methods, dtsMethod{name: op.OperationID, inputType: op.InputType, outputType: op.OutputType})
+// writeServiceOperationHandleDTS emits a typed callable NativeOperationRef interface with required or optional input.
+func writeServiceOperationHandleDTS(b *strings.Builder, handleName string, optionalInput bool) {
+	paramOpt := ""
+	// Allow zero-argument calls when the operation contract has no required input fields.
+	if optionalInput {
+		paramOpt = "?"
 	}
-	header := fmt.Sprintf("Generated by fused-cli sync for service %s@%s. Do not edit manually.", sanitizeDTSLine(svc.Slug), sanitizeDTSLine(svc.Version))
-	return renderInterfaceDTS(header, pascalCaseIdent(svc.Slug)+"Service", methods)
+	fmt.Fprintf(b, "export interface %s<TInput = Record<string, unknown>, TOutput = unknown> extends NativeOperationRef {\n", handleName)
+	fmt.Fprintf(b, "  (input%s: TInput, callOpts?: NativeOperationCallOptions): Promise<TOutput>;\n", paramOpt)
+	b.WriteString("  readonly serviceLocalId: string;\n")
+	b.WriteString("  readonly policies: readonly ServicePolicy[];\n")
+	fmt.Fprintf(b, "  use(...policies: ServicePolicy[]): %s<TInput, TOutput>;\n", handleName)
+	b.WriteString("}\n\n")
 }
 
-// renderAppDTS emits TypeScript declarations strictly for a promoted app's public exports.
-func renderAppDTS(app api.SyncAppContract) []byte {
-	methods := make([]dtsMethod, 0, len(app.Exports))
-	for _, ex := range app.Exports {
-		methods = append(methods, dtsMethod{name: ex.ExportPath, inputType: ex.InputType, outputType: ex.OutputType})
+// collectServiceDTSMethods returns sorted exact provider operation bindings plus unambiguous camelCase handle aliases.
+func collectServiceDTSMethods(ops []api.SyncOperationContract) []dtsMethod {
+	exactNames := make(map[string]bool, len(ops))
+	var methods []dtsMethod
+	aliasCandidates := make(map[string][]dtsMethod)
+
+	for _, op := range ops {
+		name := strings.TrimSpace(sanitizeDTSLine(op.OperationID))
+		// Skip blank operation IDs and own ServiceRef metadata properties so interface inheritance stays valid.
+		if name == "" || dtsServiceRefOwnKeys[name] {
+			continue
+		}
+		// Deduplicate repeated exact operation names deterministically.
+		if !exactNames[name] {
+			exactNames[name] = true
+			methods = append(methods, dtsMethod{name: name, inputType: op.InputType, outputType: op.OutputType})
+		}
+		alias := dtsCamelCaseOperationAlias(name)
+		// Queue distinct, non-reserved camelCase aliases for collision filtering below.
+		if alias != name && !dtsServiceRefOwnKeys[alias] && !dtsServiceRefReservedKeys[alias] {
+			aliasCandidates[alias] = append(aliasCandidates[alias], dtsMethod{name: alias, inputType: op.InputType, outputType: op.OutputType})
+		}
 	}
-	header := fmt.Sprintf("Generated by fused-cli sync for promoted app %s@%s (public exports only). Do not edit manually.", sanitizeDTSLine(app.Name), sanitizeDTSLine(app.Version))
-	return renderInterfaceDTS(header, pascalCaseIdent(app.Name)+"App", methods)
+
+	for alias, list := range aliasCandidates {
+		// Emit a camelCase alias only when it does not shadow an exact operation name or another operation's alias.
+		if len(list) == 1 && !exactNames[alias] {
+			methods = append(methods, list[0])
+		}
+	}
+	sort.Slice(methods, func(i, j int) bool { return methods[i].name < methods[j].name })
+	return methods
+}
+
+// collectServiceDTSEvents returns deduplicated, lexicographically sorted webhook event contracts.
+func collectServiceDTSEvents(events []api.SyncEventContract) []api.SyncEventContract {
+	seen := make(map[string]bool, len(events))
+	out := make([]api.SyncEventContract, 0, len(events))
+	for _, ev := range events {
+		name := strings.TrimSpace(sanitizeDTSLine(ev.Name))
+		// Ignore empty or duplicate event names so generated event interfaces never contain invalid keys.
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, api.SyncEventContract{Name: name, Description: ev.Description, PayloadType: ev.PayloadType})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// dtsCamelCaseOperationAlias mirrors Engine's camelCaseOperationAlias so ServiceRef dot-access types match runtime resolution.
+func dtsCamelCaseOperationAlias(value string) string {
+	words := dtsAlnumWordsPattern.FindAllString(value, -1)
+	// Match operationIdentifier(value, "op") fallback when no ASCII alphanumerics exist.
+	if len(words) == 0 {
+		return "op"
+	}
+	var b strings.Builder
+	for i, w := range words {
+		// Lowercase the leading character of the first word and uppercase subsequent word boundaries.
+		if i == 0 {
+			b.WriteString(strings.ToLower(w[:1]))
+		} else {
+			b.WriteString(strings.ToUpper(w[:1]))
+		}
+		b.WriteString(w[1:])
+	}
+	out := b.String()
+	// Prefix leading digits so the synthesized alias remains dot-accessible in TypeScript.
+	if out[0] >= '0' && out[0] <= '9' {
+		return "op" + out
+	}
+	return out
+}
+
+// appDTSNamespaceTree organizes dotted cross-app public export paths into nested namespace objects and callable leaves.
+type appDTSNamespaceTree struct {
+	leaves   map[string]dtsMethod
+	children map[string]*appDTSNamespaceTree
+}
+
+// newAppDTSNamespaceTree constructs an empty namespace tree node.
+func newAppDTSNamespaceTree() *appDTSNamespaceTree {
+	return &appDTSNamespaceTree{
+		leaves:   make(map[string]dtsMethod),
+		children: make(map[string]*appDTSNamespaceTree),
+	}
+}
+
+// renderAppDTS emits TypeScript declarations strictly for a promoted app's public exports and useApp overloads.
+func renderAppDTS(app api.SyncAppContract) []byte {
+	return renderAppDTSWithPrefix(app, pascalCaseIdent(app.Name))
+}
+
+// renderAppDTSWithPrefix renders nested + flat callable public export methods and @fused/unified-app useApp overloads.
+func renderAppDTSWithPrefix(app api.SyncAppContract, prefix string) []byte {
+	var b strings.Builder
+	cleanName := strings.TrimSpace(sanitizeDTSLine(app.Name))
+	cleanVer := strings.TrimSpace(sanitizeDTSLine(app.Version))
+	header := fmt.Sprintf("Generated by fused-cli sync for promoted app %s@%s (public exports only). Do not edit manually.", cleanName, cleanVer)
+	fmt.Fprintf(&b, "// %s\n", sanitizeDTSLine(header))
+	b.WriteString("import type { AppRefOptions } from \"@fused/unified-app\";\n\n")
+
+	appIface := prefix + "App"
+	tree := newAppDTSNamespaceTree()
+	var flatDotted []dtsMethod
+	seenExports := make(map[string]bool, len(app.Exports))
+
+	sortedExports := append([]api.SyncAppExportContract(nil), app.Exports...)
+	sort.Slice(sortedExports, func(i, j int) bool { return sortedExports[i].ExportPath < sortedExports[j].ExportPath })
+	for _, ex := range sortedExports {
+		exportPath := strings.TrimSpace(sanitizeDTSLine(ex.ExportPath))
+		// Skip empty or duplicate export paths to keep interface members well-formed.
+		if exportPath == "" || seenExports[exportPath] {
+			continue
+		}
+		seenExports[exportPath] = true
+		m := dtsMethod{name: exportPath, inputType: ex.InputType, outputType: ex.OutputType}
+		segments := strings.Split(exportPath, ".")
+		// Retain flat dotted bracket access alongside nested namespace objects for multi-segment export paths.
+		if len(segments) > 1 && !dtsAppRefOwnKeys[exportPath] {
+			flatDotted = append(flatDotted, m)
+		}
+		// Avoid overwriting own AppDependencyHandle metadata fields at the root level.
+		if dtsAppRefOwnKeys[segments[0]] {
+			continue
+		}
+		insertAppDTSExport(tree, segments, m)
+	}
+
+	fmt.Fprintf(&b, "export interface %s {\n", appIface)
+	b.WriteString("  readonly kind: \"app_ref\";\n")
+	b.WriteString("  readonly name: string;\n")
+	b.WriteString("  readonly version?: string;\n")
+	b.WriteString("  readonly team?: string;\n")
+	b.WriteString("  readonly localId?: string;\n")
+	writeAppDTSNamespaceMembers(&b, tree, "  ")
+	for _, flat := range flatDotted {
+		writeCallableDTSMethod(&b, "  ", flat)
+	}
+	b.WriteString("}\n")
+
+	selectors := versionSelectorVariants(cleanName, cleanVer)
+	// Emit typed useApp overloads only when the app contract provides a non-empty app name.
+	if len(selectors) > 0 {
+		b.WriteString("\ndeclare module \"@fused/unified-app\" {\n")
+		for _, sel := range selectors {
+			fmt.Fprintf(&b, "  export function useApp(ref: %s, opts?: Omit<AppRefOptions, \"name\">): %s;\n", strconv.Quote(sel), appIface)
+		}
+		fmt.Fprintf(&b, "  export function useApp(ref: { readonly name: %s; readonly version?: string; readonly team?: string }): %s;\n", strconv.Quote(cleanName), appIface)
+		b.WriteString("}\n")
+	}
+	return []byte(b.String())
+}
+
+// insertAppDTSExport inserts one segmented export path into a nested namespace tree while avoiding leaf/namespace collisions.
+func insertAppDTSExport(root *appDTSNamespaceTree, segments []string, method dtsMethod) {
+	cursor := root
+	for i := 0; i < len(segments)-1; i++ {
+		seg := segments[i]
+		// Refuse to overwrite an existing callable leaf with a conflicting sub-namespace object.
+		if _, hasLeaf := cursor.leaves[seg]; hasLeaf {
+			return
+		}
+		child, exists := cursor.children[seg]
+		// Allocate intermediate namespace nodes on first encounter.
+		if !exists {
+			child = newAppDTSNamespaceTree()
+			cursor.children[seg] = child
+		}
+		cursor = child
+	}
+	leaf := segments[len(segments)-1]
+	// Refuse to overwrite an existing sub-namespace object with a conflicting callable leaf.
+	if _, hasChild := cursor.children[leaf]; hasChild {
+		return
+	}
+	cursor.leaves[leaf] = dtsMethod{name: leaf, inputType: method.inputType, outputType: method.outputType}
+}
+
+// writeAppDTSNamespaceMembers renders sorted callable leaves and nested readonly namespace objects at the given indent.
+func writeAppDTSNamespaceMembers(b *strings.Builder, node *appDTSNamespaceTree, indent string) {
+	for _, k := range sortedMapKeys(node.leaves) {
+		writeCallableDTSMethod(b, indent, node.leaves[k])
+	}
+	for _, k := range sortedMapKeys(node.children) {
+		fmt.Fprintf(b, "%sreadonly %s: {\n", indent, strconv.Quote(sanitizeDTSLine(k)))
+		writeAppDTSNamespaceMembers(b, node.children[k], indent+"  ")
+		fmt.Fprintf(b, "%s};\n", indent)
+	}
+}
+
+// writeCallableDTSMethod writes one quoted callable async method signature onto b, making input optional when no fields are required.
+func writeCallableDTSMethod(b *strings.Builder, indent string, m dtsMethod) {
+	inType := fallbackTSType(m.inputType)
+	outType := fallbackTSType(m.outputType)
+	paramOpt := "?"
+	// Mark input required whenever at least one top-level field or non-void contract requires an argument.
+	if inputTypeRequiresArg(inType) {
+		paramOpt = ""
+	}
+	fmt.Fprintf(b, "%s%s(input%s: %s): Promise<%s>;\n", indent, strconv.Quote(sanitizeDTSLine(m.name)), paramOpt, inType, outType)
+}
+
+// inputTypeRequiresArg reports whether a rendered TypeScript input type requires callers to pass an argument.
+func inputTypeRequiresArg(tsType string) bool {
+	t := fallbackTSType(tsType)
+	// Open parameterless record bags and void/unknown fallbacks accept zero-argument calls.
+	switch t {
+	case "unknown", "void", "undefined", "never", "Record<string, unknown>":
+		return false
+	}
+	// Inspect top-level properties of object type literals `{ a: string; b?: number }` at container depth 1.
+	if strings.HasPrefix(t, "{") && strings.HasSuffix(t, "}") {
+		depth := 0
+		for i := 0; i < len(t); i++ {
+			ch := t[i]
+			// Skip quoted property names or string literal types so embedded colons/braces cannot skew depth.
+			if ch == '"' || ch == '\'' {
+				quote := ch
+				i++
+				for i < len(t) && t[i] != quote {
+					// Step past backslash-escaped characters so escaped quotes do not terminate string scanning early.
+					if t[i] == '\\' && i+1 < len(t) {
+						i++
+					}
+					i++
+				}
+				continue
+			}
+			// Track nested container depth so only top-level object fields at depth 1 determine parameter optionality.
+			switch ch {
+			case '{', '(', '[', '<':
+				depth++
+			case '}', ')', ']', '>':
+				// Ignore '=>' arrow tokens in function type signatures so they never decrement container depth.
+				if ch == '>' && i > 0 && t[i-1] == '=' {
+					break
+				}
+				// Guard against malformed closing delimiters underflowing container depth below zero.
+				if depth > 0 {
+					depth--
+				}
+			case ':':
+				// Only colons at brace depth 1 separate top-level object property keys from their types.
+				if depth == 1 {
+					prev := i - 1
+					for prev >= 0 && t[prev] == ' ' {
+						prev--
+					}
+					// Any top-level property lacking a trailing '?' marker makes the input object required.
+					if prev >= 0 && t[prev] != '?' {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	// Unions explicitly permitting undefined or void can be invoked without an argument.
+	if strings.Contains(t, "| undefined") || strings.Contains(t, "| void") {
+		return false
+	}
+	return true
+}
+
+// versionSelectorVariants builds sorted deduplicated ref strings ("name", "name@major", "name@x.y.z") for overload matching.
+func versionSelectorVariants(base, version string) []string {
+	base = strings.TrimSpace(sanitizeDTSLine(base))
+	version = strings.TrimSpace(sanitizeDTSLine(version))
+	// Cannot synthesize valid overload string literals without a non-empty target name.
+	if base == "" {
+		return nil
+	}
+	seen := map[string]bool{base: true}
+	// Add exact version and SemVer @major shorthands when a concrete version label is present.
+	if version != "" {
+		seen[base+"@"+version] = true
+		if m := dtsSemverMajorPattern.FindStringSubmatch(version); m != nil {
+			seen[base+"@"+m[2]] = true
+			// Also support "@v<major>" when the synced version label carries a leading 'v' prefix.
+			if m[1] == "v" {
+				seen[base+"@v"+m[2]] = true
+			}
+		}
+	}
+	return sortedMapKeys(seen)
 }
 
 // sanitizeDTSLine collapses CR/LF characters so untrusted contract names cannot break out of single-line .d.ts comments or types.
@@ -1093,6 +2199,7 @@ func sanitizeDTSLine(s string) string {
 // fallbackTSType defaults missing contract type strings to unknown and strips newlines for strict safety.
 func fallbackTSType(t string) string {
 	t = strings.TrimSpace(sanitizeDTSLine(t))
+	// Default empty schema projections to unknown rather than emitting invalid syntax.
 	if t == "" {
 		return "unknown"
 	}
@@ -1104,6 +2211,7 @@ func pascalCaseIdent(raw string) string {
 	parts := strings.FieldsFunc(raw, func(r rune) bool {
 		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
 	})
+	// Fall back to a valid identifier when a raw slug contains no ASCII alphanumeric runes.
 	if len(parts) == 0 {
 		return "Generated"
 	}
@@ -1114,7 +2222,12 @@ func pascalCaseIdent(raw string) string {
 			b.WriteString(p[1:])
 		}
 	}
-	return b.String()
+	out := b.String()
+	// Prefix leading digits so the generated TypeScript interface name is always syntactically valid.
+	if out[0] >= '0' && out[0] <= '9' {
+		return "Generated" + out
+	}
+	return out
 }
 
 // marshalContractsLock formats the lockfile deterministically for stable diffs and SHA-256 digests.
@@ -1367,8 +2480,8 @@ func renderProjectSyncReport(out io.Writer, report projectSyncReport, jsonOut bo
 	return nil
 }
 
-// sortedMapKeys returns map keys sorted lexicographically for deterministic file writes and reports.
-func sortedMapKeys(m map[string][]byte) []string {
+// sortedMapKeys returns string map keys sorted lexicographically for deterministic file writes, types, and reports.
+func sortedMapKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)

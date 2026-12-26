@@ -13,13 +13,14 @@ type ConfigKind string
 type ConfigAPIVersion string
 
 const (
-	APIVersionV1   ConfigAPIVersion = "fused/v1"
-	KindWorkspace  ConfigKind       = "workspace"
-	KindServices   ConfigKind       = "services"
-	KindSDK        ConfigKind       = "sdk"
-	KindMCP        ConfigKind       = "mcp"
-	KindUnifiedApp ConfigKind       = "unified_app"
-	KindWebhook    ConfigKind       = "webhook"
+	APIVersionV1         ConfigAPIVersion = "fused/v1"
+	KindWorkspace        ConfigKind       = "workspace"
+	KindServices         ConfigKind       = "services"
+	KindPublishedService ConfigKind       = "published_service"
+	KindSDK              ConfigKind       = "sdk"
+	KindMCP              ConfigKind       = "mcp"
+	KindUnifiedApp       ConfigKind       = "unified_app"
+	KindWebhook          ConfigKind       = "webhook"
 )
 
 // BaseConfig represents the fields common to all Fused configs.

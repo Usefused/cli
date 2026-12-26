@@ -34,12 +34,16 @@ type planReceipt struct {
 	// token, because the caller intends to mint their own separately via
 	// `fused-cli app token generate`.
 	NoToken bool `json:"no_token,omitempty"`
+	// OwnerTeam preserves the reviewed owning team slug for stateless service(...) receipts across plan -> apply.
+	OwnerTeam string `json:"owner_team,omitempty"`
+	// Noop records that an immutable (service_ref, version, source_hash) was already published at plan time.
+	Noop bool `json:"noop,omitempty"`
 }
 
 type plannedConfig struct {
-	receipt             planReceipt
-	displayConfigKey    string
-	summary             map[string]interface{}
+	receipt          planReceipt
+	displayConfigKey string
+	summary          map[string]interface{}
 	// diff holds Engine's top-level v2 review diff when it is returned outside summary.
 	diff                map[string]interface{}
 	denied              bool
@@ -51,7 +55,7 @@ type plannedConfig struct {
 
 type planResultOutput struct {
 	planReceipt
-	Summary             map[string]interface{}      `json:"summary"`
+	Summary map[string]interface{} `json:"summary"`
 	// Diff exposes Engine's top-level v2 review diff to structured --json plan consumers.
 	Diff                map[string]interface{}      `json:"diff,omitempty"`
 	Denied              bool                        `json:"denied,omitempty"`
@@ -64,12 +68,13 @@ type planResultOutput struct {
 type configKindFilter string
 
 const (
-	filterAll       configKindFilter = ""
-	filterSDK       configKindFilter = "sdk"
-	filterUnified   configKindFilter = "unified_app"
-	filterMCP       configKindFilter = "mcp"
-	filterWorkspace configKindFilter = "workspace"
-	filterWebhook   configKindFilter = "webhook"
+	filterAll              configKindFilter = ""
+	filterSDK              configKindFilter = "sdk"
+	filterUnified          configKindFilter = "unified_app"
+	filterPublishedService configKindFilter = "published_service"
+	filterMCP              configKindFilter = "mcp"
+	filterWorkspace        configKindFilter = "workspace"
+	filterWebhook          configKindFilter = "webhook"
 )
 
 type planOptions struct {
@@ -361,48 +366,7 @@ func planOneConfig(client *api.Client, cfg *configfile.ParsedConfig, engineURL, 
 	case configfile.KindUnifiedApp:
 		// v2 TypeScript projects send a mutually exclusive project envelope instead of inline config.
 		if cfg.Project != nil {
-			// Catch --owner-team disagreement locally before making an authenticated plan request.
-			if err := validateProjectPlanHints(cfg, ownerTeamSlug); err != nil {
-				return plannedConfig{}, err
-			}
-			rawProject, err := json.Marshal(cfg.Project)
-			// Encoding errors abort early so a malformed envelope is never sent to Engine.
-			if err != nil {
-				return plannedConfig{}, fmt.Errorf("encode project envelope for %s: %w", cfg.Path, err)
-			}
-			bucket := ""
-			// Forward statically declared app({ bucket }) as the top-level Engine plan hint when present.
-			if cfg.ProjectMeta != nil {
-				bucket = strings.TrimSpace(cfg.ProjectMeta.Bucket)
-			}
-			resp, err := client.PlanUnifiedAppConfig(api.DesiredConfigPlanIntent{
-				SourceHash:    cfg.Project.SourceHash,
-				ConfigKey:     cfg.ConfigKey,
-				OwnerTeamSlug: ownerTeamSlug,
-				Bucket:        bucket,
-				Project:       rawProject,
-			})
-			// Preserve Engine rejection details rather than rewriting them as local validation failures.
-			if err != nil {
-				return plannedConfig{}, fmt.Errorf("failed to plan Unified App project %s: %w", cfg.ConfigKey, err)
-			}
-			denials := extractPlanDenials(resp)
-			denied := resp.Denied || len(denials) > 0 || summaryReportsDenied(resp.Summary)
-			planID := resp.PlanID
-			// Clear any plan ID on denied responses so receipts can never persist for rejected plans.
-			if denied {
-				planID = ""
-			}
-			return plannedConfig{
-				receipt:             newPlanReceipt(planID, cfg.ConfigKey, cfg.Project.SourceHash, engineURL),
-				summary:             resp.Summary,
-				diff:                resp.Diff,
-				denied:              denied,
-				denials:             denials,
-				notifications:       resp.Notifications,
-				credentialReadiness: resp.CredentialReadiness,
-				requiredPermissions: resp.RequiredPermissions,
-			}, nil
+			return planUnifiedAppProject(client, cfg, engineURL, ownerTeamSlug)
 		}
 		// Legacy struct path kept solely for direct non-project callers.
 		raw, _ := json.Marshal(cfg.UnifiedApp)
@@ -415,6 +379,9 @@ func planOneConfig(client *api.Client, cfg *configfile.ParsedConfig, engineURL, 
 			summary: resp.Summary, notifications: resp.Notifications,
 			credentialReadiness: resp.CredentialReadiness, requiredPermissions: resp.RequiredPermissions,
 		}, nil
+	// v2 service(...) projects compile and preview cross-repo service defaults via POST /services/plan.
+	case configfile.KindPublishedService:
+		return planPublishedServiceProject(client, cfg, engineURL, ownerTeamSlug)
 	case configfile.KindMCP:
 		raw, _ := json.Marshal(cfg.MCP)
 		resp, err := client.PlanMCPConfig(desiredConfigPlanIntent(cfg, raw, ownerTeamSlug))
@@ -444,6 +411,168 @@ func planOneConfig(client *api.Client, cfg *configfile.ParsedConfig, engineURL, 
 	default:
 		return plannedConfig{}, fmt.Errorf("unsupported config kind %q", cfg.Kind)
 	}
+}
+
+// encodeProjectEnvelope validates and marshals the v2 TypeScript source envelope attached to cfg.
+func encodeProjectEnvelope(cfg *configfile.ParsedConfig) (json.RawMessage, error) {
+	// Reject configs missing a v2 project envelope before opening any network request.
+	if cfg == nil || cfg.Project == nil {
+		key := ""
+		// Include the config key in diagnostics whenever a non-nil ParsedConfig shell is available.
+		if cfg != nil {
+			key = cfg.ConfigKey
+		}
+		return nil, fmt.Errorf("project config %s is missing its v2 project envelope", key)
+	}
+	rawProject, err := json.Marshal(cfg.Project)
+	// Abort early if the local source envelope cannot be serialized cleanly.
+	if err != nil {
+		return nil, fmt.Errorf("encode project envelope for %s: %w", cfg.Path, err)
+	}
+	return rawProject, nil
+}
+
+// planUnifiedAppProject validates owner-team hints and previews a v2 app(...) project via POST /unified-app-config/plan.
+func planUnifiedAppProject(client *api.Client, cfg *configfile.ParsedConfig, engineURL, ownerTeamSlug string) (plannedConfig, error) {
+	// Catch --owner-team disagreement locally before making an authenticated plan request.
+	if err := validateProjectPlanHints(cfg, ownerTeamSlug); err != nil {
+		return plannedConfig{}, err
+	}
+	rawProject, err := encodeProjectEnvelope(cfg)
+	// Encoding errors abort early so a malformed envelope is never sent to Engine.
+	if err != nil {
+		return plannedConfig{}, err
+	}
+	bucket := ""
+	// Forward statically declared app({ bucket }) as the top-level Engine plan hint when present.
+	if cfg.ProjectMeta != nil {
+		bucket = strings.TrimSpace(cfg.ProjectMeta.Bucket)
+	}
+	resp, err := client.PlanUnifiedAppConfig(api.DesiredConfigPlanIntent{
+		SourceHash:    cfg.Project.SourceHash,
+		ConfigKey:     cfg.ConfigKey,
+		OwnerTeamSlug: ownerTeamSlug,
+		Bucket:        bucket,
+		Project:       rawProject,
+	})
+	// Preserve Engine rejection details rather than rewriting them as local validation failures.
+	if err != nil {
+		return plannedConfig{}, fmt.Errorf("failed to plan Unified App project %s: %w", cfg.ConfigKey, err)
+	}
+	denials := extractPlanDenials(resp)
+	denied := resp.Denied || len(denials) > 0 || summaryReportsDenied(resp.Summary)
+	planID := resp.PlanID
+	// Clear any plan ID on denied responses so receipts can never persist for rejected plans.
+	if denied {
+		planID = ""
+	}
+	return plannedConfig{
+		receipt:             newPlanReceipt(planID, cfg.ConfigKey, cfg.Project.SourceHash, engineURL),
+		summary:             resp.Summary,
+		diff:                resp.Diff,
+		denied:              denied,
+		denials:             denials,
+		notifications:       resp.Notifications,
+		credentialReadiness: resp.CredentialReadiness,
+		requiredPermissions: resp.RequiredPermissions,
+	}, nil
+}
+
+// planPublishedServiceProject validates owner-team hints and previews a v2 service(...) project via POST /services/plan.
+func planPublishedServiceProject(client *api.Client, cfg *configfile.ParsedConfig, engineURL, ownerTeamSlug string) (plannedConfig, error) {
+	// Reject disagreement between --owner-team and service(..., { team }) locally before contacting Engine.
+	if err := validateProjectPlanHints(cfg, ownerTeamSlug); err != nil {
+		return plannedConfig{}, err
+	}
+	rawProject, err := encodeProjectEnvelope(cfg)
+	// Abort early if the local envelope is absent or cannot be serialized cleanly.
+	if err != nil {
+		return plannedConfig{}, err
+	}
+	resp, err := client.PlanPublishedService(api.PublishedServicePlanRequest{
+		ConfigKey:     cfg.ConfigKey,
+		SourceHash:    cfg.Project.SourceHash,
+		OwnerTeamSlug: strings.TrimSpace(ownerTeamSlug),
+		Project:       rawProject,
+	})
+	// Preserve Engine diagnostics verbatim rather than wrapping them as local parse errors.
+	if err != nil {
+		return plannedConfig{}, fmt.Errorf("failed to plan service project %s: %w", cfg.ConfigKey, err)
+	}
+	planID := firstNonEmptyTrimmed(resp.PlanID, resp.PlanDigest, resp.Digest)
+	// Fail closed if the server omitted every canonical receipt digest field.
+	if planID == "" {
+		return plannedConfig{}, fmt.Errorf("failed to plan service project %s: Engine returned an empty plan digest", cfg.ConfigKey)
+	}
+	receipt := newPlanReceipt(planID, cfg.ConfigKey, cfg.Project.SourceHash, engineURL)
+	receipt.OwnerTeam = firstNonEmptyTrimmed(resp.OwnerTeam, ownerTeamSlug)
+	receipt.Noop = resp.Noop
+	return plannedConfig{
+		receipt: receipt,
+		summary: buildPublishedServicePlanSummary(resp),
+	}, nil
+}
+
+// firstNonEmptyTrimmed returns the first non-blank trimmed string from candidates.
+func firstNonEmptyTrimmed(candidates ...string) string {
+	for _, c := range candidates {
+		// Pick the first populated candidate so alias fields resolve deterministically.
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// buildPublishedServicePlanSummary projects a POST /services/plan response into a reviewable summary map.
+func buildPublishedServicePlanSummary(resp *api.PublishedServicePlanResponse) map[string]interface{} {
+	action := "publish"
+	// Surface idempotent re-plans explicitly so operators and CI distinguish new publications from no-ops.
+	if resp.Noop {
+		action = "noop"
+	}
+	summary := map[string]interface{}{
+		"action":      action,
+		"noop":        resp.Noop,
+		"service_ref": resp.ServiceRef,
+		"version":     resp.Version,
+		"owner_type":  resp.OwnerType,
+	}
+	// Include optional lineage, ownership, policy, and lifecycle hook fields only when populated.
+	if resp.OwnerTeam != "" {
+		summary["owner_team"] = resp.OwnerTeam
+	}
+	if resp.ParentServiceID != "" {
+		summary["parent_service_id"] = resp.ParentServiceID
+	}
+	if resp.ParentServiceVersionID != "" {
+		summary["parent_service_version_id"] = resp.ParentServiceVersionID
+	}
+	if len(resp.Hooks) > 0 {
+		summary["hooks"] = resp.Hooks
+	}
+	if len(resp.DefaultHeaders) > 0 {
+		summary["default_headers"] = resp.DefaultHeaders
+	}
+	if len(resp.DynamicHeaders) > 0 {
+		summary["dynamic_headers"] = resp.DynamicHeaders
+	}
+	if len(resp.AuthPolicy) > 0 {
+		summary["auth_policy"] = resp.AuthPolicy
+	}
+	if resp.RetryConfig != nil {
+		summary["retry_config"] = resp.RetryConfig
+	}
+	if resp.TimeoutMs != nil {
+		summary["timeout_ms"] = *resp.TimeoutMs
+	}
+	if len(resp.CachePolicy) > 0 {
+		summary["cache_policy"] = resp.CachePolicy
+	}
+	if len(resp.OperationPolicies) > 0 {
+		summary["operation_policies"] = resp.OperationPolicies
+	}
+	return summary
 }
 
 func desiredConfigPlanIntent(cfg *configfile.ParsedConfig, raw json.RawMessage, ownerTeamSlug string) api.DesiredConfigPlanIntent {
@@ -492,6 +621,10 @@ func printPlanResultTo(out io.Writer, planned []plannedConfig, jsonOut bool) err
 			fmt.Fprintf(out, "Plan DENIED for %s (no plan receipt written)\n", displayConfigKey)
 		} else {
 			fmt.Fprintf(out, "Plan created for %s (Plan ID: %s)\n", displayConfigKey, receipt.PlanID)
+			// Explicitly highlight idempotent service plans when the immutable version is already published.
+			if receipt.Noop {
+				fmt.Fprintln(out, "No changes required: published service version already matches this source hash.")
+			}
 		}
 		summaryReview := extractReviewDiffMap(result.summary)
 		var diffReview map[string]interface{}
@@ -951,6 +1084,10 @@ func applyConfigs(client *api.Client, configs []*configfile.ParsedConfig, opts a
 		if len(prepared) > 0 && prepared[0].config.Kind == configfile.KindUnifiedApp {
 			return applyUnifiedAppConfigsJSON(client, prepared, opts)
 		}
+		// Published service receipts report immutable service_ref, version, lineage, and no-op status.
+		if len(prepared) > 0 && prepared[0].config.Kind == configfile.KindPublishedService {
+			return applyPublishedServiceConfigsJSON(client, prepared, opts)
+		}
 		if len(prepared) > 0 && prepared[0].config.Kind == configfile.KindMCP {
 			return applyMCPConfigsJSON(client, prepared, opts)
 		} // MCP receipts retain transport and one-time token metadata.
@@ -960,30 +1097,48 @@ func applyConfigs(client *api.Client, configs []*configfile.ParsedConfig, opts a
 		if err := applyPreparedConfig(client, item, opts.download); err != nil {
 			return err
 		}
-		recordAppliedChange(opts.auditCtx, opts.auditAction, string(item.config.Kind))
+		// Record audit mutations only when the apply was not an idempotent published-service no-op.
+		recordAppliedChangeIf(opts.auditCtx, opts.auditAction, string(item.config.Kind), !item.receipt.Noop)
 	}
 	return nil
 }
 
-// applySDKConfigsJSON applies SDK configs and emits one stable JSON result array.
-func applySDKConfigsJSON(client *api.Client, prepared []preparedConfigApply, opts applyOptions) error {
-	results := make([]sdkApplyOutput, 0, len(prepared))
+// applyPreparedConfigsJSON applies a homogeneous batch of prepared configs and encodes one JSON receipt array.
+func applyPreparedConfigsJSON[T any](
+	prepared []preparedConfigApply,
+	opts applyOptions,
+	expectedKind configfile.ConfigKind,
+	mismatchErr string,
+	applyOne func(preparedConfigApply) (T, bool, error),
+) error {
+	results := make([]T, 0, len(prepared))
 	for _, item := range prepared {
-		if item.config.Kind != configfile.KindSDK {
-			return errors.New("structured apply output is currently available only for app apply")
+		// Prevent mixed-kind batches from silently serializing under another resource kind's JSON schema.
+		if item.config.Kind != expectedKind {
+			return errors.New(mismatchErr)
 		}
-		result, err := applyPreparedSDKJSON(client, item.config, item.receipt, opts.download)
+		result, changed, err := applyOne(item)
+		// Stop immediately on apply failure without replaying committed or uncertain mutations.
 		if err != nil {
 			return err
 		}
 		results = append(results, result)
-		recordAppliedChange(opts.auditCtx, opts.auditAction, string(item.config.Kind))
+		recordAppliedChangeIf(opts.auditCtx, opts.auditAction, string(item.config.Kind), changed)
 	}
 	output := opts.output
+	// Default to process stdout when direct callers omit an explicit output writer.
 	if output == nil {
 		output = os.Stdout
 	}
 	return json.NewEncoder(output).Encode(results)
+}
+
+// applySDKConfigsJSON applies SDK configs and emits one stable JSON result array.
+func applySDKConfigsJSON(client *api.Client, prepared []preparedConfigApply, opts applyOptions) error {
+	return applyPreparedConfigsJSON(prepared, opts, configfile.KindSDK, "structured apply output is currently available only for app apply", func(item preparedConfigApply) (sdkApplyOutput, bool, error) {
+		result, err := applyPreparedSDKJSON(client, item.config, item.receipt, opts.download)
+		return result, true, err
+	})
 }
 
 // applyPreparedSDKJSON preserves apply identity and one-time token data across later stages.
@@ -1152,29 +1307,42 @@ func printResolvedConfigPaths(configs []*configfile.ParsedConfig) {
 	}
 }
 
+// receiptForApply loads and validates the reviewed plan receipt (or synthesizes one from --plan-id) for cfg.
 func receiptForApply(cfg *configfile.ParsedConfig, opts applyOptions, engineURL string) (planReceipt, error) {
+	// Direct --plan-id mode binds the caller-supplied plan ID to the current local source hash and active target URL.
 	if opts.planID != "" {
+		ownerTeam := ""
+		// Carry authored service({ team }) when applying a stateless published-service plan by direct --plan-id.
+		if cfg.Kind == configfile.KindPublishedService && cfg.ProjectMeta != nil {
+			ownerTeam = strings.TrimSpace(cfg.ProjectMeta.Team)
+		}
 		return planReceipt{
 			ConfigKey:  cfg.ConfigKey,
 			PlanID:     opts.planID,
 			SourceHash: cfg.SourceHash,
 			EngineURL:  canonicalEngineURLOrRaw(engineURL),
+			OwnerTeam:  ownerTeam,
 		}, nil
 	}
 	path := opts.receiptPath
+	// Fall back to the conventional .fused/.state receipt path when --receipt was omitted.
 	if path == "" {
 		path = defaultReceiptPath(cfg.ConfigKey)
 	}
 	receipt, err := readPlanReceiptFile(path)
+	// Surface missing or malformed receipt files before attempting any mutation.
 	if err != nil {
 		return receipt, err
 	}
+	// Reject receipts created for a different logical resource identity.
 	if receipt.ConfigKey != cfg.ConfigKey {
 		return receipt, fmt.Errorf("receipt config_key %q does not match %q", receipt.ConfigKey, cfg.ConfigKey)
 	}
+	// Fail closed whenever local source files changed after the receipt was reviewed.
 	if receipt.SourceHash != cfg.SourceHash {
 		return receipt, fmt.Errorf("config changed since plan was created for %s", cfg.ConfigKey)
 	}
+	// Prevent replaying a reviewed receipt against a different Fused Engine URL.
 	if err := validateReceiptEngineURL(receipt.EngineURL, engineURL); err != nil {
 		return receipt, fmt.Errorf("receipt target invalid for %s: %w", cfg.ConfigKey, err)
 	}
@@ -1233,8 +1401,10 @@ func validateReceiptEngineURL(receiptURL, engineURL string) error {
 	return nil
 }
 
+// applyPreparedConfig dispatches one receipt-verified configuration to its kind-specific Engine apply handler.
 func applyPreparedConfig(client *api.Client, item preparedConfigApply, download bool) error {
 	cfg, receipt := item.config, item.receipt
+	// Route each validated config kind to its dedicated control-plane mutation endpoint.
 	switch cfg.Kind {
 	case configfile.KindWorkspace:
 		return applyWorkspaceConfig(client, cfg, receipt, item.workspacePayload)
@@ -1242,6 +1412,9 @@ func applyPreparedConfig(client *api.Client, item preparedConfigApply, download 
 		return applyPreparedSDK(client, cfg, receipt, download)
 	case configfile.KindUnifiedApp:
 		return applyPreparedExecution(client, cfg, receipt)
+	// Publish immutable v2 service(...) extensions via POST /services/publish with receipt digest verification.
+	case configfile.KindPublishedService:
+		return applyPreparedPublishedService(client, cfg, receipt)
 	case configfile.KindMCP:
 		return applyPreparedMCP(client, cfg, receipt)
 	case configfile.KindWebhook:
@@ -1886,21 +2059,96 @@ func readPlanReceiptFile(path string) (planReceipt, error) {
 
 // applyMCPConfigsJSON emits structured MCP receipts without losing one-time token or connection metadata.
 func applyMCPConfigsJSON(client *api.Client, prepared []preparedConfigApply, opts applyOptions) error {
-	results := make([]interface{}, 0, len(prepared))
-	for _, item := range prepared {
-		if item.config.Kind != configfile.KindMCP {
-			return fmt.Errorf("structured MCP apply requires only MCP configs")
-		} // Never mutate a different resource type.
-		response, err := client.ApplyMCPConfig(item.receipt.PlanID, item.receipt.SourceHash, item.receipt.NoToken)
-		if err != nil {
-			return err
-		} // An uncertain apply is not retried.
-		results = append(results, response)
-		recordAppliedChange(opts.auditCtx, opts.auditAction, string(item.config.Kind))
+	return applyPreparedConfigsJSON(prepared, opts, configfile.KindMCP, "structured MCP apply requires only MCP configs", func(item preparedConfigApply) (*api.MCPConfigApplyResponse, bool, error) {
+		resp, err := client.ApplyMCPConfig(item.receipt.PlanID, item.receipt.SourceHash, item.receipt.NoToken)
+		return resp, true, err
+	})
+}
+
+// publishedServiceApplyOutput reports immutable published service identity, lineage, and no-op status for structured apply callers.
+type publishedServiceApplyOutput struct {
+	ConfigKey              string `json:"config_key"`
+	PlanID                 string `json:"plan_id"`
+	Status                 string `json:"status"`
+	Noop                   bool   `json:"noop,omitempty"`
+	ServiceRef             string `json:"service_ref"`
+	Version                string `json:"version"`
+	ParentServiceID        string `json:"parent_service_id,omitempty"`
+	ParentServiceVersionID string `json:"parent_service_version_id,omitempty"`
+	SourceHash             string `json:"source_hash"`
+}
+
+// applyPublishedServiceVersion publishes a reviewed v2 service(...) envelope via POST /services/publish with receipt digest binding.
+func applyPublishedServiceVersion(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt) (publishedServiceApplyOutput, error) {
+	rawProject, err := encodeProjectEnvelope(cfg)
+	// Fail before opening any network request if the v2 project envelope is missing or unencodable.
+	if err != nil {
+		return publishedServiceApplyOutput{}, err
 	}
-	output := opts.output
-	if output == nil {
-		output = os.Stdout
-	} // Direct callers use the process output stream.
-	return json.NewEncoder(output).Encode(results)
+	name, ver := unifiedAppIdentity(cfg)
+	resp, err := client.PublishService(api.PublishServiceRequest{
+		ConfigKey:     cfg.ConfigKey,
+		OwnerTeamSlug: strings.TrimSpace(receipt.OwnerTeam),
+		PlanID:        receipt.PlanID,
+		PlanDigest:    receipt.PlanID,
+		SourceHash:    receipt.SourceHash,
+		Project:       rawProject,
+	})
+	// Surface authoritative Engine conflict/digest/validation rejections directly.
+	if err != nil {
+		return publishedServiceApplyOutput{}, fmt.Errorf("failed to publish service %s: %w", firstNonEmptyTrimmed(name, cfg.ConfigKey), err)
+	}
+	status := "published"
+	// Preserve plan-proven idempotent no-op status when the exact immutable release already existed.
+	if receipt.Noop {
+		status = "noop"
+	}
+	return publishedServiceApplyOutput{
+		ConfigKey:              cfg.ConfigKey,
+		PlanID:                 receipt.PlanID,
+		Status:                 status,
+		Noop:                   receipt.Noop,
+		ServiceRef:             firstNonEmptyTrimmed(resp.ServiceRef, name),
+		Version:                firstNonEmptyTrimmed(resp.Version, ver),
+		ParentServiceID:        resp.ParentServiceID,
+		ParentServiceVersionID: resp.ParentServiceVersionID,
+		SourceHash:             firstNonEmptyTrimmed(resp.SourceHash, receipt.SourceHash),
+	}, nil
+}
+
+// applyPreparedPublishedService publishes one v2 service(...) root and prints human-readable confirmation.
+func applyPreparedPublishedService(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt) error {
+	result, err := applyPublishedServiceVersion(client, cfg, receipt)
+	// Abort before printing confirmation whenever Engine rejects publication.
+	if err != nil {
+		return err
+	}
+	printPublishedServiceApplyResult(os.Stdout, result)
+	return nil
+}
+
+// printPublishedServiceApplyResult renders human-readable published service metadata and distinguishes idempotent no-ops.
+func printPublishedServiceApplyResult(out io.Writer, result publishedServiceApplyOutput) {
+	// Distinguish idempotent re-applies from newly persisted service extensions in human output.
+	if result.Noop {
+		fmt.Fprintf(out, "Published service %s (version %s) is already up to date (no changes).\n", result.ServiceRef, result.Version)
+	} else {
+		fmt.Fprintf(out, "Published service %s (version %s).\n", result.ServiceRef, result.Version)
+	}
+	// Display parent service lineage when returned by Engine.
+	if result.ParentServiceID != "" {
+		fmt.Fprintf(out, "  Parent service ID: %s (version %s)\n", result.ParentServiceID, result.ParentServiceVersionID)
+	}
+	// Display the immutable source digest pinned on the published extension.
+	if result.SourceHash != "" {
+		fmt.Fprintf(out, "  Source hash: %s\n", result.SourceHash)
+	}
+}
+
+// applyPublishedServiceConfigsJSON publishes service(...) configs and emits a structured JSON receipt array.
+func applyPublishedServiceConfigsJSON(client *api.Client, prepared []preparedConfigApply, opts applyOptions) error {
+	return applyPreparedConfigsJSON(prepared, opts, configfile.KindPublishedService, "structured service apply requires only published_service configs", func(item preparedConfigApply) (publishedServiceApplyOutput, bool, error) {
+		result, err := applyPublishedServiceVersion(client, item.config, item.receipt)
+		return result, !item.receipt.Noop, err
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -90,9 +91,9 @@ export default app("billing", { version: "1.0.0" }, () => ({ acme, ledger }));
 	)
 
 	const (
-		importPlanID       = "11111111-1111-4111-8111-111111111111"
-		importedServiceID  = "22222222-2222-4222-8222-222222222222"
-		importedVersionID  = "33333333-3333-4333-8333-333333333333"
+		importPlanID      = "11111111-1111-4111-8111-111111111111"
+		importedServiceID = "22222222-2222-4222-8222-222222222222"
+		importedVersionID = "33333333-3333-4333-8333-333333333333"
 	)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -477,24 +478,47 @@ func TestProjectSyncRejectsLocalSpecSymlink(t *testing.T) {
 // TestProjectSyncAuthOverlayHardening verifies quoted brace skipping, escape unescaping, and fail-closed rejection.
 func TestProjectSyncAuthOverlayHardening(t *testing.T) {
 	// Braces inside quoted string values must not split auth array elements; escapes must decode cleanly.
-	raw := `[{ type: "bearer", label: "a } { b \"quoted\"", "x:y": 'it\'s ok', pkceRequired: true }]`
-	entries, err := parseStaticAuthSpecToOverlay(raw)
+	raw := `[{
+		type: "oauth2",
+		name: "a } { b \"quoted\"",
+		pkceRequired: true,
+		flows: {
+			authorizationCode: {
+				authorizationUrl: "https://auth.example/authorize",
+				tokenUrl: "https://auth.example/token",
+				scopes: { "x:y": 'it\'s ok } { still' }
+			}
+		}
+	}]`
+	configs, reqs, err := lowerStaticAuthPolicyToOverlay(raw, false, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(entries) != 1 || entries[0]["label"] != `a } { b "quoted"` || entries[0]["x:y"] != "it's ok" || entries[0]["pkceRequired"] != true {
-		t.Fatalf("unexpected parsed auth overlay: %#v", entries)
+	// Confirm escaped quotes, embedded braces, and PKCE flag survive lowering intact alongside default OR security.
+	if len(configs) != 1 || configs[0].Name != `a } { b "quoted"` || !configs[0].PKCERequired ||
+		configs[0].OAuth2Flows["authorizationCode"].Scopes["x:y"] != "it's ok } { still" {
+		t.Fatalf("unexpected lowered auth configs: %#v", configs)
 	}
-	// Unsupported expressions, shorthand members, and non-string/blank type values must fail closed.
+	if len(reqs) != 1 || len(reqs[0].Schemes) != 1 || reqs[0].Schemes[0].Scheme != `a } { b "quoted"` {
+		t.Fatalf("unexpected default security requirements: %#v", reqs)
+	}
+	// Unsupported expressions, shorthand members, unknown fields, and non-string/blank type values must fail closed.
 	for _, bad := range []string{
 		`{ type: "bearer", token: env.TOKEN }`,
+		`{ type: "bearer", unknownField: "x" }`,
 		`{ type: "bearer", shorthand }`,
 		`[{ type: "bearer" }, extra]`,
 		`{ type: true }`,
 		`{ type: "" }`,
 		`{ type: "   " }`,
+		`{}`,
+		`[]`,
+		`{ bearer: false }`,
+		`{ bearer: { scheme: "basic" } }`,
+		`{ apiKey: { in: "header" } }`,
+		`{ oauth2: { flows: {} } }`,
 	} {
-		if _, err := parseStaticAuthSpecToOverlay(bad); err == nil {
+		if _, _, err := lowerStaticAuthPolicyToOverlay(bad, false, ""); err == nil {
 			t.Errorf("expected error for unsupported auth spec %q", bad)
 		}
 	}
@@ -774,5 +798,432 @@ export default app("billing", { version: "1.0.0", team: "payments", bucket: "pro
 	}
 	if strings.Contains(filepath.Base(receiptRel), ":") || strings.ContainsAny(filepath.Base(receiptRel), `/\`) {
 		t.Fatalf("receipt basename must be path-safe: %q", filepath.Base(receiptRel))
+	}
+}
+
+// TestCompileServiceSourceAuthAllSixSchemesAndForms verifies canonical lowering of all 6 TypeScript
+// AuthDeclaration schemes across keyed-map, single-object, and array forms plus default OR and explicit OR-of-AND security_requirements.
+func TestCompileServiceSourceAuthAllSixSchemesAndForms(t *testing.T) {
+	// 1. Keyed-map form exercising all 6 schemes and default OR security_requirements.
+	keyedDecl := configfile.ProjectServiceSourceDecl{
+		Name:       "billing",
+		FromKind:   "mcp",
+		Location:   "https://mcp.billing.example",
+		HasHeaders: true,
+		Headers:    map[string]string{"X-Api-Version": "2026-01"},
+		HasAuth:    true,
+		RawAuthSpec: `{
+			bearer: { scheme: "bearer", bearerFormat: "JWT" },
+			basic: { emptyPassword: true },
+			apiKey: { in: "header", paramName: "X-Vendor-Key" },
+			oauth2: {
+				pkceRequired: true,
+				scopesDelimiter: "comma",
+				tokenEndpointAuthMethod: "client_secret_post",
+				oauth2MetadataUrl: "https://auth.billing.example/.well-known/oauth-authorization-server",
+				flows: {
+					authorizationCode: {
+						authorizationUrl: "https://auth.billing.example/authorize",
+						tokenUrl: "https://auth.billing.example/token",
+						refreshUrl: "https://auth.billing.example/refresh",
+						scopes: { "invoices:read": "Read invoices", "invoices:write": "Write invoices" }
+					},
+					clientCredentials: {
+						tokenUrl: "https://auth.billing.example/token"
+					},
+					deviceCode: {
+						deviceAuthorizationUrl: "https://auth.billing.example/device",
+						tokenUrl: "https://auth.billing.example/token"
+					}
+				}
+			},
+			oidc: { issuerUrl: "https://issuer.billing.example/" },
+			mtls: true
+		}`,
+	}
+	overlay, err := compileServiceSourceImportOverlay(keyedDecl)
+	// Valid keyed map with all 6 schemes must compile without error.
+	if err != nil || overlay == nil {
+		t.Fatalf("compileServiceSourceImportOverlay(keyed) = (%#v, %v)", overlay, err)
+	}
+	wantConfigs := []overlayAuthConfig{
+		{Name: "bearer", Type: "http", Scheme: "bearer"},
+		{Name: "basic", Type: "http", Scheme: "basic", BasicPasswordMode: "empty"},
+		{Name: "apiKey", Type: "apiKey", Location: "header", KeyName: "X-Vendor-Key"},
+		{
+			Name:                    "oauth2",
+			Type:                    "oauth2",
+			OAuth2MetadataURL:       "https://auth.billing.example/.well-known/oauth-authorization-server",
+			PKCERequired:            true,
+			ScopesDelimiter:         "comma",
+			TokenEndpointAuthMethod: "client_secret_post",
+			OAuth2Flows: map[string]overlayOAuth2Flow{
+				"authorizationCode": {
+					AuthorizationURL: "https://auth.billing.example/authorize",
+					TokenURL:         "https://auth.billing.example/token",
+					RefreshURL:       "https://auth.billing.example/refresh",
+					Scopes:           map[string]string{"invoices:read": "Read invoices", "invoices:write": "Write invoices"},
+				},
+				"clientCredentials": {
+					TokenURL: "https://auth.billing.example/token",
+					Scopes:   map[string]string{},
+				},
+				"deviceAuthorization": {
+					DeviceAuthorizationURL: "https://auth.billing.example/device",
+					TokenURL:               "https://auth.billing.example/token",
+					Scopes:                 map[string]string{},
+				},
+			},
+		},
+		{Name: "oidc", Type: "openIdConnect", OpenIDConnectURL: "https://issuer.billing.example/.well-known/openid-configuration"},
+		{Name: "mtls", Type: "mutualTLS"},
+	}
+	if !reflect.DeepEqual(overlay.AuthConfigs, wantConfigs) {
+		t.Fatalf("keyed AuthConfigs mismatch:\ngot:  %#v\nwant: %#v", overlay.AuthConfigs, wantConfigs)
+	}
+	wantDefaultOR := []overlaySecurityAlternative{
+		{Schemes: []overlaySecurityRequirement{{Scheme: "bearer", Scopes: []string{}}}},
+		{Schemes: []overlaySecurityRequirement{{Scheme: "basic", Scopes: []string{}}}},
+		{Schemes: []overlaySecurityRequirement{{Scheme: "apiKey", Scopes: []string{}}}},
+		{Schemes: []overlaySecurityRequirement{{Scheme: "oauth2", Scopes: []string{}}}},
+		{Schemes: []overlaySecurityRequirement{{Scheme: "oidc", Scopes: []string{}}}},
+		{Schemes: []overlaySecurityRequirement{{Scheme: "mtls", Scopes: []string{}}}},
+	}
+	// Omitted security must default to OR across every declared auth config in author order.
+	if !reflect.DeepEqual(overlay.SecurityRequirements, wantDefaultOR) {
+		t.Fatalf("default OR SecurityRequirements mismatch:\ngot:  %#v\nwant: %#v", overlay.SecurityRequirements, wantDefaultOR)
+	}
+	// Inspect marshaled JSON directly to confirm non-nil `"scopes":{}` on flows and zero unknown fields like bearer_format.
+	rawJSON, err := json.Marshal(overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonStr := string(rawJSON)
+	if strings.Contains(jsonStr, "bearer_format") || strings.Contains(jsonStr, "bearerFormat") {
+		t.Fatalf("overlay JSON must omit unsupported bearer_format field: %s", jsonStr)
+	}
+	if !strings.Contains(jsonStr, `"clientCredentials":{"token_url":"https://auth.billing.example/token","scopes":{}}`) {
+		t.Fatalf("expected non-nil empty scopes object {} on clientCredentials flow: %s", jsonStr)
+	}
+
+	// 2. Single tagged-object form across each of the 6 schemes (including explicit discoveryUrl and http/basic aliases).
+	singleCases := []struct {
+		name    string
+		rawAuth string
+		want    overlayAuthConfig
+	}{
+		{
+			name:    "single bearer via http scheme",
+			rawAuth: `{ type: "http", scheme: "bearer", name: "httpBearer" }`,
+			want:    overlayAuthConfig{Name: "httpBearer", Type: "http", Scheme: "bearer"},
+		},
+		{
+			name:    "single basic",
+			rawAuth: `{ type: "basic", emptyPassword: true }`,
+			want:    overlayAuthConfig{Name: "basic_0", Type: "http", Scheme: "basic", BasicPasswordMode: "empty"},
+		},
+		{
+			name:    "single apiKey query location",
+			rawAuth: `{ type: "api_key", location: "query", keyName: "api_token" }`,
+			want:    overlayAuthConfig{Name: "api_key_0", Type: "apiKey", Location: "query", KeyName: "api_token"},
+		},
+		{
+			name:    "single oauth2 implicit and password flows",
+			rawAuth: `{ type: "oauth2", name: "legacyOAuth", flows: { implicit: { authorizationUrl: "https://a.example/auth" }, password: { tokenUrl: "https://a.example/token" } } }`,
+			want: overlayAuthConfig{
+				Name: "legacyOAuth",
+				Type: "oauth2",
+				OAuth2Flows: map[string]overlayOAuth2Flow{
+					"implicit": {AuthorizationURL: "https://a.example/auth", Scopes: map[string]string{}},
+					"password": {TokenURL: "https://a.example/token", Scopes: map[string]string{}},
+				},
+			},
+		},
+		{
+			name:    "single oidc explicit discoveryUrl",
+			rawAuth: `{ type: "openIdConnect", name: "sso", discoveryUrl: "https://sso.example/.well-known/openid-configuration" }`,
+			want:    overlayAuthConfig{Name: "sso", Type: "openIdConnect", OpenIDConnectURL: "https://sso.example/.well-known/openid-configuration"},
+		},
+		{
+			name:    "single mtls",
+			rawAuth: `{ type: "mutualTLS", name: "clientCert" }`,
+			want:    overlayAuthConfig{Name: "clientCert", Type: "mutualTLS"},
+		},
+	}
+	for _, tc := range singleCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := compileServiceSourceImportOverlay(configfile.ProjectServiceSourceDecl{
+				Name:        "svc",
+				FromKind:    "graphql",
+				Location:    "./schema.graphql",
+				HasAuth:     true,
+				RawAuthSpec: tc.rawAuth,
+			})
+			// Single-object declarations must lower to 1 auth_config and 1 default security_requirements entry.
+			if err != nil || got == nil || len(got.AuthConfigs) != 1 {
+				t.Fatalf("compileServiceSourceImportOverlay() = (%#v, %v)", got, err)
+			}
+			if !reflect.DeepEqual(got.AuthConfigs[0], tc.want) {
+				t.Fatalf("AuthConfig = %#v, want %#v", got.AuthConfigs[0], tc.want)
+			}
+			wantSec := []overlaySecurityAlternative{{Schemes: []overlaySecurityRequirement{{Scheme: tc.want.Name, Scopes: []string{}}}}}
+			if !reflect.DeepEqual(got.SecurityRequirements, wantSec) {
+				t.Fatalf("SecurityRequirements = %#v, want %#v", got.SecurityRequirements, wantSec)
+			}
+		})
+	}
+
+	// 3. Array of tagged objects with explicit OR-of-AND security tuples (both object and string-array forms).
+	arrOverlay, err := compileServiceSourceImportOverlay(configfile.ProjectServiceSourceDecl{
+		Name:     "payments",
+		FromKind: "graphql",
+		Location: "./payments.graphql",
+		HasAuth:  true,
+		RawAuthSpec: `[
+			{ type: "oauth2", name: "oauth", flows: { authorizationCode: { authorizationUrl: "https://a.example", tokenUrl: "https://t.example", scopes: { "pay:read": "Read", "pay:write": "Write" } } } },
+			{ type: "mtls", name: "cert" },
+			{ type: "apiKey", name: "hdrKey", in: "header", paramName: "X-Pay-Key" }
+		]`,
+		HasSecurity:     true,
+		RawSecuritySpec: `[{ oauth: ["pay:read"], cert: [] }, ["hdrKey", "cert"]]`,
+	})
+	if err != nil || arrOverlay == nil {
+		t.Fatalf("array compileServiceSourceImportOverlay() = (%#v, %v)", arrOverlay, err)
+	}
+	wantExplicitSec := []overlaySecurityAlternative{
+		{
+			Schemes: []overlaySecurityRequirement{
+				{Scheme: "oauth", Scopes: []string{"pay:read"}},
+				{Scheme: "cert", Scopes: []string{}},
+			},
+		},
+		{
+			Schemes: []overlaySecurityRequirement{
+				{Scheme: "hdrKey", Scopes: []string{}},
+				{Scheme: "cert", Scopes: []string{}},
+			},
+		},
+	}
+	if !reflect.DeepEqual(arrOverlay.SecurityRequirements, wantExplicitSec) {
+		t.Fatalf("explicit OR-of-AND SecurityRequirements = %#v, want %#v", arrOverlay.SecurityRequirements, wantExplicitSec)
+	}
+
+	// Reject unknown scheme references, duplicate schemes in an AND tuple, duplicate auth names,
+	// invalid OAuth2 endpoints/PKCE/metadata URLs/token auth methods, and disallowed security scopes.
+	for _, badSec := range []struct {
+		rawAuth string
+		rawSec  string
+	}{
+		{`[{ type: "bearer", name: "b" }]`, `[["unknown"]]`},
+		{`[{ type: "bearer", name: "b" }]`, `[{ unknown: [] }]`},
+		{`[{ type: "bearer", name: "b" }]`, `[["b", "b"]]`},
+		{`[{ type: "bearer", name: "dup" }, { type: "mtls", name: "dup" }]`, `[["dup"]]`},
+		{`[{ type: "bearer", name: "b" }]`, `[]`},
+		{`[{ type: "bearer", name: "b" }]`, `[{ b: ["read"] }]`},
+		{`[{ type: "apiKey", name: "k", in: "header", paramName: "X-Key" }]`, `[{ k: ["read"] }]`},
+		{`[{ type: "oidc", name: "sso", issuerUrl: "https://sso.example" }]`, `[{ sso: [""] }]`},
+		{`[{ type: "oauth2", name: "oa", flows: { clientCredentials: { tokenUrl: "https://a.example/token", scopes: { "read": "Read" } } } }]`, `[{ oa: ["write"] }]`},
+		{`[{ type: "oauth2", name: "oa", tokenEndpointAuthMethod: "basic", flows: { clientCredentials: { tokenUrl: "https://a.example/token" } } }]`, `[["oa"]]`},
+		{`[{ type: "oauth2", name: "oa", oauth2MetadataUrl: "http://insecure.example/meta", flows: { clientCredentials: { tokenUrl: "https://a.example/token" } } }]`, `[["oa"]]`},
+		{`[{ type: "oauth2", name: "oa", oauth2MetadataUrl: "https://user:secret@auth.example/meta", flows: { clientCredentials: { tokenUrl: "https://a.example/token" } } }]`, `[["oa"]]`},
+		{`[{ type: "oauth2", name: "oa", flows: { authorizationCode: { tokenUrl: "https://a.example/token" } } }]`, `[["oa"]]`},
+		{`[{ type: "oauth2", name: "oa", flows: { clientCredentials: { authorizationUrl: "https://a.example/auth" } } }]`, `[["oa"]]`},
+		{`[{ type: "oauth2", name: "oa", flows: { deviceAuthorization: { deviceAuthorizationUrl: "http://a.example/device", tokenUrl: "https://a.example/token" } } }]`, `[["oa"]]`},
+		{`[{ type: "oauth2", name: "oa", pkceRequired: true, flows: { clientCredentials: { tokenUrl: "https://a.example/token" } } }]`, `[["oa"]]`},
+		{`[{ type: "oauth2", name: "oa", oauth2MetadataUrl: "https://auth.example/.well-known/oauth", flows: { authorizationCode: { tokenUrl: "https://a.example/token" } } }]`, `[["oa"]]`},
+		{`[{ type: "oauth2", name: "oa", oauth2MetadataUrl: "https://auth.example/.well-known/oauth", pkceRequired: true, flows: { clientCredentials: { tokenUrl: "https://a.example/token" } } }]`, `[["oa"]]`},
+		{`[{ type: "oauth2", name: "oa", oauth2MetadataUrl: "https://auth.example/.well-known/oauth", flows: { clientCredentials: { tokenUrl: "https://a.example/token", scopes: { "read": "Read" } } } }]`, `[{ oa: ["undeclared"] }]`},
+	} {
+		_, err := compileServiceSourceImportOverlay(configfile.ProjectServiceSourceDecl{
+			Name:            "bad",
+			FromKind:        "openapi",
+			Location:        "./a.yaml",
+			HasAuth:         true,
+			RawAuthSpec:     badSec.rawAuth,
+			HasSecurity:     true,
+			RawSecuritySpec: badSec.rawSec,
+		})
+		if err == nil {
+			t.Errorf("expected error for auth=%s security=%s", badSec.rawAuth, badSec.rawSec)
+		}
+	}
+
+	// Confirm OIDC scopes remain permitted in security_requirements (whereas OAuth2 always enforces flow scope declaration).
+	oidcScoped, err := compileServiceSourceImportOverlay(configfile.ProjectServiceSourceDecl{
+		Name:            "sso-svc",
+		FromKind:        "mcp",
+		Location:        "https://mcp.example",
+		HasAuth:         true,
+		RawAuthSpec:     `{ oidc: { issuerUrl: "https://sso.example" } }`,
+		HasSecurity:     true,
+		RawSecuritySpec: `[{ oidc: ["openid", "profile"] }]`,
+	})
+	if err != nil || oidcScoped == nil || len(oidcScoped.SecurityRequirements[0].Schemes[0].Scopes) != 2 {
+		t.Fatalf("expected OIDC scopes to succeed, got (%#v, %v)", oidcScoped, err)
+	}
+}
+
+// TestSyncRoutesAllFiveServiceSourceProtocolsAndRejectsInvalidDeclarations verifies end-to-end fused-cli sync
+// routing for openapi, mcp, a2a, googleDiscovery, and graphql (plus fail-closed rejection on templated headers / dynamic expressions).
+func TestSyncRoutesAllFiveServiceSourceProtocolsAndRejectsInvalidDeclarations(t *testing.T) {
+	dir := t.TempDir()
+	writeSprintConfig(t, dir, "fused/specs/openapi.json", `{"openapi":"3.1.0","info":{"title":"OpenAPI","version":"1.0.0"},"paths":{}}`)
+	writeSprintConfig(t, dir, "fused/specs/schema.graphql", `type Query { ping: String }`)
+	writeSprintConfig(t, dir, "fused/specs/discovery.json", `{"kind":"discovery#restDescription","name":"drive","version":"v3"}`)
+	writeSprintConfig(t, dir, "fused/services/all.ts", `
+import { defineServiceSource, service } from "@fused/services";
+
+export const s1 = defineServiceSource("svc-openapi", {
+  from: { openapi: "../specs/openapi.json" },
+});
+export const s2 = defineServiceSource("svc-mcp", {
+  from: { mcp: "https://mcp.example.com/sse" },
+  auth: { bearer: { scheme: "bearer" } },
+  headers: { "X-Mcp-Version": "2026-01" },
+});
+export const s3 = defineServiceSource("svc-a2a", {
+  from: { kind: "a2a", location: "https://a2a.example.com/.well-known/agent.json" },
+  auth: { mtls: true },
+});
+export const s4 = defineServiceSource("svc-gdisc", {
+  from: { googleDiscovery: "../specs/discovery.json" },
+});
+export const s5 = defineServiceSource("svc-graphql", {
+  from: { kind: "graphql", location: "../specs/schema.graphql" },
+  auth: { apiKey: { in: "header", paramName: "X-GraphQL-Key" } },
+});
+
+export default service("all-sources", { version: "1.0.0" }, () => ({}));
+`)
+
+	seenFormats := make(map[string]string)
+	seenOverlays := make(map[string]importOverlayPayload)
+	const planUUID = "11111111-1111-4111-8111-111111111111"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/integrations/import/plan":
+			var req api.SpecImportPlanRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			seenFormats[req.Slug] = req.SourceFormat
+			if req.OverlayContent != nil {
+				var parsed importOverlayPayload
+				if err := json.Unmarshal([]byte(*req.OverlayContent), &parsed); err != nil {
+					t.Errorf("unmarshal overlay for %s: %v", req.Slug, err)
+				}
+				seenOverlays[req.Slug] = parsed
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"plan_id": planUUID, "review_hash": "rh", "action": "create"})
+		case "/integrations/import/apply":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id":            planUUID,
+				"operation_id":       planUUID,
+				"status":             "applied",
+				"phase":              "complete",
+				"commit_state":       "committed",
+				"service_id":         "22222222-2222-4222-8222-222222222222",
+				"service_version_id": "33333333-3333-4333-8333-333333333333",
+				"slug":               "svc",
+				"version":            "1.0.0",
+				"revision":           1,
+			})
+		default:
+			t.Errorf("unexpected HTTP path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := api.NewClient(server.URL, "test-key")
+	report, err := runProjectSync(client, projectSyncOptions{dir: dir})
+	// All 5 protocol declarations must plan and apply cleanly through sync.
+	if err != nil {
+		t.Fatalf("runProjectSync() failed: %v", err)
+	}
+	if len(report.ImportsApplied) != 5 {
+		t.Fatalf("ImportsApplied = %#v, want 5 entries", report.ImportsApplied)
+	}
+	wantFormats := map[string]string{
+		"svc-openapi": "openapi",
+		"svc-mcp":     "mcp",
+		"svc-a2a":     "a2a",
+		"svc-gdisc":   "google_discovery",
+		"svc-graphql": "graphql",
+	}
+	if !reflect.DeepEqual(seenFormats, wantFormats) {
+		t.Fatalf("seen source_format map = %#v, want %#v", seenFormats, wantFormats)
+	}
+	// Verify MCP and GraphQL overlays include non-empty security_requirements so operations are never left anonymous.
+	for _, slug := range []string{"svc-mcp", "svc-a2a", "svc-graphql"} {
+		ov, ok := seenOverlays[slug]
+		if !ok || len(ov.AuthConfigs) != 1 || len(ov.SecurityRequirements) != 1 {
+			t.Fatalf("overlay for %q missing auth_configs or security_requirements: %#v", slug, ov)
+		}
+	}
+
+	// Verify templated ${bucket.*} headers and dynamic expressions fail sync & --check BEFORE any network request.
+	for _, badTS := range []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{
+			name: "templated bucket header",
+			content: `import { defineServiceSource, service } from "@fused/services";
+defineServiceSource("bad", { from: { openapi: "../specs/openapi.json" }, headers: { "X-Tenant": "${bucket.values.id}" } });
+export default service("bad", { version: "1.0.0" }, () => ({}));`,
+			wantErr: "dynamic templates are only supported on useService()",
+		},
+		{
+			name: "dynamic auth expression",
+			content: `import { defineServiceSource, service } from "@fused/services";
+const dyn = { bearer: true };
+defineServiceSource("bad", { from: { mcp: "https://mcp.example" }, auth: dyn });
+export default service("bad", { version: "1.0.0" }, () => ({}));`,
+			wantErr: "dynamic or unsupported identifier",
+		},
+		{
+			name: "invalid auth security scopes fail read-only --check too",
+			content: `import { defineServiceSource, service } from "@fused/services";
+defineServiceSource("bad", {
+  from: { mcp: "https://mcp.example" },
+  auth: { bearer: { scheme: "bearer" } },
+  security: [{ bearer: ["illegal_scope"] }],
+});
+export default service("bad", { version: "1.0.0" }, () => ({}));`,
+			wantErr: "does not accept security scopes",
+		},
+		{
+			name: "escaping local spec path fails read-only --check too",
+			content: `import { defineServiceSource, service } from "@fused/services";
+defineServiceSource("bad", { from: { openapi: "../../../outside.yaml" } });
+export default service("bad", { version: "1.0.0" }, () => ({}));`,
+			wantErr: "escapes root",
+		},
+	} {
+		t.Run(badTS.name, func(t *testing.T) {
+			badDir := t.TempDir()
+			writeSprintConfig(t, badDir, "fused/services/bad.ts", badTS.content)
+			calls := 0
+			failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer failServer.Close()
+			failClient := api.NewClient(failServer.URL, "test-key")
+			if _, err := runProjectSync(failClient, projectSyncOptions{dir: badDir}); err == nil || !strings.Contains(err.Error(), badTS.wantErr) {
+				t.Fatalf("sync error = %v, want substring %q", err, badTS.wantErr)
+			}
+			if _, err := runProjectSync(failClient, projectSyncOptions{dir: badDir, check: true}); err == nil || !strings.Contains(err.Error(), badTS.wantErr) {
+				t.Fatalf("sync --check error = %v, want substring %q", err, badTS.wantErr)
+			}
+			// Zero network requests may occur when local defineServiceSource validation fails.
+			if calls != 0 {
+				t.Fatalf("expected 0 HTTP calls on invalid defineServiceSource, got %d", calls)
+			}
+		})
 	}
 }

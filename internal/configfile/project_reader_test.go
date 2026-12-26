@@ -497,3 +497,447 @@ func TestProjectConfigKeyPreservesSemVerBuildMetadata(t *testing.T) {
 		t.Fatalf("service config_key = %q, want %q", gotSvc, "service:crm:2.0.0+meta-1")
 	}
 }
+
+// TestServiceSourceProtocolsAndShorthandExtraction verifies all 5 documented protocols in both { kind, location }
+// and ergonomic { <protocol>: "<location>" } shorthand forms alongside auth, security, and static headers.
+func TestServiceSourceProtocolsAndShorthandExtraction(t *testing.T) {
+	files := []ProjectSourceFile{
+		{
+			Path: "fused/services/catalog.ts",
+			Content: `
+import { service, defineServiceSource as defSrc } from "@fused/services";
+
+export const s1 = defSrc("01-openapi-explicit", {
+  from: { kind: "openapi", location: "./specs/openapi.yaml" },
+  headers: { "X-Api-Version": "2026-01" },
+  auth: { bearer: { scheme: "bearer" } },
+  security: [["bearer"]],
+});
+export const s2 = defSrc("02-openapi-short", {
+  from: { openapi: "./specs/openapi-short.yaml" },
+} as const);
+export const s3 = defSrc("03-mcp-explicit", {
+  from: { kind: "mcp", location: "https://mcp.example.com/v1" },
+  auth: { bearer: true },
+});
+export const s4 = defSrc("04-mcp-short", {
+  from: { mcp: "https://mcp.example.com/short" },
+});
+export const s5 = defSrc("05-a2a-explicit", {
+  from: { kind: "a2a", location: "https://a2a.example.com/agent.json" },
+});
+export const s6 = defSrc("06-a2a-short", {
+  from: { a2a: "https://a2a.example.com/short.json" },
+});
+export const s7 = defSrc("07-gdisc-explicit", {
+  from: { kind: "googleDiscovery", location: "./specs/discovery.json" },
+});
+export const s8 = defSrc("08-gdisc-short", {
+  from: { googleDiscovery: "https://discovery.example.com/v1" },
+});
+export const s9 = defSrc("09-graphql-explicit", {
+  from: { kind: "graphql", location: "./specs/schema.graphql" },
+  auth: { apiKey: { in: "header", paramName: "X-Graph-Key" } },
+});
+export const s10 = defSrc("10-graphql-short", {
+  from: { graphql: "https://api.example.com/graphql" },
+});
+
+export default service("catalog", { version: "1.0.0" }, () => ({}));
+`,
+		},
+	}
+
+	sources, _, _, err := ExtractAndValidateProjectDeclarations(files)
+	// Valid protocol forms across both explicit and shorthand shapes must extract without errors.
+	if err != nil {
+		t.Fatalf("ExtractAndValidateProjectDeclarations() unexpected error: %v", err)
+	}
+	want := []struct {
+		name        string
+		kind        string
+		loc         string
+		hasAuth     bool
+		hasSecurity bool
+		hasHeaders  bool
+	}{
+		{"01-openapi-explicit", "openapi", "./specs/openapi.yaml", true, true, true},
+		{"02-openapi-short", "openapi", "./specs/openapi-short.yaml", false, false, false},
+		{"03-mcp-explicit", "mcp", "https://mcp.example.com/v1", true, false, false},
+		{"04-mcp-short", "mcp", "https://mcp.example.com/short", false, false, false},
+		{"05-a2a-explicit", "a2a", "https://a2a.example.com/agent.json", false, false, false},
+		{"06-a2a-short", "a2a", "https://a2a.example.com/short.json", false, false, false},
+		{"07-gdisc-explicit", "googleDiscovery", "./specs/discovery.json", false, false, false},
+		{"08-gdisc-short", "googleDiscovery", "https://discovery.example.com/v1", false, false, false},
+		{"09-graphql-explicit", "graphql", "./specs/schema.graphql", true, false, false},
+		{"10-graphql-short", "graphql", "https://api.example.com/graphql", false, false, false},
+	}
+	// Ensure every declared source was discovered in deterministic sorted order.
+	if len(sources) != len(want) {
+		t.Fatalf("got %d sources, want %d: %#v", len(sources), len(want), sources)
+	}
+	for idx, tc := range want {
+		got := sources[idx]
+		// Verify normalized protocol kind, location, and optional auth/security/header presence flags.
+		if got.Name != tc.name || got.FromKind != tc.kind || got.Location != tc.loc ||
+			got.HasAuth != tc.hasAuth || got.HasSecurity != tc.hasSecurity || got.HasHeaders != tc.hasHeaders {
+			t.Fatalf("sources[%d] = %#v, want %+v", idx, got, tc)
+		}
+	}
+	// Confirm explicit security tuple raw text was preserved on the first declaration.
+	if sources[0].RawSecuritySpec != `[["bearer"]]` {
+		t.Fatalf("RawSecuritySpec = %q, want [[\"bearer\"]]", sources[0].RawSecuritySpec)
+	}
+}
+
+// TestServiceSourceRejectsTemplatedHeadersAndDynamicExpressions ensures static extraction fails closed
+// on ${bucket.*}/${resource.*} header templates, smuggling/secret headers, dynamic expressions, and bad protocols.
+func TestServiceSourceRejectsTemplatedHeadersAndDynamicExpressions(t *testing.T) {
+	cases := []struct {
+		name    string
+		snippet string
+		wantErr string
+	}{
+		{
+			name:    "bucket values template header",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml" }, headers: { "X-Tenant": "${bucket.values.tenant}" } });`,
+			wantErr: "dynamic templates are only supported on useService()",
+		},
+		{
+			name:    "bucket secrets template header",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml" }, headers: { "X-Custom": "${bucket.secrets.key}" } });`,
+			wantErr: "dynamic templates are only supported on useService()",
+		},
+		{
+			name:    "resource template header",
+			snippet: `defineServiceSource("acme", { from: { mcp: "https://mcp.example" }, headers: { "X-Region": "${resource.region}" } });`,
+			wantErr: "dynamic templates are only supported on useService()",
+		},
+		{
+			name:    "protected authorization header",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml" }, headers: { "Authorization": "custom" } });`,
+			wantErr: "protected or auth-smuggling header",
+		},
+		{
+			name:    "smuggling x-api-key header",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml" }, headers: { "X-Api-Key": "custom" } });`,
+			wantErr: "protected or auth-smuggling header",
+		},
+		{
+			name:    "inline secret literal header",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml" }, headers: { "X-Vendor": "sk_live_1234567890abcdef" } });`,
+			wantErr: "inline secret literal",
+		},
+		{
+			name:    "dynamic source name variable",
+			snippet: `const svcName = "acme"; defineServiceSource(svcName, { from: { openapi: "./a.yaml" } });`,
+			wantErr: "static string literal",
+		},
+		{
+			name:    "dynamic options variable",
+			snippet: `const opts = { from: { openapi: "./a.yaml" } }; defineServiceSource("acme", opts);`,
+			wantErr: "static object literal",
+		},
+		{
+			name:    "dynamic from location expression",
+			snippet: `defineServiceSource("acme", { from: { openapi: process.env.SPEC_URL } });`,
+			wantErr: "dynamic or unsupported identifier",
+		},
+		{
+			name:    "template interpolation in header",
+			snippet: "const env = 'prod'; defineServiceSource('acme', { from: { openapi: './a.yaml' }, headers: { 'X-Env': `${env}` } });",
+			wantErr: "template literal interpolation",
+		},
+		{
+			name:    "dynamic auth call expression",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml" }, auth: getAuth() });`,
+			wantErr: "dynamic or unsupported identifier",
+		},
+		{
+			name:    "dynamic security identifier",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml" }, auth: { bearer: true }, security: secMatrix });`,
+			wantErr: "dynamic or unsupported identifier",
+		},
+		{
+			name:    "security without auth",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml" }, security: [["bearer"]] });`,
+			wantErr: "security requires an auth declaration",
+		},
+		{
+			name:    "unsupported protocol shorthand",
+			snippet: `defineServiceSource("acme", { from: { grpc: "./service.proto" } });`,
+			wantErr: "one supported protocol shorthand key",
+		},
+		{
+			name:    "unsupported explicit protocol kind",
+			snippet: `defineServiceSource("acme", { from: { kind: "grpc", location: "./service.proto" } });`,
+			wantErr: "unsupported defineServiceSource protocol",
+		},
+		{
+			name:    "ambiguous multiple shorthand protocols",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml", mcp: "https://mcp.example" } });`,
+			wantErr: "one supported protocol shorthand key",
+		},
+		{
+			name:    "conflicting duplicate service source definitions",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml" } }); defineServiceSource("acme", { from: { openapi: "./b.yaml" } });`,
+			wantErr: "conflicting defineServiceSource definition",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := []ProjectSourceFile{{
+				Path:    "fused/services/bad.ts",
+				Content: "import { defineServiceSource, service } from \"@fused/services\";\n" + tc.snippet + "\nexport default service(\"bad\", { version: \"1.0.0\" }, () => ({}));\n",
+			}}
+			_, _, _, err := ExtractAndValidateProjectDeclarations(files)
+			// Every invalid or dynamic declaration must fail closed with the expected reason substring.
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestServiceSourceConflictFingerprintsAndQuotedLiteralHardening verifies cross-directory location normalization,
+// auth/security/headers conflict detection, shared JS escape decoding, and unterminated escaped-quote / template detection.
+func TestServiceSourceConflictFingerprintsAndQuotedLiteralHardening(t *testing.T) {
+	// 1. Cross-directory declarations resolving to the SAME project-relative spec with semantically identical auth/headers deduplicate.
+	sameTargetFiles := []ProjectSourceFile{
+		{
+			Path: "fused/apps/billing.ts",
+			Content: `import { defineServiceSource } from "@fused/services";
+defineServiceSource("acme", {
+  from: { openapi: "../specs/acme.yaml" },
+  headers: { "X-Env": "prod", "X-Region": "eu" },
+  auth: { bearer: { scheme: "bearer" } },
+  security: [["bearer"]],
+});`,
+		},
+		{
+			Path: "fused/apps/sub/nested.ts",
+			Content: `import { defineServiceSource } from "@fused/services";
+defineServiceSource("acme", {
+  from: { kind: "openapi", location: "../../specs/acme.yaml" },
+  headers: { "X-Region": 'eu', "X-Env": 'prod' },
+  auth: { bearer: { scheme: 'bearer' } },
+  security: [['bearer']],
+});`,
+		},
+	}
+	deduped, _, _, err := ExtractAndValidateProjectDeclarations(sameTargetFiles)
+	// Semantically identical definitions resolving to fused/specs/acme.yaml must deduplicate cleanly to 1 entry.
+	if err != nil || len(deduped) != 1 {
+		t.Fatalf("expected clean cross-directory deduplication, got len=%d err=%v", len(deduped), err)
+	}
+
+	// 2. Differing resolved relative locations, headers, auth, or security under the same source name must conflict.
+	conflictCases := []struct {
+		name  string
+		fileA ProjectSourceFile
+		fileB ProjectSourceFile
+	}{
+		{
+			name:  "same raw ./spec.yaml in different directories resolves to different files",
+			fileA: ProjectSourceFile{Path: "fused/apps/a.ts", Content: `defineServiceSource("acme", { from: { openapi: "./spec.yaml" } });`},
+			fileB: ProjectSourceFile{Path: "fused/services/b.ts", Content: `defineServiceSource("acme", { from: { openapi: "./spec.yaml" } });`},
+		},
+		{
+			name:  "differing static headers",
+			fileA: ProjectSourceFile{Path: "fused/apps/a.ts", Content: `defineServiceSource("acme", { from: { mcp: "https://mcp.example" }, headers: { "X-Env": "prod" } });`},
+			fileB: ProjectSourceFile{Path: "fused/services/b.ts", Content: `defineServiceSource("acme", { from: { mcp: "https://mcp.example" }, headers: { "X-Env": "staging" } });`},
+		},
+		{
+			name:  "differing auth schemes",
+			fileA: ProjectSourceFile{Path: "fused/apps/a.ts", Content: `defineServiceSource("acme", { from: { mcp: "https://mcp.example" }, auth: { bearer: true } });`},
+			fileB: ProjectSourceFile{Path: "fused/services/b.ts", Content: `defineServiceSource("acme", { from: { mcp: "https://mcp.example" }, auth: { mtls: true } });`},
+		},
+		{
+			name:  "differing security tuples",
+			fileA: ProjectSourceFile{Path: "fused/apps/a.ts", Content: `defineServiceSource("acme", { from: { mcp: "https://mcp.example" }, auth: { bearer: true, mtls: true }, security: [["bearer"]] });`},
+			fileB: ProjectSourceFile{Path: "fused/services/b.ts", Content: `defineServiceSource("acme", { from: { mcp: "https://mcp.example" }, auth: { bearer: true, mtls: true }, security: [["mtls"]] });`},
+		},
+	}
+	for _, tc := range conflictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, err := ExtractAndValidateProjectDeclarations([]ProjectSourceFile{tc.fileA, tc.fileB})
+			// Conflicting duplicate definitions must fail closed rather than silently dropping one declaration.
+			if err == nil || !strings.Contains(err.Error(), "conflicting defineServiceSource definition") {
+				t.Fatalf("expected conflict error, got %v", err)
+			}
+		})
+	}
+
+	// 3. Shared readStringLiteral decodes standard JS/TS escapes (\uHHHH, \xHH, \n, \") accurately.
+	decoded, nextPos, ok := readStringLiteral([]byte(`"A\x42\u0043\n\"ok\""`), 0)
+	if !ok || decoded != "ABC\n\"ok\"" || nextPos != len(`"A\x42\u0043\n\"ok\""`) {
+		t.Fatalf("readStringLiteral() = (%q, %d, %v), want (\"ABC\\n\\\"ok\\\"\", %d, true)", decoded, nextPos, ok, len(`"A\x42\u0043\n\"ok\""`))
+	}
+
+	// 4. Escaped trailing quotes and unclosed template `${...}` interpolations must be flagged as unterminated.
+	for _, unclosed := range []string{
+		`"unterminated\"`,
+		"'unterminated\\'",
+		"`unterminated ${foo",
+		"`nested ${\"unclosed}`",
+	} {
+		if _, closed := skipQuotedLiteralClosed([]byte(unclosed), 0); closed {
+			t.Errorf("skipQuotedLiteralClosed(%q) reported closed=true, want false", unclosed)
+		}
+		if _, err := splitStaticCallArgs(unclosed); err == nil {
+			t.Errorf("splitStaticCallArgs(%q) succeeded, want unterminated error", unclosed)
+		}
+	}
+}
+
+// TestParseFileAndLoadRunPublishedServiceAndAppOrdering verifies explicit -f parsing, helper skipping,
+// zero collision with .fused/services/*.yaml (type: services), and KindWorkspace -> KindPublishedService -> KindUnifiedApp ordering.
+func TestParseFileAndLoadRunPublishedServiceAndAppOrdering(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+
+	writeProjectFile(t, root, ".fused/services/allowlist.yaml", `apiVersion: fused/v1
+type: services
+services:
+  jira:
+    versions:
+      - version: "3.0.0"
+`)
+	jiraPath := writeProjectFile(t, root, "fused/services/jira.ts", `import { cache, retry, service, useService } from "@fused/services";
+export function useJira() {
+  const jira = useService("@atlassian/jira@3", { headers: { "X-Atlassian-Token": "no-check" } });
+  jira.getIssue.use(cache("5m", { clearedBy: [jira.editIssue] }), retry(5));
+  return jira;
+}
+export default service("@acme/jira", { team: "platform", version: "1.0.0" }, () => useJira());
+`)
+	helperSvcPath := writeProjectFile(t, root, "fused/services/internal-billing.ts", `import { cache, useService } from "@fused/services";
+export function useBilling() {
+  const billing = useService("@acme/billing@1");
+  billing.getInvoice.use(cache("2m"));
+  return billing;
+}
+`)
+	appPath := writeProjectFile(t, root, "fused/apps/support.ts", `import { app } from "@fused/unified-app";
+import { useJira } from "../services/jira";
+export default app("support", { team: "support", version: "2.0.0" }, () => {
+  const jira = useJira();
+  return { getIssue: jira.getIssue };
+});
+`)
+	writeProjectFile(t, root, "fused/apps/shared-helper.ts", `export const helperOnly = true;
+`)
+
+	// 1. Explicit ParseFile on fused/services/jira.ts produces KindPublishedService with v2 envelope and service:* key.
+	parsedSvc, err := ParseFile(jiraPath)
+	// Explicit service entry parsing must succeed without treating the file as a Unified App.
+	if err != nil {
+		t.Fatalf("ParseFile(jira.ts) unexpected error: %v", err)
+	}
+	// Verify KindPublishedService, envelope hashes, and extracted team/version metadata.
+	if parsedSvc.Kind != KindPublishedService || parsedSvc.Project == nil || parsedSvc.ProjectMeta == nil {
+		t.Fatalf("unexpected parsed service config: %#v", parsedSvc)
+	}
+	// Confirm service config_key, source_hash, and static identity hints match Engine expectations.
+	if parsedSvc.ConfigKey != "service:-acme-jira:1.0.0" || parsedSvc.SourceHash != parsedSvc.Project.SourceHash ||
+		parsedSvc.ProjectMeta.Kind != ProjectRootService || parsedSvc.ProjectMeta.Name != "@acme/jira" ||
+		parsedSvc.ProjectMeta.Team != "platform" || parsedSvc.ProjectMeta.Version != "1.0.0" {
+		t.Fatalf("unexpected service identity/hash: key=%q hash=%q meta=%#v", parsedSvc.ConfigKey, parsedSvc.SourceHash, parsedSvc.ProjectMeta)
+	}
+
+	// 2. Explicit ParseFile on fused/apps/support.ts produces KindUnifiedApp and bundles reachable ../services/jira.ts.
+	parsedApp, err := ParseFile(appPath)
+	// Explicit app entry parsing must continue producing KindUnifiedApp.
+	if err != nil || parsedApp.Kind != KindUnifiedApp || parsedApp.ConfigKey != "unified_app:support:2.0.0" {
+		t.Fatalf("ParseFile(support.ts) = (%#v, %v), want KindUnifiedApp", parsedApp, err)
+	}
+
+	// 3. Explicit ParseFile on a helper module without default export fails closed.
+	if _, err := ParseFile(helperSvcPath); err == nil || !strings.Contains(err.Error(), "helper modules cannot be deployed standalone") {
+		t.Fatalf("expected standalone helper rejection, got %v", err)
+	}
+
+	// 4. Workspace-wide LoadRun("") skips helper modules, normalizes .fused/services/*.yaml to KindWorkspace,
+	// and orders KindWorkspace -> KindPublishedService -> KindUnifiedApp.
+	run, err := LoadRun("")
+	// Mixed workspace discovery must succeed cleanly.
+	if err != nil {
+		t.Fatalf("LoadRun(\"\") unexpected error: %v", err)
+	}
+	// Expect exactly 3 deployable configs (workspace allowlist, published service, and unified app).
+	if len(run.Configs) != 3 {
+		t.Fatalf("got %d configs, want 3: %#v", len(run.Configs), run.Configs)
+	}
+	// Enforce deterministic phase ordering so workspace allowlists and shared services precede consumer apps.
+	if run.Configs[0].Kind != KindWorkspace || run.Configs[1].Kind != KindPublishedService || run.Configs[2].Kind != KindUnifiedApp {
+		t.Fatalf("unexpected config order: [%s, %s, %s]", run.Configs[0].Kind, run.Configs[1].Kind, run.Configs[2].Kind)
+	}
+	// Confirm discovered service entry retains its canonical path, config_key, and envelope digest.
+	if run.Configs[1].Path != "fused/services/jira.ts" || run.Configs[1].ConfigKey != "service:-acme-jira:1.0.0" || run.Configs[1].Project == nil {
+		t.Fatalf("unexpected discovered service config: %#v", run.Configs[1])
+	}
+	// Confirm discovered app entry retains its canonical path and config_key.
+	if run.Configs[2].Path != "fused/apps/support.ts" || run.Configs[2].ConfigKey != "unified_app:support:2.0.0" {
+		t.Fatalf("unexpected discovered app config: %#v", run.Configs[2])
+	}
+}
+
+// TestPublishedServiceRejectsMisplacedRootsDuplicateIdentitiesAndYAML verifies fail-closed guards for service(...) roots.
+func TestPublishedServiceRejectsMisplacedRootsDuplicateIdentitiesAndYAML(t *testing.T) {
+	// 1. YAML kind: published_service is rejected with guidance toward fused/services/<name>.ts.
+	if _, err := Parse([]byte("apiVersion: fused/v1\nkind: published_service\nname: bad\n"), "bad.yaml"); err == nil || !strings.Contains(err.Error(), "fused/services/") {
+		t.Fatalf("expected published_service YAML rejection, got %v", err)
+	}
+
+	// 2. Misplaced export default app(...) inside fused/services/ fails on explicit ParseFile as well as discovery.
+	misplacedRoot := t.TempDir()
+	misplacedPath := writeProjectFile(t, misplacedRoot, "fused/services/wrong.ts", `import { app } from "@fused/unified-app";
+export default app("wrong", { version: "1.0.0" }, () => ({}));
+`)
+	// Explicit -f parsing must enforce canonical directory root kinds identically to directory discovery.
+	if _, err := ParseFile(misplacedPath); err == nil || !strings.Contains(err.Error(), "expected service(...)") {
+		t.Fatalf("expected misplaced app(...) in fused/services/ rejection, got %v", err)
+	}
+
+	// 3. Duplicate service(...) identities across two files in fused/services/ fail LoadRun("").
+	dupRoot := t.TempDir()
+	t.Chdir(dupRoot)
+	writeProjectFile(t, dupRoot, "fused/services/jira_a.ts", `import { service } from "@fused/services";
+export default service("@acme/jira", { version: "1.0.0" }, () => ({}));
+`)
+	writeProjectFile(t, dupRoot, "fused/services/jira_b.ts", `import { service } from "@fused/services";
+export default service("@acme/jira", { version: "1.0.0" }, () => ({}));
+`)
+	// Duplicate immutable (service_ref, version) config keys cannot coexist in one desired-state run.
+	if _, err := LoadRun(""); err == nil || !strings.Contains(err.Error(), "duplicate config identity") {
+		t.Fatalf("expected duplicate service identity rejection, got %v", err)
+	}
+}
+
+// TestExtractProjectDeclarationsSplitsInlineVersionSelectors verifies "@scope/name@major" and "app@major" extraction.
+func TestExtractProjectDeclarationsSplitsInlineVersionSelectors(t *testing.T) {
+	files := []ProjectSourceFile{{
+		Path: "fused/apps/support.ts",
+		Content: `import { useService } from "@fused/services";
+import { app, useApp } from "@fused/unified-app";
+export default app("support", { version: "2.0.0" }, () => {
+  const jira = useService("@atlassian/jira@3");
+  const unversioned = useService("@acme/billing");
+  const directory = useApp("employee-directory@1", { team: "platform" });
+  return { jira, unversioned, directory };
+});
+`,
+	}}
+	_, svcRefs, appRefs := ExtractProjectDeclarations(files)
+	// Expect both scoped @acme/billing (unversioned) and @atlassian/jira (version "3").
+	if len(svcRefs) != 2 ||
+		svcRefs[0].Ref != "@acme/billing" || svcRefs[0].Version != "" ||
+		svcRefs[1].Ref != "@atlassian/jira" || svcRefs[1].Version != "3" {
+		t.Fatalf("unexpected extracted service refs: %#v", svcRefs)
+	}
+	// Expect employee-directory split into Name="employee-directory", Version="1", Team="platform".
+	if len(appRefs) != 1 || appRefs[0].Name != "employee-directory" || appRefs[0].Version != "1" || appRefs[0].Team != "platform" {
+		t.Fatalf("unexpected extracted app refs: %#v", appRefs)
+	}
+}

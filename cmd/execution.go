@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -120,24 +119,10 @@ func printUnifiedApplyResult(out io.Writer, cfg *configfile.ParsedConfig, result
 
 // applyUnifiedAppConfigsJSON keeps structured deployment output independent of SDK package fields.
 func applyUnifiedAppConfigsJSON(client *api.Client, prepared []preparedConfigApply, opts applyOptions) error {
-	results := make([]unifiedApplyOutput, 0, len(prepared))
-	for _, item := range prepared {
-		// A mixed apply must not quietly produce one kind's JSON schema for another.
-		if item.config.Kind != configfile.KindUnifiedApp {
-			return fmt.Errorf("structured app apply requires only unified_app configs")
-		}
+	return applyPreparedConfigsJSON(prepared, opts, configfile.KindUnifiedApp, "structured app apply requires only unified_app configs", func(item preparedConfigApply) (unifiedApplyOutput, bool, error) {
 		result, err := applyExecutionVersion(client, item.config, item.receipt)
-		if err != nil {
-			return err
-		}
-		results = append(results, result)
-		recordAppliedChange(opts.auditCtx, opts.auditAction, string(item.config.Kind))
-	}
-	output := opts.output
-	if output == nil {
-		output = os.Stdout
-	}
-	return json.NewEncoder(output).Encode(results)
+		return result, true, err
+	})
 }
 
 // init prepares hosted workflow handlers for app authoring without exposing a standalone Unified App command.

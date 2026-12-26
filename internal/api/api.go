@@ -2046,11 +2046,11 @@ type PlanDenial struct {
 }
 
 type SDKConfigPlanResponse struct {
-	PlanID              string                  `json:"plan_id"`
-	OwnerType           string                  `json:"owner_type"`
-	ConfigKey           string                  `json:"config_key"`
-	SourceHash          string                  `json:"source_hash"`
-	Summary             map[string]any          `json:"summary"`
+	PlanID     string         `json:"plan_id"`
+	OwnerType  string         `json:"owner_type"`
+	ConfigKey  string         `json:"config_key"`
+	SourceHash string         `json:"source_hash"`
+	Summary    map[string]any `json:"summary"`
 	// Diff carries Engine's structured v2 review diff returned separately from summary counts.
 	Diff                map[string]any          `json:"diff,omitempty"`
 	Denied              bool                    `json:"denied,omitempty"`
@@ -2154,9 +2154,9 @@ type DesiredConfigPlanIntent struct {
 	ConfigKey     string
 	OwnerTeamSlug string
 	// Bucket forwards the optional v2 project bucket hint; omitted on legacy config requests.
-	Bucket        string
-	Config        json.RawMessage
-	Project       json.RawMessage
+	Bucket  string
+	Config  json.RawMessage
+	Project json.RawMessage
 }
 
 // PlanSDKConfig sends SDK/API desired state through the shared app plan client
@@ -2274,6 +2274,206 @@ func isUnsupportedProjectPlanResponse(status int, body []byte) bool {
 		strings.Contains(lower, "unsupported project")
 }
 
+// PublishedServiceHookDecl summarizes one compiled useConnect or useWebhook lifecycle hook on a published service.
+type PublishedServiceHookDecl struct {
+	Phase      string   `json:"phase"`
+	Operations []string `json:"operations,omitempty"`
+}
+
+// PublishedServiceSourceFile carries one validated UTF-8 source module inside a published service hook bundle.
+type PublishedServiceSourceFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// PublishedServiceHookBundle mirrors Engine's persisted lifecycle hook bundle for cross-repo service extensions.
+type PublishedServiceHookBundle struct {
+	EntryPath        string                       `json:"entry_path"`
+	ParentServiceRef string                       `json:"parent_service_ref,omitempty"`
+	RootLine         int                          `json:"root_line,omitempty"`
+	RootColumn       int                          `json:"root_column,omitempty"`
+	Files            []PublishedServiceSourceFile `json:"files,omitempty"`
+	Declarations     []PublishedServiceHookDecl   `json:"declarations"`
+}
+
+// PublishedServicePlanRequest mirrors Engine's POST /services/plan JSON wire payload 1-for-1.
+type PublishedServicePlanRequest struct {
+	ConfigKey              string          `json:"config_key,omitempty"`
+	ServiceRef             string          `json:"service_ref,omitempty"`
+	Version                string          `json:"version,omitempty"`
+	OwnerTeamSlug          string          `json:"owner_team,omitempty"`
+	ParentServiceID        string          `json:"parent_service_id,omitempty"`
+	ParentServiceVersionID string          `json:"parent_service_version_id,omitempty"`
+	DisabledFeatures       []string        `json:"disabled_features,omitempty"`
+	SourceHash             string          `json:"source_hash,omitempty"`
+	Project                json.RawMessage `json:"project,omitempty"`
+}
+
+// PublishedServicePlanResponse mirrors Engine's POST /services/plan JSON wire response 1-for-1.
+type PublishedServicePlanResponse struct {
+	PlanID                 string                     `json:"plan_id"`
+	Digest                 string                     `json:"digest"`
+	PlanDigest             string                     `json:"plan_digest"`
+	Noop                   bool                       `json:"noop"`
+	OwnerType              string                     `json:"owner_type"`
+	OwnerTeam              string                     `json:"owner_team,omitempty"`
+	ServiceRef             string                     `json:"service_ref"`
+	Version                string                     `json:"version"`
+	SourceHash             string                     `json:"source_hash"`
+	ParentServiceID        string                     `json:"parent_service_id"`
+	ParentServiceVersionID string                     `json:"parent_service_version_id"`
+	Hooks                  []PublishedServiceHookDecl `json:"hooks"`
+	DefaultHeaders         map[string]string          `json:"default_headers,omitempty"`
+	DynamicHeaders         map[string]string          `json:"dynamic_headers,omitempty"`
+	AuthPolicy             map[string]any             `json:"auth_policy,omitempty"`
+	RetryConfig            *retrypolicy.Config        `json:"retry_config,omitempty"`
+	TimeoutMs              *int                       `json:"timeout_ms,omitempty"`
+	CachePolicy            map[string]any             `json:"cache_policy,omitempty"`
+	OperationPolicies      map[string]map[string]any  `json:"operation_policies,omitempty"`
+}
+
+// PublishServiceRequest mirrors Engine's POST /services/publish JSON wire payload 1-for-1.
+type PublishServiceRequest struct {
+	ConfigKey              string                      `json:"config_key,omitempty"`
+	ServiceRef             string                      `json:"service_ref,omitempty"`
+	Version                string                      `json:"version,omitempty"`
+	OwnerTeamSlug          string                      `json:"owner_team,omitempty"`
+	ParentServiceID        string                      `json:"parent_service_id,omitempty"`
+	ParentServiceVersionID string                      `json:"parent_service_version_id,omitempty"`
+	DefaultHeaders         map[string]string           `json:"default_headers,omitempty"`
+	DynamicHeaders         map[string]string           `json:"dynamic_headers,omitempty"`
+	AuthPolicy             map[string]any              `json:"auth_policy,omitempty"`
+	RetryConfig            *retrypolicy.Config         `json:"retry_config,omitempty"`
+	TimeoutMs              *int                        `json:"timeout_ms,omitempty"`
+	CachePolicy            map[string]any              `json:"cache_policy,omitempty"`
+	OperationPolicies      map[string]map[string]any   `json:"operation_policies,omitempty"`
+	HookBundle             *PublishedServiceHookBundle `json:"hook_bundle,omitempty"`
+	DisabledFeatures       []string                    `json:"disabled_features,omitempty"`
+	PlanID                 string                      `json:"plan_id,omitempty"`
+	PlanDigest             string                      `json:"plan_digest,omitempty"`
+	Digest                 string                      `json:"digest,omitempty"`
+	SourceHash             string                      `json:"source_hash,omitempty"`
+	Project                json.RawMessage             `json:"project,omitempty"`
+}
+
+// PublishedServiceResponse mirrors Engine's POST /services/publish response (store.PublishedService) 1-for-1.
+type PublishedServiceResponse struct {
+	ServiceRef             string                      `json:"service_ref"`
+	Version                string                      `json:"version"`
+	OwnerTeamID            string                      `json:"owner_team_id,omitempty"`
+	OwnerSubjectID         string                      `json:"owner_subject_id,omitempty"`
+	ParentServiceID        string                      `json:"parent_service_id"`
+	ParentServiceVersionID string                      `json:"parent_service_version_id"`
+	DefaultHeaders         map[string]string           `json:"default_headers,omitempty"`
+	DynamicHeaders         map[string]string           `json:"dynamic_headers,omitempty"`
+	AuthPolicy             map[string]any              `json:"auth_policy,omitempty"`
+	RetryConfig            *retrypolicy.Config         `json:"retry_config,omitempty"`
+	TimeoutMs              *int                        `json:"timeout_ms,omitempty"`
+	CachePolicy            map[string]any              `json:"cache_policy,omitempty"`
+	OperationPolicies      map[string]map[string]any   `json:"operation_policies,omitempty"`
+	HookBundle             *PublishedServiceHookBundle `json:"hook_bundle,omitempty"`
+	SourceHash             string                      `json:"source_hash"`
+	CreatedAt              string                      `json:"created_at,omitempty"`
+}
+
+// PlanPublishedService compiles and previews a v2 service(...) project envelope via POST /services/plan.
+func (c *Client) PlanPublishedService(intent PublishedServicePlanRequest) (*PublishedServicePlanResponse, error) {
+	// Require a non-empty v2 project source envelope before contacting Engine.
+	if len(bytes.TrimSpace(intent.Project)) == 0 {
+		return nil, errors.New("project envelope is required for service plan")
+	}
+	var out PublishedServicePlanResponse
+	// Propagate control-plane transport, missing-route upgrade, or validation errors directly.
+	if err := c.postPublishedServiceJSON("/services/plan", "plan published service", intent, &out, true); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PublishService persists an immutable cross-repo service extension via POST /services/publish.
+func (c *Client) PublishService(intent PublishServiceRequest) (*PublishedServiceResponse, error) {
+	hasProject := len(bytes.TrimSpace(intent.Project)) > 0
+	// Reject ambiguous requests mixing a v2 project envelope with raw inline policy fields locally as well as remotely.
+	if hasProject && hasDirectPublishServicePolicyFields(intent) {
+		return nil, errors.New("project envelope and inline policy fields are mutually exclusive")
+	}
+	var out PublishedServiceResponse
+	// Propagate control-plane conflict, receipt digest mismatch, or validation errors directly.
+	if err := c.postPublishedServiceJSON("/services/publish", "publish service", intent, &out, false); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// hasDirectPublishServicePolicyFields reports whether a PublishServiceRequest sets raw inline policy or hook fields.
+func hasDirectPublishServicePolicyFields(req PublishServiceRequest) bool {
+	return len(req.DefaultHeaders) > 0 ||
+		len(req.DynamicHeaders) > 0 ||
+		len(req.AuthPolicy) > 0 ||
+		req.RetryConfig != nil ||
+		req.TimeoutMs != nil ||
+		len(req.CachePolicy) > 0 ||
+		len(req.OperationPolicies) > 0 ||
+		req.HookBundle != nil
+}
+
+// postPublishedServiceJSON marshals and posts a JSON payload to a /services/* control-plane endpoint with shared error handling.
+func (c *Client) postPublishedServiceJSON(endpoint, actionLabel string, payload any, out any, isPlan bool) error {
+	body, err := json.Marshal(payload)
+	// Fail before opening any connection if the request cannot be serialized.
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.BaseURL+endpoint, bytes.NewBuffer(body))
+	// Reject malformed base URLs prior to dispatching over the client transport.
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// Attach workspace management credentials when configured on the client.
+	if c.APIKey != "" {
+		req.Header.Set("x-api-key", c.APIKey)
+	}
+	resp, err := c.doRequest(req)
+	// Transport errors are already sanitized by doRequest.
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	// Project non-2xx responses through the bounded Fused error contract.
+	if resp.StatusCode >= 400 {
+		respBody := readBoundedHTTPErrorBody(resp.Body)
+		// Surface an explicit upgrade diagnostic when an older Engine lacks the /services/plan route entirely.
+		if isPlan && isMissingServicePlanRoute(resp.StatusCode, respBody) {
+			return fmt.Errorf("this Fused server does not support v2 service plans (POST %s with project envelope); upgrade Fused Engine to plan fused/services/*.ts projects (HTTP %d): %w", endpoint, resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
+		}
+		return fmt.Errorf("%s failed (HTTP %d): %w", actionLabel, resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
+	}
+	// Fail closed if the Engine returned an invalid JSON success body.
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode %s response: %w", actionLabel, err)
+	}
+	return nil
+}
+
+// isMissingServicePlanRoute distinguishes an unimplemented /services/plan HTTP route from structured 404 resource errors.
+func isMissingServicePlanRoute(status int, body []byte) bool {
+	// Method-not-allowed and not-implemented statuses unambiguously indicate an older server binary.
+	if status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
+		return true
+	}
+	// Treat 404 as a missing route only when the body is not a structured Fused API error envelope.
+	if status != http.StatusNotFound {
+		return false
+	}
+	var payload apiErrorPayload
+	// Structured Fused error envelopes prove the /services/plan handler exists and rejected a missing resource.
+	if err := json.Unmarshal(body, &payload); err == nil && parsedHTTPError(status, payload) != nil {
+		return false
+	}
+	return true
+}
+
 // WorkspaceRemovalTarget carries explicit destructive scope into workspace plan review.
 type WorkspaceRemovalTarget struct {
 	ServiceID string `json:"service_id"`
@@ -2339,7 +2539,7 @@ type SDKConfigApplyResponse struct {
 	HostedMCP        bool             `json:"hosted_mcp,omitempty"`
 	MCPTransportURLs MCPTransportURLs `json:"mcp_transport_urls,omitempty"`
 	// SDKArtifacts reports per-language generation status when returned by Engine apply.
-	SDKArtifacts     []AppSDKArtifact `json:"sdk_artifacts,omitempty"`
+	SDKArtifacts []AppSDKArtifact `json:"sdk_artifacts,omitempty"`
 }
 
 // SDKGenerationStatusResponse reports Engine-owned progress for one immutable SDK version.
@@ -2656,6 +2856,7 @@ type SpecImportPlanRequest struct {
 	Slug               string  `json:"slug"`
 	Version            string  `json:"version,omitempty"`
 	DestinationVersion string  `json:"destination_version,omitempty"`
+	SourceFormat       string  `json:"source_format,omitempty"`
 	SourceURL          string  `json:"source_url,omitempty"`
 	SourceContent      string  `json:"source_content,omitempty"`
 	OverlayContent     *string `json:"overlay_content,omitempty"`

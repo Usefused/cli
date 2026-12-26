@@ -56,12 +56,26 @@ func loadFusedDirectory() (*Run, error) {
 	if !hasDotFused && !hasCodeDir {
 		return nil, fmt.Errorf("no .fused directory found")
 	}
+	var projects []DiscoveredProject
+	// Discover v2 service and app roots under fused/ once so services can be planned/published ahead of consumer apps.
+	if hasCodeDir {
+		projects, err = DiscoverProjectEntries(".")
+		// Surface any graph, symlink, cycle, or v1 syntax error before planning begins.
+		if err != nil {
+			return nil, err
+		}
+	}
 	run := &Run{}
-	// Continue loading YAML declarations from .fused/ for workspace, sdk, mcp, and webhook kinds.
+	// Load workspace service allowlists first so newly activated parent contracts exist before service extensions or apps.
 	if hasDotFused {
 		if err := appendWorkspaceConfig(run, fusedDir); err != nil {
 			return nil, err
 		}
+	}
+	// Order shared v2 service(...) extensions ahead of apps so cross-repo/shared service defaults publish first.
+	appendDiscoveredProjectsByKind(run, projects, ProjectRootService)
+	// Continue loading YAML declarations from .fused/ for sdk, mcp, and webhook kinds.
+	if hasDotFused {
 		if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "sdks"), KindSDK); err != nil {
 			return nil, err
 		}
@@ -76,12 +90,8 @@ func loadFusedDirectory() (*Run, error) {
 			return nil, err
 		}
 	}
-	// Discover v2 app roots under fused/apps/*.ts while keeping helper modules out of standalone deployments.
-	if hasCodeDir {
-		if err := appendProjectAppConfigs(run, "."); err != nil {
-			return nil, err
-		}
-	}
+	// Append v2 app(...) roots after workspace and published service declarations while keeping helper modules excluded.
+	appendDiscoveredProjectsByKind(run, projects, ProjectRootApp)
 	return run, rejectDuplicateConfigIdentities(run.Configs)
 }
 
@@ -125,31 +135,16 @@ func rejectLegacyUnifiedAppDir(dir string) error {
 	return nil
 }
 
-// appendProjectAppConfigs loads v2 app roots from fused/apps/*.ts into the shared planning run.
-func appendProjectAppConfigs(run *Run, rootDir string) error {
-	projects, err := DiscoverProjectEntries(rootDir)
-	// Surface any graph, symlink, cycle, or v1 syntax error before planning begins.
-	if err != nil {
-		return err
-	}
+// appendDiscoveredProjectsByKind appends discovered v2 project roots matching targetKind in deterministic EntryPath order.
+func appendDiscoveredProjectsByKind(run *Run, projects []DiscoveredProject, targetKind ProjectRootKind) {
 	for i := range projects {
 		proj := projects[i]
-		// Only app roots become standalone app deployments; service roots are published/synced separately.
-		if proj.Meta.Kind != ProjectRootApp {
+		// Filter strictly to the requested root kind so service extensions and app deployments preserve their phase ordering.
+		if proj.Meta.Kind != targetKind {
 			continue
 		}
-		meta := proj.Meta
-		env := proj.Envelope
-		run.Configs = append(run.Configs, &ParsedConfig{
-			Kind:        KindUnifiedApp,
-			Path:        env.EntryPath,
-			ConfigKey:   projectConfigKey(meta, env.EntryPath),
-			SourceHash:  env.SourceHash,
-			Project:     &env,
-			ProjectMeta: &meta,
-		})
+		run.Configs = append(run.Configs, newParsedProjectConfig(proj, proj.Envelope.EntryPath))
 	}
-	return nil
 }
 
 // ensureFusedDirectory validates that a .fused directory path exists and is a directory.
@@ -381,14 +376,16 @@ func isTypeScriptFile(name string) bool {
 	return strings.HasSuffix(name, ".ts") || strings.HasSuffix(name, ".tsx")
 }
 
-// rejectDuplicateConfigIdentities allows independently versioned apps while
-// ensuring one desired-state file owns each immutable app or webhook identity.
+// rejectDuplicateConfigIdentities allows independently versioned apps and services while
+// ensuring one desired-state file owns each immutable app, service extension, or webhook identity.
 func rejectDuplicateConfigIdentities(configs []*ParsedConfig) error {
 	seenKeys := make(map[string]string)
 	for _, cfg := range configs {
-		if cfg.Kind != KindSDK && cfg.Kind != KindMCP && cfg.Kind != KindUnifiedApp && cfg.Kind != KindWebhook {
+		// Workspace configs are already merged into a single sparse intent before reaching this check.
+		if cfg.Kind != KindSDK && cfg.Kind != KindMCP && cfg.Kind != KindUnifiedApp && cfg.Kind != KindPublishedService && cfg.Kind != KindWebhook {
 			continue
 		}
+		// Reject competing files claiming the same immutable config_key before any network call is issued.
 		if existingPath, ok := seenKeys[cfg.ConfigKey]; ok {
 			return fmt.Errorf("duplicate config identity %q found in %s and %s", cfg.ConfigKey, existingPath, cfg.Path)
 		}
@@ -432,6 +429,10 @@ func Parse(data []byte, sourcePath string) (*ParsedConfig, error) {
 	// Unified App YAML is retired; direct users to v2 multi-file TypeScript projects.
 	if kind == KindUnifiedApp {
 		return nil, fmt.Errorf("Unified App YAML is no longer supported; define your app in fused/apps/<name>.ts using export default app(...)")
+	}
+	// Published service extensions are TypeScript-only roots under fused/services/*.ts.
+	if kind == KindPublishedService {
+		return nil, fmt.Errorf("Published service YAML is not supported; define your service in fused/services/<name>.ts using export default service(...)")
 	}
 
 	hash := sha256.Sum256(data)
