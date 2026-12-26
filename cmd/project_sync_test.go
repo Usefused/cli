@@ -154,7 +154,8 @@ export default app("billing", { version: "1.0.0" }, () => ({ acme, ledger }));
 	if err != nil {
 		t.Fatalf("initial sync failed: %v", err)
 	}
-	if importPlans != 1 || importApplies != 1 || !strings.Contains(sawOverlay, `"X-Env":"prod"`) || !strings.Contains(sawOverlay, `"acme_auth"`) {
+	// Confirm initial sync applied the plan with default_headers, override_default_headers, and auth_configs intact.
+	if importPlans != 1 || importApplies != 1 || !strings.Contains(sawOverlay, `"X-Env":"prod"`) || !strings.Contains(sawOverlay, `"override_default_headers":true`) || !strings.Contains(sawOverlay, `"acme_auth"`) {
 		t.Fatalf("import overlay missing or wrong count: plans=%d applies=%d overlay=%s", importPlans, importApplies, sawOverlay)
 	}
 	if len(report.ImportsApplied) != 1 || report.ImportsApplied[0] != "acme" {
@@ -893,15 +894,22 @@ func TestCompileServiceSourceAuthAllSixSchemesAndForms(t *testing.T) {
 	if !reflect.DeepEqual(overlay.SecurityRequirements, wantDefaultOR) {
 		t.Fatalf("default OR SecurityRequirements mismatch:\ngot:  %#v\nwant: %#v", overlay.SecurityRequirements, wantDefaultOR)
 	}
-	// Inspect marshaled JSON directly to confirm non-nil `"scopes":{}` on flows and zero unknown fields like bearer_format.
+	// Inspect marshaled JSON directly to confirm override_default_headers, non-nil `"scopes":{}` on flows, and zero unknown fields like bearer_format.
 	rawJSON, err := json.Marshal(overlay)
+	// Overlay JSON marshaling must succeed so wire fields can be inspected directly.
 	if err != nil {
 		t.Fatal(err)
 	}
 	jsonStr := string(rawJSON)
+	// Non-empty defineServiceSource headers must emit override_default_headers: true.
+	if !overlay.OverrideDefaultHeaders || !strings.Contains(jsonStr, `"override_default_headers":true`) {
+		t.Fatalf("expected override_default_headers:true when headers are declared: %s", jsonStr)
+	}
+	// Unsupported OpenAPI-only hints such as bearer_format must stay omitted from Registry overlays.
 	if strings.Contains(jsonStr, "bearer_format") || strings.Contains(jsonStr, "bearerFormat") {
 		t.Fatalf("overlay JSON must omit unsupported bearer_format field: %s", jsonStr)
 	}
+	// Flows without explicit scopes must still serialize `"scopes":{}` rather than null.
 	if !strings.Contains(jsonStr, `"clientCredentials":{"token_url":"https://auth.billing.example/token","scopes":{}}`) {
 		t.Fatalf("expected non-nil empty scopes object {} on clientCredentials flow: %s", jsonStr)
 	}
@@ -967,8 +975,14 @@ func TestCompileServiceSourceAuthAllSixSchemesAndForms(t *testing.T) {
 				t.Fatalf("AuthConfig = %#v, want %#v", got.AuthConfigs[0], tc.want)
 			}
 			wantSec := []overlaySecurityAlternative{{Schemes: []overlaySecurityRequirement{{Scheme: tc.want.Name, Scopes: []string{}}}}}
+			// Omitted security on single-scheme auth must default to a single OR branch for that scheme.
 			if !reflect.DeepEqual(got.SecurityRequirements, wantSec) {
 				t.Fatalf("SecurityRequirements = %#v, want %#v", got.SecurityRequirements, wantSec)
+			}
+			singleRaw, marshalErr := json.Marshal(got)
+			// Auth-only overlays without declared headers must omit override_default_headers completely.
+			if marshalErr != nil || got.OverrideDefaultHeaders || strings.Contains(string(singleRaw), "override_default_headers") {
+				t.Fatalf("auth-only overlay must omit override_default_headers: err=%v json=%s", marshalErr, string(singleRaw))
 			}
 		})
 	}
@@ -1064,12 +1078,15 @@ func TestCompileServiceSourceAuthAllSixSchemesAndForms(t *testing.T) {
 }
 
 // TestSyncRoutesAllFiveServiceSourceProtocolsAndRejectsInvalidDeclarations verifies end-to-end fused-cli sync
-// routing for openapi, mcp, a2a, googleDiscovery, and graphql (plus fail-closed rejection on templated headers / dynamic expressions).
+// routing for openapi, mcp, a2a (URL and local Agent Card), googleDiscovery, and graphql (including canonical
+// source_format, target_type, compiled overlays, and fail-closed rejection on templated headers / dynamic expressions).
 func TestSyncRoutesAllFiveServiceSourceProtocolsAndRejectsInvalidDeclarations(t *testing.T) {
 	dir := t.TempDir()
+	agentCardJSON := `{"name":"Support Agent","supportedInterfaces":[],"skills":[]}`
 	writeSprintConfig(t, dir, "fused/specs/openapi.json", `{"openapi":"3.1.0","info":{"title":"OpenAPI","version":"1.0.0"},"paths":{}}`)
 	writeSprintConfig(t, dir, "fused/specs/schema.graphql", `type Query { ping: String }`)
 	writeSprintConfig(t, dir, "fused/specs/discovery.json", `{"kind":"discovery#restDescription","name":"drive","version":"v3"}`)
+	writeSprintConfig(t, dir, "fused/services/agent-card.json", agentCardJSON)
 	writeSprintConfig(t, dir, "fused/services/all.ts", `
 import { defineServiceSource, service } from "@fused/services";
 
@@ -1084,6 +1101,12 @@ export const s2 = defineServiceSource("svc-mcp", {
 export const s3 = defineServiceSource("svc-a2a", {
   from: { kind: "a2a", location: "https://a2a.example.com/.well-known/agent.json" },
   auth: { mtls: true },
+  headers: { "X-Agent-Env": "prod" },
+});
+export const s3Local = defineServiceSource("svc-a2a-local", {
+  from: { a2a: "./agent-card.json" },
+  auth: { bearer: { scheme: "bearer" } },
+  headers: { "X-Agent-Channel": "support" },
 });
 export const s4 = defineServiceSource("svc-gdisc", {
   from: { googleDiscovery: "../specs/discovery.json" },
@@ -1096,21 +1119,29 @@ export const s5 = defineServiceSource("svc-graphql", {
 export default service("all-sources", { version: "1.0.0" }, () => ({}));
 `)
 
+	seenRequests := make(map[string]api.SpecImportPlanRequest)
 	seenFormats := make(map[string]string)
+	seenTargets := make(map[string]string)
 	seenOverlays := make(map[string]importOverlayPayload)
 	const planUUID = "11111111-1111-4111-8111-111111111111"
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		// Dispatch only the import plan and apply endpoints used by defineServiceSource submission.
 		switch r.URL.Path {
 		case "/integrations/import/plan":
 			var req api.SpecImportPlanRequest
+			// Capture wire decode errors so malformed payloads fail the test immediately.
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Error(err)
 			}
+			seenRequests[req.Slug] = req
 			seenFormats[req.Slug] = req.SourceFormat
+			seenTargets[req.Slug] = req.TargetType
+			// Unmarshal non-nil overlays to verify schema v2 default_headers and auth payloads survive serialization.
 			if req.OverlayContent != nil {
 				var parsed importOverlayPayload
+				// Reject malformed overlay JSON emitted by sync.
 				if err := json.Unmarshal([]byte(*req.OverlayContent), &parsed); err != nil {
 					t.Errorf("unmarshal overlay for %s: %v", req.Slug, err)
 				}
@@ -1139,29 +1170,73 @@ export default service("all-sources", { version: "1.0.0" }, () => ({}));
 
 	client := api.NewClient(server.URL, "test-key")
 	report, err := runProjectSync(client, projectSyncOptions{dir: dir})
-	// All 5 protocol declarations must plan and apply cleanly through sync.
+	// All 6 protocol declarations (5 protocols, including both URL and local-file A2A) must plan and apply cleanly through sync.
 	if err != nil {
 		t.Fatalf("runProjectSync() failed: %v", err)
 	}
-	if len(report.ImportsApplied) != 5 {
-		t.Fatalf("ImportsApplied = %#v, want 5 entries", report.ImportsApplied)
+	// Ensure every declared defineServiceSource entry was applied once.
+	if len(report.ImportsApplied) != 6 {
+		t.Fatalf("ImportsApplied = %#v, want 6 entries", report.ImportsApplied)
 	}
 	wantFormats := map[string]string{
-		"svc-openapi": "openapi",
-		"svc-mcp":     "mcp",
-		"svc-a2a":     "a2a",
-		"svc-gdisc":   "google_discovery",
-		"svc-graphql": "graphql",
+		"svc-openapi":   "openapi",
+		"svc-mcp":       "mcp",
+		"svc-a2a":       "a2a_agent_card",
+		"svc-a2a-local": "a2a_agent_card",
+		"svc-gdisc":     "google_discovery",
+		"svc-graphql":   "graphql",
 	}
+	// Confirm canonical Registry source_format wire tokens across every protocol.
 	if !reflect.DeepEqual(seenFormats, wantFormats) {
 		t.Fatalf("seen source_format map = %#v, want %#v", seenFormats, wantFormats)
 	}
-	// Verify MCP and GraphQL overlays include non-empty security_requirements so operations are never left anonymous.
-	for _, slug := range []string{"svc-mcp", "svc-a2a", "svc-graphql"} {
+	wantTargets := map[string]string{
+		"svc-openapi":   "",
+		"svc-mcp":       "mcp",
+		"svc-a2a":       "agent",
+		"svc-a2a-local": "agent",
+		"svc-gdisc":     "",
+		"svc-graphql":   "",
+	}
+	// Confirm target_type routes MCP live discovery ("mcp") and A2A Agent Cards ("agent") while leaving standard specs omitted.
+	if !reflect.DeepEqual(seenTargets, wantTargets) {
+		t.Fatalf("seen target_type map = %#v, want %#v", seenTargets, wantTargets)
+	}
+	// Verify remote MCP and A2A URLs populate source_url without source_content, while local A2A reads source_content.
+	if seenRequests["svc-mcp"].SourceURL != "https://mcp.example.com/sse" || seenRequests["svc-mcp"].SourceContent != "" {
+		t.Fatalf("unexpected MCP transport fields: %#v", seenRequests["svc-mcp"])
+	}
+	// Confirm remote A2A URL stays in source_url so Registry fetches the Agent Card.
+	if seenRequests["svc-a2a"].SourceURL != "https://a2a.example.com/.well-known/agent.json" || seenRequests["svc-a2a"].SourceContent != "" {
+		t.Fatalf("unexpected remote A2A transport fields: %#v", seenRequests["svc-a2a"])
+	}
+	// Confirm local A2A Agent Card file bytes are sent inline as source_content without source_url.
+	if seenRequests["svc-a2a-local"].SourceURL != "" || strings.TrimSpace(seenRequests["svc-a2a-local"].SourceContent) != agentCardJSON {
+		t.Fatalf("unexpected local A2A transport fields: %#v", seenRequests["svc-a2a-local"])
+	}
+	// Verify MCP, A2A (remote & local), and GraphQL overlays include non-empty auth_configs and security_requirements.
+	for _, slug := range []string{"svc-mcp", "svc-a2a", "svc-a2a-local", "svc-graphql"} {
 		ov, ok := seenOverlays[slug]
+		// Every declaration with auth must lower into both auth_configs and default OR security_requirements.
 		if !ok || len(ov.AuthConfigs) != 1 || len(ov.SecurityRequirements) != 1 {
 			t.Fatalf("overlay for %q missing auth_configs or security_requirements: %#v", slug, ov)
 		}
+	}
+	// Confirm compiled static default_headers and override_default_headers are preserved on MCP and both A2A import requests.
+	if seenOverlays["svc-mcp"].DefaultHeaders["X-Mcp-Version"] != "2026-01" || !seenOverlays["svc-mcp"].OverrideDefaultHeaders {
+		t.Fatalf("MCP overlay missing X-Mcp-Version header or override_default_headers: %#v", seenOverlays["svc-mcp"])
+	}
+	// Confirm compiled static default_headers and override_default_headers survive on remote A2A requests.
+	if seenOverlays["svc-a2a"].DefaultHeaders["X-Agent-Env"] != "prod" || !seenOverlays["svc-a2a"].OverrideDefaultHeaders {
+		t.Fatalf("remote A2A overlay missing X-Agent-Env header or override_default_headers: %#v", seenOverlays["svc-a2a"])
+	}
+	// Confirm compiled static default_headers and override_default_headers survive on local A2A requests.
+	if seenOverlays["svc-a2a-local"].DefaultHeaders["X-Agent-Channel"] != "support" || !seenOverlays["svc-a2a-local"].OverrideDefaultHeaders {
+		t.Fatalf("local A2A overlay missing X-Agent-Channel header or override_default_headers: %#v", seenOverlays["svc-a2a-local"])
+	}
+	// Confirm declarations without headers omit override_default_headers on the wire.
+	if seenOverlays["svc-graphql"].OverrideDefaultHeaders || (seenRequests["svc-graphql"].OverlayContent != nil && strings.Contains(*seenRequests["svc-graphql"].OverlayContent, "override_default_headers")) {
+		t.Fatalf("headerless GraphQL overlay must omit override_default_headers: overlay=%#v raw=%v", seenOverlays["svc-graphql"], seenRequests["svc-graphql"].OverlayContent)
 	}
 
 	// Verify templated ${bucket.*} headers and dynamic expressions fail sync & --check BEFORE any network request.
@@ -1214,9 +1289,11 @@ export default service("bad", { version: "1.0.0" }, () => ({}));`,
 			}))
 			defer failServer.Close()
 			failClient := api.NewClient(failServer.URL, "test-key")
+			// Mutating sync must fail locally with the expected diagnostic.
 			if _, err := runProjectSync(failClient, projectSyncOptions{dir: badDir}); err == nil || !strings.Contains(err.Error(), badTS.wantErr) {
 				t.Fatalf("sync error = %v, want substring %q", err, badTS.wantErr)
 			}
+			// Read-only --check must enforce the exact same local validation failure.
 			if _, err := runProjectSync(failClient, projectSyncOptions{dir: badDir, check: true}); err == nil || !strings.Contains(err.Error(), badTS.wantErr) {
 				t.Fatalf("sync --check error = %v, want substring %q", err, badTS.wantErr)
 			}
@@ -1225,5 +1302,146 @@ export default service("bad", { version: "1.0.0" }, () => ({}));`,
 				t.Fatalf("expected 0 HTTP calls on invalid defineServiceSource, got %d", calls)
 			}
 		})
+	}
+}
+
+// TestMapServiceSourceFormatAndTargetRouting verifies canonical wire source_format and target_type mapping,
+// including canonical Registry aliases ("a2a_agent_card", "google_discovery") and case-insensitive URL detection.
+func TestMapServiceSourceFormatAndTargetRouting(t *testing.T) {
+	cases := []struct {
+		fromKind   string
+		wantFormat string
+		wantTarget string
+		wantErr    bool
+	}{
+		{fromKind: "openapi", wantFormat: "openapi", wantTarget: ""},
+		{fromKind: "mcp", wantFormat: "mcp", wantTarget: "mcp"},
+		{fromKind: "a2a", wantFormat: "a2a_agent_card", wantTarget: "agent"},
+		{fromKind: "a2a_agent_card", wantFormat: "a2a_agent_card", wantTarget: "agent"},
+		{fromKind: "googleDiscovery", wantFormat: "google_discovery", wantTarget: ""},
+		{fromKind: "google_discovery", wantFormat: "google_discovery", wantTarget: ""},
+		{fromKind: "graphql", wantFormat: "graphql", wantTarget: ""},
+		{fromKind: "swagger2", wantFormat: "swagger2", wantTarget: ""},
+		{fromKind: "postman", wantFormat: "postman", wantTarget: ""},
+		{fromKind: "asyncapi", wantFormat: "asyncapi", wantTarget: ""},
+		{fromKind: "", wantErr: true},
+		{fromKind: "unknown", wantErr: true},
+	}
+	for _, tc := range cases {
+		gotFormat, gotTarget, err := mapServiceSourceFormat(tc.fromKind)
+		// Validate error cases separately from successful format/target mappings.
+		if tc.wantErr {
+			// Invalid or blank protocol identifiers must fail closed.
+			if err == nil {
+				t.Errorf("mapServiceSourceFormat(%q) expected error, got (%q, %q)", tc.fromKind, gotFormat, gotTarget)
+			}
+			continue
+		}
+		// Supported protocol kinds must map cleanly to canonical Registry tokens without error.
+		if err != nil || gotFormat != tc.wantFormat || gotTarget != tc.wantTarget {
+			t.Errorf("mapServiceSourceFormat(%q) = (%q, %q, %v), want (%q, %q, nil)", tc.fromKind, gotFormat, gotTarget, err, tc.wantFormat, tc.wantTarget)
+		}
+	}
+
+	// Verify buildServiceSourceImportRequest accepts canonical a2a_agent_card, uppercase HTTPS URLs via isURL, and preserves overlays.
+	req, err := buildServiceSourceImportRequest(t.TempDir(), configfile.ProjectServiceSourceDecl{
+		Name:        "support-agent",
+		FromKind:    "a2a_agent_card",
+		Location:    "HTTPS://agent.example.com/.well-known/agent-card.json",
+		HasHeaders:  true,
+		Headers:     map[string]string{"X-Agent-Tier": "enterprise"},
+		HasAuth:     true,
+		RawAuthSpec: `{ bearer: true }`,
+	})
+	// Canonical wire token and uppercase URL must build a valid agent import request with overlay attached.
+	if err != nil {
+		t.Fatalf("buildServiceSourceImportRequest(a2a_agent_card) error = %v", err)
+	}
+	// Confirm source_format, target_type, URL preservation, and non-nil overlay JSON.
+	if req.SourceFormat != "a2a_agent_card" || req.TargetType != "agent" || req.SourceURL != "HTTPS://agent.example.com/.well-known/agent-card.json" || req.OverlayContent == nil {
+		t.Fatalf("unexpected a2a_agent_card request: %#v", req)
+	}
+	// Confirm default_headers, override_default_headers, and auth_configs are present inside the serialized overlay.
+	if !strings.Contains(*req.OverlayContent, `"X-Agent-Tier":"enterprise"`) || !strings.Contains(*req.OverlayContent, `"override_default_headers":true`) || !strings.Contains(*req.OverlayContent, `"scheme":"bearer"`) {
+		t.Fatalf("unexpected a2a_agent_card overlay content: %s", *req.OverlayContent)
+	}
+}
+
+// TestProjectSyncSkipsApplyOnNoChangePlan verifies Registry's canonical "no_change" action succeeds without calling /integrations/import/apply.
+func TestProjectSyncSkipsApplyOnNoChangePlan(t *testing.T) {
+	// Exercise shouldApplySpecImportPlan across nil, empty plan_id, no-op actions, and mutating actions.
+	decisionCases := []struct {
+		name string
+		resp *api.SpecImportPlanResponse
+		want bool
+	}{
+		{name: "nil response", resp: nil, want: false},
+		{name: "empty plan_id", resp: &api.SpecImportPlanResponse{PlanID: "   ", Action: "create_service"}, want: false},
+		{name: "canonical no_change", resp: &api.SpecImportPlanResponse{PlanID: "p-1", Action: "no_change"}, want: false},
+		{name: "trimmed no_change", resp: &api.SpecImportPlanResponse{PlanID: "p-1", Action: " no_change "}, want: false},
+		{name: "legacy noop", resp: &api.SpecImportPlanResponse{PlanID: "p-1", Action: "noop"}, want: false},
+		{name: "legacy unchanged", resp: &api.SpecImportPlanResponse{PlanID: "p-1", Action: "unchanged"}, want: false},
+		{name: "create_service", resp: &api.SpecImportPlanResponse{PlanID: "p-1", Action: "create_service"}, want: true},
+		{name: "update_version", resp: &api.SpecImportPlanResponse{PlanID: "p-1", Action: "update_version"}, want: true},
+	}
+	for _, tc := range decisionCases {
+		// Verify helper classifies mutating vs no-op import plans accurately.
+		if got := shouldApplySpecImportPlan(tc.resp); got != tc.want {
+			t.Errorf("shouldApplySpecImportPlan(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	writeSprintConfig(t, dir, "fused/specs/acme.json", `{"openapi":"3.1.0","info":{"title":"Acme","version":"1.0.0"},"paths":{}}`)
+	writeSprintConfig(t, dir, "fused/services/acme.ts", `import { defineServiceSource, service } from "@fused/services";
+export const acmeSource = defineServiceSource("acme", {
+  from: { openapi: "../specs/acme.json" },
+});
+export default service("acme-svc", { version: "1.0.0" }, () => ({}));
+`)
+
+	var (
+		planCalls  int
+		applyCalls int
+	)
+	const planUUID = "11111111-1111-4111-8111-111111111111"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Route only import plan/apply so an unexpected apply call is caught immediately.
+		switch r.URL.Path {
+		case "/integrations/import/plan":
+			// Return Registry's canonical no_change outcome to verify apply is skipped.
+			planCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id":     planUUID,
+				"review_hash": "rh-no-change",
+				"action":      "no_change",
+			})
+		case "/integrations/import/apply":
+			// Any apply request for a no_change plan indicates a regression in shouldApplySpecImportPlan.
+			applyCalls++
+			t.Errorf("unexpected /integrations/import/apply call for action=no_change")
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			// Fail loudly if sync issues unexpected control-plane requests.
+			t.Errorf("unexpected HTTP path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := api.NewClient(server.URL, "test-key")
+	report, err := runProjectSync(client, projectSyncOptions{dir: dir})
+	// Sync must succeed cleanly when Registry returns action "no_change".
+	if err != nil {
+		t.Fatalf("runProjectSync() with action=no_change failed: %v", err)
+	}
+	// Confirm exactly one plan request occurred and zero apply requests were sent.
+	if planCalls != 1 || applyCalls != 0 {
+		t.Fatalf("planCalls=%d applyCalls=%d, want 1 and 0", planCalls, applyCalls)
+	}
+	// Ensure the source is still reported as processed in sync output.
+	if len(report.ImportsApplied) != 1 || report.ImportsApplied[0] != "acme" {
+		t.Fatalf("ImportsApplied = %#v, want [acme]", report.ImportsApplied)
 	}
 }

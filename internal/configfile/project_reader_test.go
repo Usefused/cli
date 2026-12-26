@@ -941,3 +941,53 @@ export default app("support", { version: "2.0.0" }, () => {
 		t.Fatalf("unexpected extracted app refs: %#v", appRefs)
 	}
 }
+
+// TestServiceSourceHTTPURLAndUppercaseFingerprintConsistency verifies shared case-insensitive HTTP(S) URL detection
+// and confirms uppercase HTTPS:// locations produce identical conflict fingerprints across directories.
+func TestServiceSourceHTTPURLAndUppercaseFingerprintConsistency(t *testing.T) {
+	urlCases := []struct {
+		raw  string
+		want bool
+	}{
+		{raw: "https://mcp.example.com/sse", want: true},
+		{raw: "http://mcp.example.com/sse", want: true},
+		{raw: "HTTPS://mcp.example.com/sse", want: true},
+		{raw: "  HtTpS://agent.example.com/.well-known/agent-card.json  ", want: true},
+		{raw: "HTTP://internal.example.com/spec.yaml", want: true},
+		{raw: "./specs/openapi.yaml", want: false},
+		{raw: "../specs/openapi.yaml", want: false},
+		{raw: "ftp://example.com/spec.yaml", want: false},
+		{raw: "", want: false},
+	}
+	for _, tc := range urlCases {
+		// Verify case-insensitive scheme matching matches expected HTTP(S) classification.
+		if got := IsHTTPURL(tc.raw); got != tc.want {
+			t.Errorf("IsHTTPURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	// Uppercase HTTPS:// locations declared in different directories must not be joined with sourceFile directories.
+	locA := normalizeServiceSourceLocationForFingerprint("fused/apps/billing.ts", "HTTPS://mcp.example.com/sse")
+	locB := normalizeServiceSourceLocationForFingerprint("fused/services/nested/mcp.ts", "HTTPS://mcp.example.com/sse")
+	// Both declarations refer to the exact same remote endpoint and must normalize identically.
+	if locA != "HTTPS://mcp.example.com/sse" || locA != locB {
+		t.Fatalf("uppercase HTTPS location normalized inconsistently across directories: locA=%q locB=%q", locA, locB)
+	}
+
+	// Duplicate defineServiceSource declarations sharing an uppercase HTTPS:// URL across directories must deduplicate cleanly.
+	crossDirFiles := []ProjectSourceFile{
+		{
+			Path:    "fused/apps/billing.ts",
+			Content: `defineServiceSource("mcp-remote", { from: { mcp: "HTTPS://mcp.example.com/sse" } });`,
+		},
+		{
+			Path:    "fused/services/nested/mcp.ts",
+			Content: `defineServiceSource("mcp-remote", { from: { kind: "mcp", location: "HTTPS://mcp.example.com/sse" } });`,
+		},
+	}
+	sources, _, _, err := ExtractAndValidateProjectDeclarations(crossDirFiles)
+	// Identical uppercase HTTPS:// service sources across directories must collapse to 1 source without conflict.
+	if err != nil || len(sources) != 1 || sources[0].Location != "HTTPS://mcp.example.com/sse" {
+		t.Fatalf("expected cross-directory uppercase HTTPS deduplication to 1 entry, got len=%d err=%v sources=%#v", len(sources), err, sources)
+	}
+}

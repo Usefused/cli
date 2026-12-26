@@ -633,11 +633,11 @@ func validateAppConfig(cfg *AppConfig, kind ConfigKind) error {
 	if err := validateBridgeReferences(cfg); err != nil {
 		return err
 	}
-	// Empty consumers cannot publish a runtime with no selected capabilities.
 	// Whole-agent selections are validated independently from provider operations.
 	if err := validateAgentReferences(cfg, kind); err != nil {
 		return err
 	}
+	// Empty consumers cannot publish a runtime with no selected capabilities.
 	if len(cfg.Services) == 0 && len(cfg.UnifiedApps) == 0 && len(cfg.Bridges) == 0 && len(cfg.Agents) == 0 {
 		return fmt.Errorf("%s config requires at least one service", kind)
 	}

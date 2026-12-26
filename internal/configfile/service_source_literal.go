@@ -87,6 +87,12 @@ func IsSupportedServiceSourceKind(kind string) bool {
 	return supportedServiceSourceKinds[kind]
 }
 
+// IsHTTPURL reports whether raw begins with an HTTP or HTTPS scheme, ignoring leading/trailing whitespace and case.
+func IsHTTPURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
 // ValidateServiceSourceHeaders enforces RFC 9110 syntax, protected/smuggling bans, inline-secret bans,
 // and rejects dynamic ${bucket.*} / ${resource.*} templates on defineServiceSource headers.
 func ValidateServiceSourceHeaders(headers map[string]string) error {
@@ -226,9 +232,8 @@ func serviceSourceFingerprint(decl ProjectServiceSourceDecl) string {
 // normalizeServiceSourceLocationForFingerprint resolves non-URL relative locations against the declaring file's directory.
 func normalizeServiceSourceLocationForFingerprint(sourceFile, location string) string {
 	loc := strings.TrimSpace(location)
-	// Remote HTTP(S) URLs and absolute/Windows-prefixed paths carry global identity and are not joined with sourceFile.
-	if strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://") ||
-		strings.HasPrefix(loc, "/") || strings.Contains(loc, "\\") || IsWindowsAbsPath(loc) {
+	// Remote HTTP(S) URLs (matched case-insensitively) and absolute/Windows-prefixed paths carry global identity and are not joined with sourceFile.
+	if IsHTTPURL(loc) || strings.HasPrefix(loc, "/") || strings.Contains(loc, "\\") || IsWindowsAbsPath(loc) {
 		return loc
 	}
 	// Resolve relative paths against the declaring TypeScript file directory so cross-directory duplicates compare accurately.

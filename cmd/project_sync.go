@@ -290,6 +290,23 @@ func prepareDefinedServiceSourceImports(absRoot string, sources []configfile.Pro
 	return prepared, nil
 }
 
+// shouldApplySpecImportPlan reports whether a Registry import plan contains mutations that require apply.
+func shouldApplySpecImportPlan(planResp *api.SpecImportPlanResponse) bool {
+	// Missing responses or blank plan IDs cannot be submitted to the apply endpoint.
+	if planResp == nil || strings.TrimSpace(planResp.PlanID) == "" {
+		return false
+	}
+	// Dispatch on the trimmed Registry action so no-op outcomes never trigger redundant apply calls.
+	switch action := strings.TrimSpace(planResp.Action); action {
+	case "no_change", "noop", "unchanged":
+		// Skip apply when Registry reports that the contract and overlay are already up to date.
+		return false
+	default:
+		// Mutating plans (create_service, create_version, update_version, etc.) must be applied.
+		return true
+	}
+}
+
 // submitPreparedServiceSources submits pre-validated defineServiceSource import requests through Registry import plan/apply.
 func submitPreparedServiceSources(client *api.Client, prepared []preparedServiceSourceImport) ([]string, error) {
 	applied := make([]string, 0, len(prepared))
@@ -300,7 +317,8 @@ func submitPreparedServiceSources(client *api.Client, prepared []preparedService
 			return applied, fmt.Errorf("plan import for defineServiceSource %q: %w", item.name, err)
 		}
 		// Apply only when Registry produced a reviewable plan with mutations to commit.
-		if planResp.PlanID != "" && planResp.Action != "noop" && planResp.Action != "unchanged" {
+		if shouldApplySpecImportPlan(planResp) {
+			// Abort sync immediately if applying the planned import fails so downstream contract resolution sees consistent state.
 			if _, err := client.ApplySpecImport(planResp.PlanID, planResp.ReviewHash); err != nil {
 				return applied, fmt.Errorf("apply import for defineServiceSource %q: %w", item.name, err)
 			}
@@ -321,7 +339,7 @@ func buildServiceSourceImportRequest(absRoot string, src configfile.ProjectServi
 	if slug == "" || strings.TrimSpace(src.Location) == "" {
 		return api.SpecImportPlanRequest{}, errors.New("requires a valid name and from.location")
 	}
-	sourceFormat, err := mapServiceSourceFormat(src.FromKind)
+	sourceFormat, targetType, err := mapServiceSourceFormat(src.FromKind)
 	// Reject unsupported or missing defineServiceSource protocol kinds before reading specs or contacting Registry.
 	if err != nil {
 		return api.SpecImportPlanRequest{}, err
@@ -330,10 +348,11 @@ func buildServiceSourceImportRequest(absRoot string, src configfile.ProjectServi
 		Name:         src.Name,
 		Slug:         slug,
 		SourceFormat: sourceFormat,
+		TargetType:   targetType,
 	}
 	loc := strings.TrimSpace(src.Location)
-	// Remote URLs pass through as source_url; local files are read strictly within absRoot.
-	if strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://") {
+	// Remote HTTP(S) URLs pass through as source_url (via isURL -> configfile.IsHTTPURL); local files are read strictly within absRoot.
+	if isURL(loc) {
 		req.SourceURL = loc
 	} else {
 		// Reject backslashes before POSIX joining so cross-platform separators cannot obscure traversal.
@@ -364,8 +383,10 @@ func buildServiceSourceImportRequest(absRoot string, src configfile.ProjectServi
 	if err != nil {
 		return api.SpecImportPlanRequest{}, err
 	}
+	// Preserve compiled ImportOverlay v2 JSON across every protocol (including MCP and A2A) when auth or headers were declared.
 	if overlay != nil {
 		encoded, marshalErr := json.Marshal(overlay)
+		// Propagate JSON encoding failures rather than submitting a request missing its auth or header overlay.
 		if marshalErr != nil {
 			return api.SpecImportPlanRequest{}, marshalErr
 		}
@@ -375,31 +396,38 @@ func buildServiceSourceImportRequest(absRoot string, src configfile.ProjectServi
 	return req, nil
 }
 
-// mapServiceSourceFormat maps a defineServiceSource protocol kind to its canonical import source_format identifier.
-func mapServiceSourceFormat(fromKind string) (string, error) {
-	// Map each supported authoring protocol onto its canonical Registry/Engine wire source_format token.
-	switch strings.TrimSpace(fromKind) {
-	case "openapi":
-		return "openapi", nil
+// mapServiceSourceFormat maps a defineServiceSource protocol kind to its canonical Registry source_format and target_type identifiers.
+func mapServiceSourceFormat(fromKind string) (string, string, error) {
+	// Map each supported authoring protocol onto its canonical Registry/Engine wire source_format and target_type tokens.
+	switch kind := strings.TrimSpace(fromKind); kind {
+	case "openapi", "graphql", "swagger2", "postman", "asyncapi":
+		// Standard API and event specs omit target_type so Registry imports all discovered endpoints and webhooks.
+		return kind, "", nil
 	case "mcp":
-		return "mcp", nil
+		// Registry requires target_type "mcp" to run live MCP server discovery on source_url and validate MCP catalog snapshots.
+		return "mcp", "mcp", nil
 	case "a2a":
-		return "a2a", nil
-	case "googleDiscovery", "google_discovery":
-		// Normalize camelCase TS googleDiscovery onto snake_case wire format matching Registry ImportSourceFormatGoogleDiscovery.
-		return "google_discovery", nil
-	case "graphql":
-		return "graphql", nil
-	case "swagger2":
-		return "swagger2", nil
-	case "postman":
-		return "postman", nil
-	case "asyncapi":
-		return "asyncapi", nil
+		// TypeScript authoring strictly admits "a2a" (matching execution/src/services.ts and supportedServiceSourceKinds),
+		// mapping onto Registry's canonical a2a_agent_card source_format and "agent" target_type.
+		return "a2a_agent_card", "agent", nil
+	case "a2a_agent_card":
+		// Defensive canonical wire-alias normalization for programmatic callers; TypeScript authoring remains strictly "a2a"
+		// matching execution/src/services.ts and supportedServiceSourceKinds.
+		return "a2a_agent_card", "agent", nil
+	case "googleDiscovery":
+		// TypeScript authoring strictly admits camelCase "googleDiscovery" (matching execution/src/services.ts and
+		// supportedServiceSourceKinds), mapping onto Registry's snake_case google_discovery wire format.
+		return "google_discovery", "", nil
+	case "google_discovery":
+		// Defensive canonical wire-alias normalization for programmatic callers; TypeScript authoring remains strictly
+		// "googleDiscovery" matching execution/src/services.ts and supportedServiceSourceKinds.
+		return "google_discovery", "", nil
 	case "":
-		return "", errors.New("requires a valid from.kind protocol")
+		// Reject blank protocol kinds rather than falling back to content sniffing.
+		return "", "", errors.New("requires a valid from.kind protocol")
 	default:
-		return "", fmt.Errorf("unsupported defineServiceSource protocol %q", fromKind)
+		// Fail closed on unrecognized protocol identifiers before reading local files or contacting Registry.
+		return "", "", fmt.Errorf("unsupported defineServiceSource protocol %q", fromKind)
 	}
 }
 
@@ -441,10 +469,11 @@ type overlaySecurityAlternative struct {
 
 // importOverlayPayload mirrors backend/internal/registry/importoverlay ImportOverlay schema v2 fields needed for sync.
 type importOverlayPayload struct {
-	SchemaVersion        int                          `json:"schema_version"`
-	DefaultHeaders       map[string]string            `json:"default_headers,omitempty"`
-	AuthConfigs          []overlayAuthConfig          `json:"auth_configs,omitempty"`
-	SecurityRequirements []overlaySecurityAlternative `json:"security_requirements,omitempty"`
+	SchemaVersion          int                          `json:"schema_version"`
+	DefaultHeaders         map[string]string            `json:"default_headers,omitempty"`
+	OverrideDefaultHeaders bool                         `json:"override_default_headers,omitempty"`
+	AuthConfigs            []overlayAuthConfig          `json:"auth_configs,omitempty"`
+	SecurityRequirements   []overlaySecurityAlternative `json:"security_requirements,omitempty"`
 }
 
 // compileServiceSourceImportOverlay compiles static headers, auth schemes, and security tuples into ImportOverlay schema v2.
@@ -468,15 +497,19 @@ func compileServiceSourceImportOverlay(src configfile.ProjectServiceSourceDecl) 
 	overlay := &importOverlayPayload{SchemaVersion: 2}
 	// Validate and copy static default headers using Registry's canonical default_headers rules.
 	if src.HasHeaders || len(src.Headers) > 0 {
+		// Reject malformed, protected, templated, or secret-shaped headers before emitting an overlay.
 		if err := configfile.ValidateServiceSourceHeaders(src.Headers); err != nil {
 			return nil, fmt.Errorf("compile headers overlay: %w", err)
 		}
+		// Only emit default_headers and opt into override_default_headers when at least one static header was declared.
 		if len(src.Headers) > 0 {
 			headers := make(map[string]string, len(src.Headers))
 			for k, v := range src.Headers {
 				headers[k] = v
 			}
 			overlay.DefaultHeaders = headers
+			// Allow defineServiceSource headers to override source-declared headers during fused-cli sync.
+			overlay.OverrideDefaultHeaders = true
 		}
 	}
 	// Lower ergonomic TS auth declarations and security tuples into canonical Registry AuthConfigs + SecurityRequirements.

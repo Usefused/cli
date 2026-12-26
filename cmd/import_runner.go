@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Usefused/cli/internal/api"
+	"github.com/Usefused/cli/internal/configfile"
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 	"go.opentelemetry.io/otel/attribute"
@@ -36,6 +37,7 @@ type importSpecPlanOptions struct {
 	version            string
 	destinationVersion string
 	target             string
+	targetExplicit     bool
 	// isPublic is nil when --public was not passed at all, distinct from an
 	// explicit --public=false -- see import.go's flag registration.
 	isPublic   *bool
@@ -278,7 +280,26 @@ func buildSpecImportRequest(specArg string, opts importSpecPlanOptions) (api.Spe
 		return req, err
 	}
 	req.OverlayContent = overlayContent
-	return populateSpecImportSource(req, specArg, opts.url)
+	req, err = populateSpecImportSource(req, specArg, opts.url)
+	// Stop before inline target auto-detection when source resolution or file reads fail.
+	if err != nil {
+		return req, err
+	}
+	// When --target was not passed explicitly, let A2A Agent Card files infer target_type "agent" instead of "endpoints".
+	if !opts.targetExplicit && req.TargetType == "endpoints" && looksLikeAgentCardContent(req.SourceContent) {
+		req.TargetType = "agent"
+	}
+	return req, nil
+}
+
+// looksLikeAgentCardContent checks whether inline content declares A2A Agent Card markers.
+func looksLikeAgentCardContent(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	// Empty or whitespace-only content (including URL-only imports) cannot match an inline Agent Card.
+	if trimmed == "" {
+		return false
+	}
+	return strings.Contains(trimmed, "supportedInterfaces") && strings.Contains(trimmed, "skills")
 }
 
 // applyCloudImportVisibility enforces public visibility when publishing to Fused Cloud Registry via --cloud.
@@ -315,10 +336,10 @@ func selectImportRegistryTarget(cloud bool, sourceOrReceiptTarget string) string
 // validateSpecImportIdentity keeps destination scope and canonical local
 // identity checks independent from source transport selection.
 func validateSpecImportIdentity(req api.SpecImportPlanRequest) error {
-	// Destination attachment is deliberately limited to webhook-only imports so
+	// Destination attachment is limited to additive surfaces (webhooks, mcp, agent) so
 	// endpoint imports retain their established source-version replacement rules.
-	if req.DestinationVersion != "" && req.TargetType != "webhooks" {
-		return errors.New("--destination-version requires --target webhooks")
+	if req.DestinationVersion != "" && req.TargetType != "webhooks" && req.TargetType != "mcp" && req.TargetType != "agent" {
+		return errors.New("--destination-version requires --target webhooks, mcp, or agent")
 	}
 	// A missing slug cannot identify either the source owner or destination service.
 	if req.Slug == "" {
@@ -379,25 +400,30 @@ func readImportOverlay(path string) (*string, error) {
 	return &content, nil
 }
 
+// normalizeImportTarget maps the CLI --target flag onto the canonical Registry target_type wire token.
 func normalizeImportTarget(value string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(value))
+	// Dispatch across the closed set of supported import targets while preserving wire compatibility for "all".
 	switch normalized {
 	case "":
+		// Default omitted --target to endpoints so ordinary API imports do not unexpectedly alter other surfaces.
 		return "endpoints", nil
 	case "all":
 		// Why: omitted target_type is the established wire representation for
 		// importing both endpoints and webhooks, so keep old servers compatible.
 		return "", nil
-	case "endpoints", "webhooks":
+	case "endpoints", "webhooks", "mcp", "agent":
+		// Pass explicit single-surface targets through verbatim to Registry.
 		return normalized, nil
 	default:
-		return "", errors.New("--target must be one of: all, endpoints, webhooks")
+		// Reject unrecognized target names locally before reading local files or contacting Registry.
+		return "", errors.New("--target must be one of: all, endpoints, webhooks, mcp, agent")
 	}
 }
 
+// isURL delegates HTTP(S) URL detection to the shared configfile helper so import and sync share identical rules.
 func isURL(s string) bool {
-	s = strings.ToLower(strings.TrimSpace(s))
-	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+	return configfile.IsHTTPURL(s)
 }
 
 // newImportPlanReceipt keeps the informational bundle identity across process
@@ -449,7 +475,15 @@ func printImportPlanSummary(out io.Writer, resp *api.SpecImportPlanResponse) {
 	} else {
 		fmt.Fprintln(out, "Overlay: applied")
 	}
-	fmt.Fprintf(out, "Diff: %d added, %d changed, %d removed\n", resp.Diff.Added, resp.Diff.Changed, resp.Diff.Removed)
+	diffLabel := "Diff"
+	// Label MCP and Agent Card diffs explicitly so reviewers know what counts represent.
+	if resp.TargetType == "mcp" {
+		diffLabel = "MCP capabilities diff"
+	} else if resp.TargetType == "agent" {
+		// Agent Card imports report skill deltas rather than HTTP endpoint counts.
+		diffLabel = "Agent skills diff"
+	}
+	fmt.Fprintf(out, "%s: %d added, %d changed, %d removed\n", diffLabel, resp.Diff.Added, resp.Diff.Changed, resp.Diff.Removed)
 	for _, name := range resp.Diff.ChangedNames {
 		fmt.Fprintf(out, "  ~ %s\n", name)
 	}

@@ -23,13 +23,16 @@ func TestWorkspaceWebhookLifecycleRoundTrips(t *testing.T) {
 				t.Fatalf("parse workspace config with lifecycle %s: %v", fixture, err)
 			}
 			lifecycle := parsed.Workspace.Services["api"].ExecutionPolicy.IncomingWebhookConfig.Lifecycle
+			// Structured webhook lifecycle metadata must survive workspace config parsing intact.
 			if lifecycle == nil {
 				t.Fatalf("parsed lifecycle is nil for %s", fixture)
 			}
+			// Parsed lifecycle data must continue satisfying canonical normalization and schema validation.
 			if err := webhooklifecycle.NormalizeAndValidate(lifecycle); err != nil {
 				t.Fatalf("validate parsed lifecycle %s: %v", fixture, err)
 			}
 			encoded, err := json.Marshal(lifecycle)
+			// Re-encoding must succeed so semantic fidelity against the fixture can be verified.
 			if err != nil {
 				t.Fatalf("marshal lifecycle %s: %v", fixture, err)
 			}
@@ -61,10 +64,12 @@ services:
 		t.Fatalf("parse valid managed webhook config: %v", err)
 	}
 	raw, err := json.Marshal(parsed.Webhook)
+	// Managed webhook configs must serialize cleanly for Engine transport.
 	if err != nil {
 		t.Fatalf("marshal managed webhook config: %v", err)
 	}
 	var decoded configfile.WebhookConfig
+	// Round-trip decoding proves JSON tags and nested types survive serialization.
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("unmarshal managed webhook config: %v", err)
 	}
@@ -140,6 +145,7 @@ services:
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := configfile.Parse([]byte(tc.yaml), "webhook.yaml")
+			// Invalid managed webhook combinations must fail locally with their specific diagnostic.
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("Parse() error = %v, want substring %q", err, tc.wantError)
 			}
