@@ -15,7 +15,7 @@ var unifiedPromoteCmd = &cobra.Command{
 	Use:   "promote [app-name] --version <version>",
 	Short: "Switch traffic to a named Unified App version",
 	Example: `  fused-cli app promote "Customer lookup" --version 1.0.0
-	  fused-cli app promote -f .fused/unified_app/customer-app.tsx --version 1.0.0`,
+	  fused-cli app promote -f fused/apps/customer-app.ts --version 1.0.0`,
 	Long: "Use the optional app name, or read it from the Unified App declaration, and switch traffic to the explicit --version. An explicit name takes precedence over config selection. The TypeScript source is not modified. Historical results remain available. Clients using an exact version URL must call the selected version; the hosted MCP family URL follows the active version.",
 	Args: cobra.MaximumNArgs(1),
 	// An explicit promote command is the caller's authorization for this audited mutation.
@@ -24,7 +24,7 @@ var unifiedPromoteCmd = &cobra.Command{
 		version = strings.TrimSpace(version)
 		// An explicit destination label prevents an accidental switch to an inferred latest version.
 		if version == "" {
-			return fmt.Errorf("specify --version, for example: app promote -f .fused/unified_app/customer-app.tsx --version 1.0.0")
+			return fmt.Errorf("specify --version, for example: app promote -f fused/apps/customer-app.ts --version 1.0.0")
 		}
 		name, err := unifiedPromotionName(args, ConfigFile)
 		// Resolve exactly one app before sending any management request.
@@ -86,7 +86,8 @@ func unifiedPromotionConfigName(path string) (string, error) {
 	for _, cfg := range run.Configs {
 		// Other declarations do not identify a hosted Unified App.
 		if cfg.Kind == configfile.KindUnifiedApp {
-			names = append(names, cfg.UnifiedApp.Name)
+			name, _ := unifiedAppIdentity(cfg)
+			names = append(names, name)
 		}
 	}
 	// Traffic is a single-app mutation; a workspace with multiple apps needs an explicit file.

@@ -14,8 +14,8 @@ import (
 
 // TestUnifiedPromoteCommand exercises the actual command's discovery, mutation and structured receipt.
 func TestUnifiedPromoteCommand(t *testing.T) {
-	document := "export default buildUnifiedApp({ config: {\"name\":\"Customer lookup\",\"version\":\"2.0.0\",\"bucket\":\"default\",\"services\":{\"crm\":{\"version\":\"v1\",\"operations\":[\"createCustomer\"]}}} });\n"
-	configPath := filepath.Join(t.TempDir(), "customer-app.tsx")
+	document := "import { app } from \"@fused/unified-app\";\nexport default app(\"Customer lookup\", { version: \"2.0.0\" }, () => ({}));\n"
+	configPath := filepath.Join(t.TempDir(), "customer-app.ts")
 	// The local config version may differ from the explicit rollback destination.
 	if err := os.WriteFile(configPath, []byte(document), 0o600); err != nil {
 		t.Fatal(err)

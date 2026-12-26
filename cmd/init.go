@@ -25,6 +25,7 @@ const (
 	unifiedInitModeAPI     unifiedInitMode = "api"
 	unifiedInitModeWebhook unifiedInitMode = "webhook"
 	unifiedInitModeUnified unifiedInitMode = "unified"
+	unifiedInitModeCode    unifiedInitMode = "code"
 )
 
 type unifiedInitOptions struct {
@@ -34,6 +35,7 @@ type unifiedInitOptions struct {
 	api                        bool
 	rest                       bool
 	webhook                    bool
+	code                       bool
 	secrets                    []string
 	extend                     bool
 	services                   []string
@@ -116,6 +118,13 @@ Non-interactive runs print readiness warnings without prompting or storing secre
 			if err != nil {
 				return err
 			}
+			// Code scaffolding runs purely locally and never overwrites existing project files.
+			if mode == unifiedInitModeCode {
+				if err := validateCodeInitFlags(cmd, opts); err != nil {
+					return err
+				}
+				return scaffoldCodeProject(cmd, args[0], opts.version)
+			}
 			// MCP description completion is local and must precede request construction.
 			if err := completeUnifiedInitDescription(mode, opts); err != nil {
 				return err
@@ -134,6 +143,7 @@ Non-interactive runs print readiness warnings without prompting or storing secre
 	command.Flags().BoolVar(&opts.rest, "rest", false, "Create a direct REST unified app without generating a package")
 	command.Flags().BoolVar(&opts.mcp, "mcp", false, "Create and deploy a Fused-hosted MCP server")
 	command.Flags().BoolVar(&opts.webhook, "webhook", false, "Create and apply an inbound webhook registration")
+	command.Flags().BoolVar(&opts.code, "code", false, "Scaffold a Fused-as-code TypeScript project under fused/")
 	command.Flags().StringArrayVar(&opts.secrets, "secret", nil, "Webhook signing reference as <service>=${bucket.<name>.secret.<key>}; repeatable")
 	command.Flags().StringArrayVar(&opts.services, "service", nil, "Services as '<service>[@<version>][=<operationId>,...];...'; bare services select all operations; quote semicolons")
 	command.Flags().StringSliceVar(&opts.operations, "operation", nil, "Legacy operation selector <service>=<operationId>; prefer --service 'service=operation1,operation2'")
@@ -152,7 +162,7 @@ Non-interactive runs print readiness warnings without prompting or storing secre
 
 // resolveUnifiedInitMode chooses the combined App unless one explicit single-method outcome was requested.
 func resolveUnifiedInitMode(opts *unifiedInitOptions) (unifiedInitMode, error) {
-	selected := make([]unifiedInitMode, 0, 5)
+	selected := make([]unifiedInitMode, 0, 6)
 	// Each explicit flag is a complete mode choice; collecting them first produces one stable conflict error.
 	if opts.sdk {
 		selected = append(selected, unifiedInitModeSDK)
@@ -173,9 +183,13 @@ func resolveUnifiedInitMode(opts *unifiedInitOptions) (unifiedInitMode, error) {
 	if opts.webhook {
 		selected = append(selected, unifiedInitModeWebhook)
 	}
+	// Code scaffolding creates a local v2 TypeScript project without calling Engine.
+	if opts.code {
+		selected = append(selected, unifiedInitModeCode)
+	}
 	// Competing outcome flags would make package and runtime behavior ambiguous.
 	if len(selected) > 1 {
-		return "", errors.New("choose exactly one of --sdk, --rest, --api, --mcp, or --webhook")
+		return "", errors.New("choose exactly one of --sdk, --rest, --api, --mcp, --webhook, or --code")
 	}
 	// One explicit mode is deterministic for both terminals and automation.
 	if len(selected) == 1 {
@@ -183,6 +197,89 @@ func resolveUnifiedInitMode(opts *unifiedInitOptions) (unifiedInitMode, error) {
 	}
 	// An omitted method is an explicit three-delivery App even in automation.
 	return unifiedInitModeApp, nil
+}
+
+// validateCodeInitFlags rejects flags that belong only to legacy YAML or remote init modes.
+func validateCodeInitFlags(cmd *cobra.Command, opts *unifiedInitOptions) error {
+	// Imported MCP flags apply only to standalone YAML MCP initialization.
+	if opts.importedMCP.present() {
+		return errors.New("imported MCP capability flags cannot be used with --code")
+	}
+	// Declarative selection flags are expressed directly in TypeScript inside fused/apps/*.ts.
+	if len(opts.services) > 0 || len(opts.operations) > 0 || len(opts.selectAll) > 0 || len(opts.events) > 0 || len(opts.secrets) > 0 ||
+		cmd.Flags().Changed("webhook-attachment") || cmd.Flags().Changed("language") || cmd.Flags().Changed("fused-intelligent-classifier") {
+		return errors.New("--code scaffolds a local TypeScript project and cannot be combined with service, event, secret, or language flags")
+	}
+	return nil
+}
+
+// scaffoldCodeProject creates missing v2 project files under fused/ without ever overwriting existing files.
+func scaffoldCodeProject(cmd *cobra.Command, rawName, version string) error {
+	name := strings.TrimSpace(rawName)
+	fileName := safeConfigFileName(name)
+	// Reject empty or unsanitized names that cannot produce a safe project entry filename.
+	if name == "" || fileName == "" {
+		return errors.New("init --code requires a valid app name")
+	}
+	version = strings.TrimSpace(version)
+	// Default empty version strings to the shared CLI scaffold baseline.
+	if version == "" {
+		version = defaultScaffoldVersion
+	}
+	appsDir := filepath.Join("fused", "apps")
+	servicesDir := filepath.Join("fused", "services")
+	// Ensure both canonical project root directories exist before creating starter files.
+	if err := os.MkdirAll(appsDir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", appsDir, err)
+	}
+	if err := os.MkdirAll(servicesDir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", servicesDir, err)
+	}
+	appPath := filepath.Join(appsDir, fileName+".ts")
+	appTemplate := fmt.Sprintf(`import { app } from "@fused/unified-app";
+
+export default app(%q, { version: %q }, () => ({
+  // Export public operations here.
+}));
+`, name, version)
+	createdApp, err := createFileIfMissing(appPath, []byte(appTemplate), 0o644)
+	// Stop immediately on unexpected filesystem errors so partial scaffolding stays visible.
+	if err != nil {
+		return err
+	}
+	lockPath := filepath.FromSlash(configfile.ContractsLockRelPath)
+	emptyLock := []byte("{\n  \"version\": 1,\n  \"services\": {},\n  \"apps\": {}\n}\n")
+	createdLock, err := createFileIfMissing(lockPath, emptyLock, 0o644)
+	// Preserve existing lockfiles untouched and only fail on genuine I/O errors.
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if createdApp {
+		fmt.Fprintf(out, "Created %s\n", appPath)
+	} else {
+		fmt.Fprintf(out, "Skipped existing %s\n", appPath)
+	}
+	if createdLock {
+		fmt.Fprintf(out, "Created %s\n", lockPath)
+	} else {
+		fmt.Fprintf(out, "Skipped existing %s\n", lockPath)
+	}
+	fmt.Fprintf(out, "Ensured %s\n", servicesDir)
+	return nil
+}
+
+// createFileIfMissing uses atomic hard-link creation so existing authored files or lockfiles are never overwritten.
+func createFileIfMissing(path string, content []byte, mode os.FileMode) (bool, error) {
+	err := atomicCreateFile(path, content, mode, nil)
+	// Treat definite existence as a non-fatal skip so repeated init --code is idempotent.
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // completeUnifiedInitDescription obtains MCP identity prose before any remote plan or mutation is attempted.

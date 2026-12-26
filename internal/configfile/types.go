@@ -326,15 +326,17 @@ type SDKService = AppService
 
 // ParsedConfig is a container for the parsed configuration.
 type ParsedConfig struct {
-	Kind       ConfigKind
-	Path       string
-	ConfigKey  string
-	SourceHash string
-	Workspace  *WorkspaceConfig
-	SDK        *SDKConfig
-	MCP        *MCPConfig
-	UnifiedApp *UnifiedAppConfig
-	Webhook    *WebhookConfig
+	Kind        ConfigKind
+	Path        string
+	ConfigKey   string
+	SourceHash  string
+	Workspace   *WorkspaceConfig
+	SDK         *SDKConfig
+	MCP         *MCPConfig
+	UnifiedApp  *UnifiedAppConfig
+	Webhook     *WebhookConfig
+	Project     *ProjectSourceEnvelope
+	ProjectMeta *ProjectEntryMeta
 }
 
 // Run represents a set of parsed configs loaded for a CLI execution.

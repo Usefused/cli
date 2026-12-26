@@ -114,7 +114,7 @@ func TestPromptUnifiedWebhookPlansRegistrationBeforeHostedExecution(t *testing.T
 					if err := json.Unmarshal([]byte(body.Variables["selections"].(string)), &drafted); err != nil {
 						t.Error(err)
 					}
-					_, _ = w.Write([]byte(`{"data":{"draftPromptUnifiedApp":"{\"source\":\"export default buildUnifiedApp({})\"}"}}`))
+					_, _ = w.Write([]byte(`{"data":{"draftPromptUnifiedApp":"{\"source\":\"import { app } from \\\"@fused/unified-app\\\"; export default app(\\\"billing\\\", { version: \\\"1.0.0\\\" }, () => ({}));\"}"}}`))
 				default:
 					t.Errorf("unexpected describe request: %s %s", r.URL.Path, body.Query)
 					w.WriteHeader(http.StatusBadRequest)

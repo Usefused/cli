@@ -15,7 +15,9 @@ func TestEveryServiceFlagSharesTheMultiSelectorContract(t *testing.T) {
 	inspect = func(command *cobra.Command) {
 		flag := command.Flags().Lookup("service")
 		// Only commands that define --service locally own its parsing contract.
-		if flag != nil && command != webhookListCmd {
+		// Allowlist webhookListCmd (single service slug) and teamOperationListCmd (single-ID filter mapped to OperationGrantListFilter.ServiceID),
+		// neither of which uses the multi-service selector grammar.
+		if flag != nil && command != webhookListCmd && command != teamOperationListCmd {
 			found = append(found, command.CommandPath())
 			wantType, wantHelp := "stringSlice", "comma-separated or repeatable"
 			// App selectors own comma-separated operation lists and must bypass Cobra's CSV splitting.

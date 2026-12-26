@@ -16,8 +16,9 @@ func runtimeBucketInvocationFlag(cmd *cobra.Command, kind, operation string) (st
 	if !cmd.Flags().Changed("bucket-id") {
 		return "", nil
 	}
-	if kind != "unified_app" || operation != "execute" {
-		return "", fmt.Errorf("--bucket-id requires Unified App execute")
+	// Only Unified App invocations may select another explicitly permitted runtime bucket.
+	if kind != "unified_app" {
+		return "", fmt.Errorf("--bucket-id requires a Unified App")
 	}
 	id, err := uuid.Parse(raw)
 	// Empty and zero identities cannot mean 'fall back to another bucket'.

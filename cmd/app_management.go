@@ -268,7 +268,7 @@ func runSharedAppInvoke(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if info.Kind != "unified_app" || request.Operation != "execute" { // SDK/REST operations retain their existing response validation.
+	if info.Kind != "unified_app" { // SDK/REST operations retain their existing response validation.
 		prepared := preparedSDKInvocation{EngineURL: client.BaseURL, AppID: id, Token: token, IdempotencyKey: effectiveSDKInvokeIdempotencyKey(), Request: request}
 		start := time.Now()
 		response, endpoint, err := executeSDKInvocation(cmd.Context(), prepared)
@@ -297,7 +297,7 @@ func configureAppSurface() {
 	relocateCommand(appCmd, sdkOpenAPICmd, "openapi <app-name@version-or-version-id>", "Export one exact app version as OpenAPI")
 	relocateCommand(appCmd, sdkInvokeCmd, "invoke <app-name@version-or-version-id> <operation>", "Invoke one operation on an exact SDK, REST, or Unified App version")
 	sdkInvokeCmd.RunE = runSharedAppInvoke
-	sdkInvokeCmd.Flags().String("bucket-id", "", "Select a permitted runtime bucket UUID for Unified App execute")
+	sdkInvokeCmd.Flags().String("bucket-id", "", "Select a permitted runtime bucket UUID for Unified App invocations")
 	sdkInvokeTokenEnv = "FUSED_APP_TOKEN"
 	sdkInvokeCmd.Flags().Lookup("token-env").DefValue = "FUSED_APP_TOKEN"
 	sdkCmd.Short = "Build, configure, and download generated SDKs"

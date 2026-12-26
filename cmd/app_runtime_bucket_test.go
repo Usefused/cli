@@ -17,8 +17,8 @@ func TestRuntimeBucketInvocation(t *testing.T) {
 		kind, operation, value string
 		valid                  bool
 	}{
-		{"unified_app", "execute", id, true}, {"sdk", "execute", id, false}, {"unified_app", "get", id, false},
-		{"unified_app", "execute", "tenant", false}, {"unified_app", "execute", "", false}, {"unified_app", "execute", uuid.Nil.String(), false},
+		{"unified_app", "execute", id, true}, {"sdk", "execute", id, false}, {"unified_app", "get", id, true},
+		{"unified_app", "createInvoice", id, true}, {"unified_app", "execute", "tenant", false}, {"unified_app", "execute", "", false}, {"unified_app", "execute", uuid.Nil.String(), false},
 	} {
 		cmd := &cobra.Command{}
 		cmd.Flags().String("bucket-id", "", "")

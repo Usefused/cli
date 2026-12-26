@@ -52,18 +52,32 @@ type unifiedApplyOutput struct {
 
 // applyExecutionVersion retains deployment UUIDs while advertising the named family execution URL.
 func applyExecutionVersion(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt) (unifiedApplyOutput, error) {
+	name, _ := unifiedAppIdentity(cfg)
 	resp, err := client.ApplyUnifiedAppConfig(receipt.PlanID, receipt.SourceHash, receipt.NoToken)
 	// An uncertain mutation cannot be reported as a safe retry.
 	if err != nil {
-		return unifiedApplyOutput{}, fmt.Errorf("failed to apply Unified App %s: %w", cfg.UnifiedApp.Name, err)
+		return unifiedApplyOutput{}, fmt.Errorf("failed to apply Unified App %s: %w", name, err)
 	}
 	result := unifiedApplyOutput{ConfigKey: cfg.ConfigKey, PlanID: resp.PlanID, Status: resp.Status,
-		AppFamilyID: resp.AppFamilyID, AppID: resp.AppID, ExecutionURL: unifiedAppExecutionURL(client.BaseURL, resp.AppFamilyID, cfg.UnifiedApp.Name), ExecutionToken: resp.ExecutionToken, HostedMCP: resp.HostedMCP}
+		AppFamilyID: resp.AppFamilyID, AppID: resp.AppID, ExecutionURL: unifiedAppExecutionURL(client.BaseURL, resp.AppFamilyID, name), ExecutionToken: resp.ExecutionToken, HostedMCP: resp.HostedMCP}
 	// The optional transport shares this exact App version and family token.
 	if resp.HostedMCP {
 		result.MCPTransportURLs = &resp.MCPTransportURLs
 	}
 	return result, nil
+}
+
+// unifiedAppIdentity extracts display name and version from either a v2 project entry or a legacy struct config.
+func unifiedAppIdentity(cfg *configfile.ParsedConfig) (name, version string) {
+	// Prefer static metadata extracted from v2 TypeScript entries over legacy YAML fields.
+	if cfg.ProjectMeta != nil {
+		return cfg.ProjectMeta.Name, cfg.ProjectMeta.Version
+	}
+	// Fall back to inline struct identity for direct non-project callers.
+	if cfg.UnifiedApp != nil {
+		return cfg.UnifiedApp.Name, cfg.UnifiedApp.Version
+	}
+	return cfg.ConfigKey, ""
 }
 
 // unifiedAppExecutionURL prefers the authored name without changing Engine's precedence for UUID references.
@@ -83,7 +97,8 @@ func applyPreparedExecution(client *api.Client, cfg *configfile.ParsedConfig, re
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Applied Unified App %s (version %s).\n", cfg.UnifiedApp.Name, cfg.UnifiedApp.Version)
+	name, version := unifiedAppIdentity(cfg)
+	fmt.Printf("Applied Unified App %s (version %s).\n", name, version)
 	fmt.Printf("  App ID: %s\n  Execution URL: %s\n", result.AppFamilyID, result.ExecutionURL)
 	// Plaintext tokens cannot be recovered from Engine after this response.
 	if result.ExecutionToken != "" {

@@ -343,9 +343,9 @@ func scaffoldTargetPath(kind configfile.ConfigKind, name, explicit string) (stri
 	if kind == configfile.KindMCP {
 		directory = "mcps"
 	}
-	// Hosted code owns its metadata and behavior in one discovered TypeScript file.
+	// Hosted v2 code owns its project entry under fused/apps/<name>.ts.
 	if kind == configfile.KindUnifiedApp {
-		return filepath.Join(".fused", "unified_app", fileName+".tsx"), nil
+		return filepath.Join("fused", "apps", fileName+".ts"), nil
 	}
 	// Ingress bundles must be discovered as webhooks rather than app configs.
 	if kind == configfile.KindWebhook {

@@ -40,6 +40,10 @@ type plannedConfig struct {
 	receipt             planReceipt
 	displayConfigKey    string
 	summary             map[string]interface{}
+	// diff holds Engine's top-level v2 review diff when it is returned outside summary.
+	diff                map[string]interface{}
+	denied              bool
+	denials             []api.PlanDenial
 	notifications       api.NotificationInbox
 	credentialReadiness *api.CredentialReadiness
 	requiredPermissions []api.PermissionRequirement
@@ -48,6 +52,10 @@ type plannedConfig struct {
 type planResultOutput struct {
 	planReceipt
 	Summary             map[string]interface{}      `json:"summary"`
+	// Diff exposes Engine's top-level v2 review diff to structured --json plan consumers.
+	Diff                map[string]interface{}      `json:"diff,omitempty"`
+	Denied              bool                        `json:"denied,omitempty"`
+	Denials             []api.PlanDenial            `json:"denials,omitempty"`
 	Notifications       api.NotificationInbox       `json:"notifications,omitempty"`
 	CredentialReadiness *api.CredentialReadiness    `json:"credential_readiness,omitempty"`
 	RequiredPermissions []api.PermissionRequirement `json:"required_permissions"`
@@ -260,11 +268,24 @@ func runConfigPlan(opts planOptions) error {
 			return err
 		}
 		planned = append(planned, result)
+		// Never write a plan receipt when authorization denied the plan.
+		if result.denied || strings.TrimSpace(result.receipt.PlanID) == "" {
+			continue
+		}
 		if err := maybeWritePlanReceipt(cfg, result.receipt, opts, len(configs)); err != nil {
 			return err
 		}
 	}
-	return printPlanResult(planned, opts.jsonOut)
+	if err := printPlanResult(planned, opts.jsonOut); err != nil {
+		return err
+	}
+	for _, result := range planned {
+		// Denied plans still exit nonzero after rendering exact attribution in both human and JSON modes.
+		if result.denied || len(result.denials) > 0 {
+			return fmt.Errorf("plan denied for %s (no plan receipt written)", result.receipt.ConfigKey)
+		}
+	}
+	return nil
 }
 
 // planConfigWithRemediation reviews init readiness or offers ordinary SDK-plan setup without changing automation behavior.
@@ -337,7 +358,52 @@ func planOneConfig(client *api.Client, cfg *configfile.ParsedConfig, engineURL, 
 			requiredPermissions: resp.RequiredPermissions,
 		}, nil
 	case configfile.KindUnifiedApp:
-		// Compiler provenance travels in the same desired-state envelope under a separate route.
+		// v2 TypeScript projects send a mutually exclusive project envelope instead of inline config.
+		if cfg.Project != nil {
+			// Catch --owner-team disagreement locally before making an authenticated plan request.
+			if err := validateProjectPlanHints(cfg, ownerTeamSlug); err != nil {
+				return plannedConfig{}, err
+			}
+			rawProject, err := json.Marshal(cfg.Project)
+			// Encoding errors abort early so a malformed envelope is never sent to Engine.
+			if err != nil {
+				return plannedConfig{}, fmt.Errorf("encode project envelope for %s: %w", cfg.Path, err)
+			}
+			bucket := ""
+			// Forward statically declared app({ bucket }) as the top-level Engine plan hint when present.
+			if cfg.ProjectMeta != nil {
+				bucket = strings.TrimSpace(cfg.ProjectMeta.Bucket)
+			}
+			resp, err := client.PlanUnifiedAppConfig(api.DesiredConfigPlanIntent{
+				SourceHash:    cfg.Project.SourceHash,
+				ConfigKey:     cfg.ConfigKey,
+				OwnerTeamSlug: ownerTeamSlug,
+				Bucket:        bucket,
+				Project:       rawProject,
+			})
+			// Preserve Engine rejection details rather than rewriting them as local validation failures.
+			if err != nil {
+				return plannedConfig{}, fmt.Errorf("failed to plan Unified App project %s: %w", cfg.ConfigKey, err)
+			}
+			denials := extractPlanDenials(resp)
+			denied := resp.Denied || len(denials) > 0 || summaryReportsDenied(resp.Summary)
+			planID := resp.PlanID
+			// Clear any plan ID on denied responses so receipts can never persist for rejected plans.
+			if denied {
+				planID = ""
+			}
+			return plannedConfig{
+				receipt:             newPlanReceipt(planID, cfg.ConfigKey, cfg.Project.SourceHash, engineURL),
+				summary:             resp.Summary,
+				diff:                resp.Diff,
+				denied:              denied,
+				denials:             denials,
+				notifications:       resp.Notifications,
+				credentialReadiness: resp.CredentialReadiness,
+				requiredPermissions: resp.RequiredPermissions,
+			}, nil
+		}
+		// Legacy struct path kept solely for direct non-project callers.
 		raw, _ := json.Marshal(cfg.UnifiedApp)
 		resp, err := client.PlanUnifiedAppConfig(desiredConfigPlanIntent(cfg, raw, ownerTeamSlug))
 		if err != nil {
@@ -405,9 +471,14 @@ func maybeWritePlanReceipt(cfg *configfile.ParsedConfig, receipt planReceipt, op
 
 // printPlanResult renders complete human plan guidance or the equivalent stable structured receipt array.
 func printPlanResult(planned []plannedConfig, jsonOut bool) error {
+	return printPlanResultTo(os.Stdout, planned, jsonOut)
+}
+
+// printPlanResultTo writes human or structured plan output to out so rendering invariants are directly testable.
+func printPlanResultTo(out io.Writer, planned []plannedConfig, jsonOut bool) error {
 	// Structured output preserves canonical receipt fields for automation and backward compatibility.
 	if jsonOut {
-		return json.NewEncoder(os.Stdout).Encode(planResultOutputs(planned))
+		return json.NewEncoder(out).Encode(planResultOutputs(planned))
 	}
 	for _, result := range planned {
 		receipt := result.receipt
@@ -416,14 +487,35 @@ func printPlanResult(planned []plannedConfig, jsonOut bool) error {
 		if displayConfigKey == "" {
 			displayConfigKey = receipt.ConfigKey
 		}
-		fmt.Printf("Plan created for %s (Plan ID: %s)\n", displayConfigKey, receipt.PlanID)
-		// Summary rendering failures stop before later guidance produces an incomplete review.
-		if err := printPlanSummary(os.Stdout, result.summary); err != nil {
-			return err
+		if result.denied {
+			fmt.Fprintf(out, "Plan DENIED for %s (no plan receipt written)\n", displayConfigKey)
+		} else {
+			fmt.Fprintf(out, "Plan created for %s (Plan ID: %s)\n", displayConfigKey, receipt.PlanID)
 		}
-		printRequiredPermissions(os.Stdout, result.requiredPermissions)
-		printCredentialReadiness(os.Stdout, displayConfigKey, result.credentialReadiness)
-		printNotificationInbox(os.Stdout, displayConfigKey, result.notifications)
+		summaryReview := extractReviewDiffMap(result.summary)
+		var diffReview map[string]interface{}
+		// Only inspect top-level diff when summary does not already carry structured review sections.
+		if len(summaryReview) == 0 {
+			diffReview = extractReviewDiffMap(result.diff)
+		}
+		// Skip the empty-summary no-change notice when top-level diff supplies review sections to avoid contradictory output.
+		if len(result.summary) > 0 || len(diffReview) == 0 {
+			// Summary rendering failures stop before later guidance produces an incomplete review.
+			if err := printPlanSummaryWithReview(out, result.summary, summaryReview); err != nil {
+				return err
+			}
+		}
+		// v2 project plans return the structured review diff at top-level "diff" rather than inside "summary".
+		if len(diffReview) > 0 {
+			// Abort immediately on broken output streams so partial review diffs cannot authorize apply.
+			if err := printReviewDiffSummary(out, diffReview); err != nil {
+				return err
+			}
+		}
+		printPlanDenials(out, result.denials)
+		printRequiredPermissions(out, result.requiredPermissions)
+		printCredentialReadiness(out, displayConfigKey, result.credentialReadiness)
+		printNotificationInbox(out, displayConfigKey, result.notifications)
 	}
 	return nil
 }
@@ -436,6 +528,9 @@ func planResultOutputs(planned []plannedConfig) []planResultOutput {
 		results = append(results, planResultOutput{
 			planReceipt:         result.receipt,
 			Summary:             result.summary,
+			Diff:                result.diff,
+			Denied:              result.denied,
+			Denials:             result.denials,
 			Notifications:       result.notifications,
 			CredentialReadiness: result.credentialReadiness,
 			RequiredPermissions: result.requiredPermissions,
@@ -454,8 +549,17 @@ func printRequiredPermissions(out io.Writer, requirements []api.PermissionRequir
 	}
 }
 
-// printPlanSummary renders Engine-owned change data and treats output failure as a pre-apply stop condition.
+// printPlanSummary renders Engine-owned change data, formatting promoted-version review diffs deterministically.
 func printPlanSummary(out io.Writer, summary map[string]interface{}) error {
+	return printPlanSummaryWithReview(out, summary, extractReviewDiffMap(summary))
+}
+
+// printPlanSummaryWithReview renders a plan summary using a pre-extracted review diff to avoid duplicate scanning.
+func printPlanSummaryWithReview(out io.Writer, summary, review map[string]interface{}) error {
+	// Render structured promoted-version review sections when Engine returns v2 review diff fields.
+	if len(review) > 0 {
+		return printReviewDiffSummary(out, review)
+	}
 	// An empty Engine summary remains an explicit no-change statement, and writer failure must stop apply before mutation.
 	if len(summary) == 0 {
 		if _, err := fmt.Fprintln(out, "Plan summary: no changes reported."); err != nil {
@@ -475,6 +579,180 @@ func printPlanSummary(out io.Writer, summary map[string]interface{}) error {
 		return fmt.Errorf("failed to render plan summary: %w", err)
 	}
 	return nil
+}
+
+// validateProjectPlanHints rejects disagreement between CLI owner-team flags and source-declared metadata.
+func validateProjectPlanHints(cfg *configfile.ParsedConfig, ownerTeamSlug string) error {
+	flagTeam := strings.TrimSpace(ownerTeamSlug)
+	sourceTeam := ""
+	if cfg.ProjectMeta != nil {
+		sourceTeam = strings.TrimSpace(cfg.ProjectMeta.Team)
+	}
+	// Reject conflicting team ownership before any network request so authority stays unambiguous.
+	if flagTeam != "" && sourceTeam != "" && flagTeam != sourceTeam {
+		return fmt.Errorf("--owner-team %q disagrees with team %q declared in %s", flagTeam, sourceTeam, cfg.Project.EntryPath)
+	}
+	return nil
+}
+
+// extractPlanDenials collects denial records from either the top-level response or summary["denials"].
+func extractPlanDenials(resp *api.SDKConfigPlanResponse) []api.PlanDenial {
+	// Prefer the typed top-level denials field when newer Engines populate it directly.
+	if len(resp.Denials) > 0 {
+		return resp.Denials
+	}
+	// Absence of a summary leaves no fallback source for denial records.
+	if resp.Summary == nil {
+		return nil
+	}
+	raw, ok := resp.Summary["denials"]
+	// Skip decoding when older or non-denied summaries omit the denials key.
+	if !ok {
+		return nil
+	}
+	data, err := json.Marshal(raw)
+	// Ignore unencodable fallback shapes rather than failing denial rendering.
+	if err != nil {
+		return nil
+	}
+	var denials []api.PlanDenial
+	// Ignore malformed nested payloads so summary printing can still report the denial status.
+	if err := json.Unmarshal(data, &denials); err != nil {
+		return nil
+	}
+	return denials
+}
+
+// summaryReportsDenied reports whether summary carries an explicit denied: true marker.
+func summaryReportsDenied(summary map[string]interface{}) bool {
+	// Missing summaries cannot signal denial.
+	if summary == nil {
+		return false
+	}
+	denied, _ := summary["denied"].(bool)
+	return denied
+}
+
+// reviewDiffSections defines the canonical keys and display headings for promoted-version review diffs
+// so extraction and rendering stay in sync and deterministic order.
+var reviewDiffSections = []struct {
+	key   string
+	label string
+}{
+	{"public_operations", "Public operations"},
+	{"internal_access", "Internal access"},
+	{"background_access", "Background access"},
+	{"policy", "Policy"},
+	{"hidden_from_direct_callers", "Hidden from direct callers"},
+	{"removals", "Removals"},
+	{"schema_breaks", "Schema breaks"},
+	{"version_pins", "Version pins"},
+}
+
+// extractReviewDiffMap selects structured review diff fields from summary["review"] or top-level summary keys.
+func extractReviewDiffMap(summary map[string]interface{}) map[string]interface{} {
+	// Prefer nested review object when Engine returns grouped review metadata.
+	if nested, ok := summary["review"].(map[string]interface{}); ok && len(nested) > 0 {
+		return nested
+	}
+	found := make(map[string]interface{})
+	for _, sec := range reviewDiffSections {
+		// Collect recognized top-level review fields when no nested review map exists.
+		if val, ok := summary[sec.key]; ok {
+			found[sec.key] = val
+		}
+	}
+	return found
+}
+
+// printReviewDiffSummary renders promoted-version review sections in deterministic order.
+func printReviewDiffSummary(out io.Writer, review map[string]interface{}) error {
+	// Abort immediately on broken output streams so partial review diffs cannot authorize apply.
+	if _, err := fmt.Fprintln(out, "Review diff:"); err != nil {
+		return fmt.Errorf("failed to render plan summary: %w", err)
+	}
+	for _, sec := range reviewDiffSections {
+		val, ok := review[sec.key]
+		// Omit absent or nil sections to keep review diffs concise.
+		if !ok || val == nil {
+			continue
+		}
+		if _, err := fmt.Fprintf(out, "  %s:\n", sec.label); err != nil {
+			return fmt.Errorf("failed to render plan summary: %w", err)
+		}
+		if err := printReviewSectionValue(out, val); err != nil {
+			return fmt.Errorf("failed to render plan summary: %w", err)
+		}
+	}
+	return nil
+}
+
+// printReviewSectionValue formats arrays, maps, and scalars cleanly beneath a review diff heading.
+func printReviewSectionValue(out io.Writer, val interface{}) error {
+	switch typed := val.(type) {
+	case []interface{}:
+		// Render an explicit empty marker so reviewers can distinguish empty sections from omitted ones.
+		if len(typed) == 0 {
+			_, err := fmt.Fprintln(out, "    (none)")
+			return err
+		}
+		for _, item := range typed {
+			if _, err := fmt.Fprintf(out, "    - %v\n", formatCompactReviewItem(item)); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		_, err := fmt.Fprintf(out, "    %v\n", formatCompactReviewItem(typed))
+		return err
+	}
+}
+
+// formatCompactReviewItem renders structured items as compact JSON while keeping strings plain.
+func formatCompactReviewItem(item interface{}) string {
+	// Plain strings avoid redundant JSON quoting in human-readable review output.
+	if s, ok := item.(string); ok {
+		return s
+	}
+	data, err := json.Marshal(item)
+	// Fall back to Go formatting if an unexpected value cannot be marshaled.
+	if err != nil {
+		return fmt.Sprintf("%v", item)
+	}
+	return string(data)
+}
+
+// printPlanDenials prints exact denial attribution for each rejected operation/grant.
+func printPlanDenials(out io.Writer, denials []api.PlanDenial) {
+	// Skip the heading when the plan has no denial entries.
+	if len(denials) == 0 {
+		return
+	}
+	fmt.Fprintln(out, "Denials:")
+	for _, d := range denials {
+		// Fall back from operation to entry to service so every denial names its most specific subject.
+		target := d.Operation
+		if target == "" {
+			target = d.Entry
+		}
+		if target == "" {
+			target = d.Service
+		}
+		principal := d.Principal
+		// Render team ownership explicitly when no narrower principal is supplied.
+		if principal == "" && d.Team != "" {
+			principal = "team:" + d.Team
+		}
+		fmt.Fprintf(out, "  - %s", target)
+		if principal != "" {
+			fmt.Fprintf(out, " (principal: %s)", principal)
+		}
+		fmt.Fprintf(out, ": %s", d.Reason)
+		if d.MissingGrant != "" {
+			fmt.Fprintf(out, " [missing grant: %s]", d.MissingGrant)
+		}
+		fmt.Fprintln(out)
+	}
 }
 
 // printCredentialReadiness makes successful-but-not-callable app plans visible without blocking publication.
@@ -797,10 +1075,15 @@ func effectiveConfigFile() string {
 	return ConfigFile
 }
 
+// resolveFusedConfigShortcut expands short -f filenames into legacy .fused/ or v2 fused/ subdirectories when present.
 func resolveFusedConfigShortcut(path string) string {
-	if _, err := os.Stat(".fused"); err == nil {
+	_, dotErr := os.Stat(".fused")
+	_, codeErr := os.Stat("fused")
+	// Resolve short -f names when either legacy .fused/ or v2 fused/ exists.
+	if dotErr == nil || codeErr == nil {
 		candidates := fusedConfigShortcutCandidates(path)
 		for _, candidate := range candidates {
+			// Return the first matching candidate so directory precedence stays deterministic.
 			if _, err := os.Stat(candidate); err == nil {
 				return candidate
 			}
@@ -809,15 +1092,18 @@ func resolveFusedConfigShortcut(path string) string {
 	return ""
 }
 
+// fusedConfigShortcutCandidates lists conventional .fused/ and v2 fused/ locations searched for a short -f basename.
 func fusedConfigShortcutCandidates(path string) []string {
 	name := filepath.Base(path)
-	// A short -f value is common during local work; resolve it into the
-	// declarative .fused layout so the CLI loads exactly what the user named.
+	// A short -f value is common during local work; resolve it into both the
+	// declarative .fused layout and the v2 fused/apps|services layout.
 	return []string{
 		filepath.Join(".fused", name),
 		filepath.Join(".fused", "sdks", name),
 		filepath.Join(".fused", "mcps", name),
 		filepath.Join(".fused", "webhooks", name),
+		filepath.Join("fused", "apps", name),
+		filepath.Join("fused", "services", name),
 	}
 }
 
@@ -1488,6 +1774,8 @@ func configFilterName(filter configKindFilter) string {
 	return string(filter)
 }
 
+// defaultReceiptPath maps a config key to a deterministic receipt path under .fused/.state;
+// ':' becomes '.' while SemVer '+' build metadata remains safe in POSIX and Windows filenames.
 func defaultReceiptPath(configKey string) string {
 	name := strings.ReplaceAll(configKey, ":", ".")
 	return filepath.Join(".fused", ".state", name+".plan.json")

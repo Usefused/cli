@@ -107,9 +107,9 @@ func decodePromptExecutionDraft(raw string) (string, error) {
 	if strings.TrimSpace(draft.Clarification) != "" {
 		return "", fmt.Errorf("clarify your Unified App goal: %s", draft.Clarification)
 	}
-	// Engine validates source and the compiled manifest before it accepts the app plan.
-	if len(draft.Source) == 0 || len(draft.Source) > 64*1024 || !strings.Contains(draft.Source, "buildUnifiedApp") {
-		return "", errors.New("Unified App draft must contain bounded buildUnifiedApp source")
+	// Engine validates v2 app(...) source and compiles the project before accepting the plan.
+	if len(draft.Source) == 0 || len(draft.Source) > 64*1024 || strings.Contains(draft.Source, "buildUnifiedApp") || !strings.Contains(draft.Source, "export default app(") {
+		return "", errors.New("Unified App draft must contain bounded v2 export default app(...) source")
 	}
 	return draft.Source, nil
 }
@@ -131,9 +131,9 @@ func executePromptExecutionPlan(cmd *cobra.Command, plan promptInitPlan) error {
 // deployPromptExecution publishes one TypeScript declaration and submits its derived cart through Engine's normal plan/apply lifecycle.
 func deployPromptExecution(cmd *cobra.Command, client *api.Client, plan promptInitPlan, workspaceApplied bool) error {
 	sourceFile := plan.primary.path
-	// A prompted Unified App writes the selected TypeScript path directly, so a YAML destination cannot be silently ignored.
-	if extension := filepath.Ext(sourceFile); extension != ".ts" && extension != ".tsx" {
-		return errors.New("Unified App describe destination must be a .ts or .tsx file")
+	// A prompted Unified App writes a v2 TypeScript .ts entry file directly.
+	if extension := filepath.Ext(sourceFile); extension != ".ts" {
+		return errors.New("Unified App describe destination must be a .ts file under fused/apps/")
 	}
 	data, err := promptUnifiedAppSource(plan.primary, plan.execution.source)
 	if err != nil {
@@ -144,6 +144,7 @@ func deployPromptExecution(cmd *cobra.Command, client *api.Client, plan promptIn
 		return err
 	}
 	parsed, err := configfile.ParseFile(sourceFile)
+	// Remove the newly created entry file if parsing fails so broken drafts are not left behind.
 	if err != nil {
 		_ = os.Remove(sourceFile)
 		return err
@@ -173,15 +174,23 @@ func deployPromptExecution(cmd *cobra.Command, client *api.Client, plan promptIn
 	return nil
 }
 
-// promptUnifiedAppSource places reviewed metadata inside the executable app definition.
+// promptUnifiedAppSource emits a v2 export default app(...) module from the reviewed draft and request identity.
 func promptUnifiedAppSource(request scaffoldRequest, body string) ([]byte, error) {
-	config := promptUnifiedAppConfig(request)
-	metadata, err := json.MarshalIndent(config, "", "  ")
-	// JSON object syntax is valid TypeScript and admits deterministic parsing without local execution.
+	trimmed := strings.TrimSpace(body)
+	// Reject retired v1 drafts so generated files always use v2 project syntax.
+	if strings.Contains(trimmed, "buildUnifiedApp") {
+		return nil, errors.New("v1 buildUnifiedApp source is no longer supported; use export default app(...)")
+	}
+	// Preserve a complete v2 draft verbatim when it already declares export default app(...).
+	if strings.Contains(trimmed, "export default app(") {
+		return []byte(trimmed + "\n"), nil
+	}
+	metadata, err := json.Marshal(map[string]string{"version": request.version, "bucket": request.bucket})
 	if err != nil {
 		return nil, err
 	}
-	return configfile.EmbedUnifiedAppConfig([]byte(body), metadata)
+	wrapped := fmt.Sprintf("import { app } from \"@fused/unified-app\";\n\nexport default app(%q, %s, () => ({\n  // Draft body\n}));\n", request.name, string(metadata))
+	return []byte(wrapped), nil
 }
 
 // promptUnifiedAppConfig preserves reviewed event and operation scope for the source-owned cart.

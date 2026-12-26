@@ -47,14 +47,6 @@ type preparedWorkspaceSyncWrite struct {
 	profileCount int
 }
 
-// workspaceSyncFileBackup retains exact pre-sync bytes so a failed later write can restore the local set.
-type workspaceSyncFileBackup struct {
-	path    string
-	data    []byte
-	mode    os.FileMode
-	existed bool
-}
-
 // workspaceSyncSnapshot keeps one complete Engine read reusable across every locally scoped services-file write.
 type workspaceSyncSnapshot struct {
 	Services            []api.WorkspaceService
@@ -813,20 +805,11 @@ func performWorkspaceSyncSelection(ctx context.Context, client *api.Client, conf
 
 // writeWorkspaceSyncBatch replaces every validated target and rolls back exact prior bytes after a later write failure.
 func writeWorkspaceSyncBatch(writes []preparedWorkspaceSyncWrite, configs map[string]*configfile.WorkspaceConfig) error {
-	backups := make([]workspaceSyncFileBackup, 0, len(writes))
+	backups := make([]fileBackup, 0, len(writes))
 	for _, write := range writes {
-		backup := workspaceSyncFileBackup{path: write.target.Path, mode: 0o644}
-		data, err := os.ReadFile(backup.path)
-		// A missing destination is represented explicitly so rollback removes only a file created by this batch.
-		if err == nil {
-			backup.data = data
-			backup.existed = true
-			if info, statErr := os.Stat(backup.path); statErr == nil {
-				backup.mode = info.Mode().Perm()
-			} else {
-				return statErr
-			}
-		} else if !os.IsNotExist(err) {
+		// Reuse shared Lstat-checked backup capture so symlinks fail closed and missing dirs prune on rollback.
+		backup, err := captureFileBackup(write.target.Path)
+		if err != nil {
 			return err
 		}
 		backups = append(backups, backup)
@@ -834,7 +817,7 @@ func writeWorkspaceSyncBatch(writes []preparedWorkspaceSyncWrite, configs map[st
 	for index, write := range writes {
 		// Every target is replaced only after the complete multi-file selection and backup set are valid.
 		if err := writeWorkspaceConfig(write.target.Path, configs[write.target.Path]); err != nil {
-			rollbackErr := rollbackWorkspaceSyncFiles(backups[:index+1])
+			rollbackErr := rollbackFileBackups(backups[:index+1])
 			// Preserve both the triggering failure and any restoration failure for manual recovery.
 			if rollbackErr != nil {
 				return fmt.Errorf("workspace sync write failed: %w; rollback failed: %v", err, rollbackErr)
@@ -843,30 +826,6 @@ func writeWorkspaceSyncBatch(writes []preparedWorkspaceSyncWrite, configs map[st
 		}
 	}
 	return nil
-}
-
-// rollbackWorkspaceSyncFiles restores successfully written targets in reverse order to their exact prior state.
-func rollbackWorkspaceSyncFiles(backups []workspaceSyncFileBackup) error {
-	var firstErr error
-	for index := len(backups) - 1; index >= 0; index-- {
-		backup := backups[index]
-		var err error
-		// Existing files regain their exact bytes and mode; newly created files are removed to restore absence.
-		if backup.existed {
-			err = atomicWriteFile(backup.path, backup.data, backup.mode, nil)
-		} else {
-			err = os.Remove(backup.path)
-			// An already absent generated target satisfies the rollback invariant.
-			if os.IsNotExist(err) {
-				err = nil
-			}
-		}
-		// Continue restoring every earlier target while retaining the first diagnostic.
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
 }
 
 // workspaceSyncTargets maps command scope to local destinations without sending those paths to the Engine.

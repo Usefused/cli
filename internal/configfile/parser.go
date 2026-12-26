@@ -39,42 +39,129 @@ func loadSingleConfig(path string) (*Run, error) {
 	return &Run{Configs: []*ParsedConfig{parsed}}, nil
 }
 
-// loadFusedDirectory collects the supported local declarations into one planning run.
+// loadFusedDirectory collects the supported local YAML and v2 TypeScript declarations into one planning run.
 func loadFusedDirectory() (*Run, error) {
 	fusedDir := ".fused"
-	if err := ensureFusedDirectory(fusedDir); err != nil {
-		return nil, err
+	hasDotFused, err := directoryExists(fusedDir)
+	// Surface unreadable .fused metadata instead of masking it as absence.
+	if err != nil {
+		return nil, fmt.Errorf("failed to access .fused directory: %w", err)
+	}
+	hasCodeDir, err := directoryExists("fused")
+	// Surface unreadable fused/ metadata instead of skipping v2 projects silently.
+	if err != nil {
+		return nil, fmt.Errorf("failed to access fused directory: %w", err)
+	}
+	// Preserve the established diagnostic when neither config root exists.
+	if !hasDotFused && !hasCodeDir {
+		return nil, fmt.Errorf("no .fused directory found")
 	}
 	run := &Run{}
-	if err := appendWorkspaceConfig(run, fusedDir); err != nil {
-		return nil, err
+	// Continue loading YAML declarations from .fused/ for workspace, sdk, mcp, and webhook kinds.
+	if hasDotFused {
+		if err := appendWorkspaceConfig(run, fusedDir); err != nil {
+			return nil, err
+		}
+		if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "sdks"), KindSDK); err != nil {
+			return nil, err
+		}
+		// Reject retired v1 Unified App declarations explicitly instead of planning them silently.
+		if err := rejectLegacyUnifiedAppDir(filepath.Join(fusedDir, "unified_app")); err != nil {
+			return nil, err
+		}
+		if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "mcps"), KindMCP); err != nil {
+			return nil, err
+		}
+		if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "webhooks"), KindWebhook); err != nil {
+			return nil, err
+		}
 	}
-	if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "sdks"), KindSDK); err != nil {
-		return nil, err
-	}
-	// Unified App declarations retain their own family identity and directory.
-	if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "unified_app"), KindUnifiedApp); err != nil {
-		return nil, err
-	}
-	if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "mcps"), KindMCP); err != nil {
-		return nil, err
-	}
-	if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "webhooks"), KindWebhook); err != nil {
-		return nil, err
+	// Discover v2 app roots under fused/apps/*.ts while keeping helper modules out of standalone deployments.
+	if hasCodeDir {
+		if err := appendProjectAppConfigs(run, "."); err != nil {
+			return nil, err
+		}
 	}
 	return run, rejectDuplicateConfigIdentities(run.Configs)
 }
 
-func ensureFusedDirectory(fusedDir string) error {
-	info, err := os.Stat(fusedDir)
+// directoryExists reports whether path exists as a directory and fails if it exists as another file type.
+func directoryExists(path string) (bool, error) {
+	info, err := os.Stat(path)
+	// Definite absence lets callers distinguish optional directories from access errors.
 	if os.IsNotExist(err) {
-		return fmt.Errorf("no .fused directory found")
+		return false, nil
 	}
+	// Non-absence stat errors cannot be ignored safely.
 	if err != nil {
-		return fmt.Errorf("failed to access .fused directory: %w", err)
+		return false, err
 	}
+	// A regular file occupying a config root directory is a layout error.
 	if !info.IsDir() {
-		return fmt.Errorf(".fused must be a directory")
+		return false, fmt.Errorf("%s must be a directory", path)
+	}
+	return true, nil
+}
+
+// rejectLegacyUnifiedAppDir stops planning when retired .fused/unified_app files remain on disk.
+func rejectLegacyUnifiedAppDir(dir string) error {
+	exists, err := directoryExists(dir)
+	// Missing legacy directory is the expected v2 state.
+	if err != nil || !exists {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	// Surface unreadable directories instead of assuming they are empty.
+	if err != nil {
+		return fmt.Errorf("failed to read %s: %w", dir, err)
+	}
+	for _, entry := range entries {
+		// Ignore directories and hidden state markers; flag any legacy config or source file.
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		return fmt.Errorf("v1 .fused/unified_app/%s is no longer supported; move your app to fused/apps/<name>.ts using export default app(...)", entry.Name())
+	}
+	return nil
+}
+
+// appendProjectAppConfigs loads v2 app roots from fused/apps/*.ts into the shared planning run.
+func appendProjectAppConfigs(run *Run, rootDir string) error {
+	projects, err := DiscoverProjectEntries(rootDir)
+	// Surface any graph, symlink, cycle, or v1 syntax error before planning begins.
+	if err != nil {
+		return err
+	}
+	for i := range projects {
+		proj := projects[i]
+		// Only app roots become standalone app deployments; service roots are published/synced separately.
+		if proj.Meta.Kind != ProjectRootApp {
+			continue
+		}
+		meta := proj.Meta
+		env := proj.Envelope
+		run.Configs = append(run.Configs, &ParsedConfig{
+			Kind:        KindUnifiedApp,
+			Path:        env.EntryPath,
+			ConfigKey:   projectConfigKey(meta, env.EntryPath),
+			SourceHash:  env.SourceHash,
+			Project:     &env,
+			ProjectMeta: &meta,
+		})
+	}
+	return nil
+}
+
+// ensureFusedDirectory validates that a .fused directory path exists and is a directory.
+func ensureFusedDirectory(fusedDir string) error {
+	exists, err := directoryExists(fusedDir)
+	// Propagate file-type or permission errors directly.
+	if err != nil {
+		return err
+	}
+	// Preserve the established missing-directory error message.
+	if !exists {
+		return fmt.Errorf("no .fused directory found")
 	}
 	return nil
 }
@@ -312,13 +399,13 @@ func rejectDuplicateConfigIdentities(configs []*ParsedConfig) error {
 
 // ParseFile reads a file and parses it into the appropriate config struct based on its kind.
 func ParseFile(path string) (*ParsedConfig, error) {
+	// TypeScript entries are parsed through the non-executing v2 project reader, which also rejects v1 buildUnifiedApp syntax.
+	if isTypeScriptFile(path) {
+		return ParseProjectEntryFile(path)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file %q: %w", path, err)
-	}
-	// A source-owned app needs no sibling YAML; the static declaration is normalized into the usual Engine cart.
-	if isTypeScriptFile(path) {
-		return ParseUnifiedAppSource(data, path)
 	}
 
 	return Parse(data, path)
@@ -342,9 +429,9 @@ func Parse(data []byte, sourcePath string) (*ParsedConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Unified App metadata must live beside its executable source in one TypeScript file.
+	// Unified App YAML is retired; direct users to v2 multi-file TypeScript projects.
 	if kind == KindUnifiedApp {
-		return nil, fmt.Errorf("Unified App YAML is no longer supported; move its metadata into buildUnifiedApp({ config: { ... } }) in a .ts or .tsx file")
+		return nil, fmt.Errorf("Unified App YAML is no longer supported; define your app in fused/apps/<name>.ts using export default app(...)")
 	}
 
 	hash := sha256.Sum256(data)
@@ -616,7 +703,7 @@ func validateExecutionCodeSource(cfg *AppConfig) error {
 		return fmt.Errorf("Unified App config must not set bundle_digest")
 	}
 	// Inline source is required and bounded before any plan request allocates compiler resources.
-	if strings.TrimSpace(cfg.Source) == "" || len(cfg.Source) > maxUnifiedAppSourceBytes {
+	if strings.TrimSpace(cfg.Source) == "" || len(cfg.Source) > MaxProjectTotalBytes {
 		return fmt.Errorf("execution source must be nonempty and at most 256 KiB")
 	}
 	return nil

@@ -111,3 +111,42 @@ func TestAtomicCreateFileValidatesBeforePublishing(t *testing.T) {
 		t.Fatalf("invalid target should not exist, got %v", statErr)
 	}
 }
+
+// TestRollbackFileBackupsRemovesCreatedDirsGloballyDeepestFirst verifies shallower parents referenced
+// by later backups are only evaluated after deeper subdirectories from earlier backups are removed.
+func TestRollbackFileBackupsRemovesCreatedDirsGloballyDeepestFirst(t *testing.T) {
+	root := t.TempDir()
+	deepFile := filepath.Join(root, "fused", "generated", "apps", "ledger.d.ts")
+	shallowFile := filepath.Join(root, "fused", "generated", "index.d.ts")
+
+	// Capture backups before creating directories so deepBackup records apps+generated+fused and shallowBackup records generated+fused.
+	deepBackup, err := captureFileBackup(deepFile)
+	if err != nil {
+		t.Fatalf("capture deep backup: %v", err)
+	}
+	shallowBackup, err := captureFileBackup(shallowFile)
+	if err != nil {
+		t.Fatalf("capture shallow backup: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(deepFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deepFile, []byte("export interface Ledger {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shallowFile, []byte("export * from \"./apps/ledger\";\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass deepBackup before shallowBackup so naive reverse-order pruning would visit fused/generated before fused/generated/apps.
+	if err := rollbackFileBackups([]fileBackup{deepBackup, shallowBackup}); err != nil {
+		t.Fatalf("rollbackFileBackups failed: %v", err)
+	}
+	// All three created directories must be gone once the deepest child is removed first.
+	for _, rel := range []string{filepath.Join("fused", "generated", "apps"), filepath.Join("fused", "generated"), "fused"} {
+		target := filepath.Join(root, rel)
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Errorf("expected directory %s to be removed after rollback, got %v", target, statErr)
+		}
+	}
+}

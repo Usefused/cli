@@ -69,9 +69,9 @@ func TestSharedAppPlanRoutesByConfig(t *testing.T) {
 		t.Run(test.kind+test.extra, func(t *testing.T) {
 			dir := t.TempDir()
 			path := ""
-			// Unified Apps are authored as TypeScript while the other app kinds retain YAML.
+			// Unified Apps are authored as v2 TypeScript projects while the other app kinds retain YAML.
 			if test.kind == "unified_app" {
-				path = writeSprintConfig(t, dir, "app.ts", "export default buildUnifiedApp({ config: {\"name\":\"tools\",\"version\":\"1.0.0\",\"bucket\":\"default\",\"services\":{\"crm\":{\"version\":\"v1\",\"operations\":[\"createCustomer\"]}}} });\n")
+				path = writeSprintConfig(t, dir, "fused/apps/tools.ts", "import { app } from \"@fused/unified-app\";\nexport default app(\"tools\", { version: \"1.0.0\", bucket: \"default\" }, () => ({}));\n")
 			} else {
 				path = writeSprintConfig(t, dir, "app.yaml", fmt.Sprintf("apiVersion: fused/v1\nkind: %s\nname: tools\nversion: 1.0.0\nbucket: default\n%s\nservices:\n  crm:\n    version: v1\n    operations: [createCustomer]\n", test.kind, test.extra))
 			}

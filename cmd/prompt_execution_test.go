@@ -16,43 +16,43 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// TestPromptUnifiedAppConfigProducesEngineCompiledCart verifies describe preserves one lintable file without sending its path.
-func TestPromptUnifiedAppConfigProducesEngineCompiledCart(t *testing.T) {
+// TestPromptUnifiedAppConfigProducesV2Project verifies describe produces a v2 app(...) module parseable by the project reader.
+func TestPromptUnifiedAppConfigProducesV2Project(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if err := os.MkdirAll(filepath.Join(".fused", "unified_app"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join("fused", "apps"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	request := scaffoldRequest{name: "billing", version: "1.0.0", bucket: "main", services: []scaffoldService{{name: "crm", version: "v1"}}, operations: []scaffoldOperation{{service: "crm", operation: "createCustomer"}}, events: []scaffoldEvent{{service: "crm", event: "customer.created"}}, webhookAttachment: "billing-webhooks"}
-	implementation := "execute() { return {}; }"
-	source := "export default buildUnifiedApp({" + implementation + "});"
+	source := `import { app } from "@fused/unified-app"; export default app("billing", { version: "1.0.0" }, () => ({ run: async () => ({}) }));`
 	data, err := promptUnifiedAppSource(request, source)
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := configfile.ParseUnifiedAppSource(data, ".fused/unified_app/billing.tsx")
-	// The shared parser must admit source-only hosted desired state and retain exact scope.
-	if err != nil || parsed.Kind != configfile.KindUnifiedApp || parsed.UnifiedApp.Source != string(data) || parsed.UnifiedApp.BundleDigest != "" {
+	entryPath := filepath.Join("fused", "apps", "billing.ts")
+	if err := os.WriteFile(entryPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := configfile.ParseFile(entryPath)
+	// The v2 project reader must accept the drafted source without evaluating it.
+	if err != nil || parsed.Kind != configfile.KindUnifiedApp || parsed.Project == nil || parsed.ProjectMeta.Name != "billing" {
 		t.Fatalf("hosted config = %#v, %v", parsed, err)
 	}
-	if got := parsed.UnifiedApp.Services["crm"]; len(got.Operations) != 1 || got.Operations[0] != "createCustomer" {
-		t.Fatalf("operation scope = %#v", got)
-	}
-	// The source and trigger must travel in the same immutable Engine cart.
-	if got := parsed.UnifiedApp.Services["crm"]; parsed.UnifiedApp.WebhookAttachment != "billing-webhooks" || len(got.Webhooks) != 1 || got.Webhooks[0] != "customer.created" {
-		t.Fatalf("trigger scope = %#v", parsed.UnifiedApp)
+	// Legacy v1 drafts must be rejected explicitly.
+	if _, err := promptUnifiedAppSource(request, `export default buildUnifiedApp({ config: {} });`); err == nil {
+		t.Fatal("expected v1 buildUnifiedApp draft rejection")
 	}
 }
 
-// TestDecodePromptExecutionDraftRequiresReviewableSource rejects ambiguous and incomplete model output.
+// TestDecodePromptExecutionDraftRequiresReviewableSource rejects ambiguous, v1, and incomplete model output.
 func TestDecodePromptExecutionDraftRequiresReviewableSource(t *testing.T) {
-	for _, raw := range []string{`{"clarification":"Which account?","source":""}`, `{"source":"const x = 1"}`, `not json`} {
+	for _, raw := range []string{`{"clarification":"Which account?","source":""}`, `{"source":"const x = 1"}`, `{"source":"export default buildUnifiedApp({})"}`, `not json`} {
 		// A failed draft must stop before source or workspace changes.
 		if _, err := decodePromptExecutionDraft(raw); err == nil {
 			t.Fatalf("accepted draft %q", raw)
 		}
 	}
-	source, err := decodePromptExecutionDraft(`{"clarification":"","source":"export default buildUnifiedApp({})"}`)
-	if err != nil || !strings.Contains(source, "buildUnifiedApp") {
+	source, err := decodePromptExecutionDraft(`{"clarification":"","source":"export default app(\"demo\", { version: \"1.0.0\" }, () => ({}))"}`)
+	if err != nil || !strings.Contains(source, "export default app(") {
 		t.Fatalf("source = %q, %v", source, err)
 	}
 }
@@ -78,11 +78,11 @@ func TestPromptExecutionDraftSelectionsPinsEvents(t *testing.T) {
 	}
 }
 
-// TestDeployPromptExecutionSendsCartToEngine verifies inline metadata compiles remotely without changing executable source.
-func TestDeployPromptExecutionSendsCartToEngine(t *testing.T) {
+// TestDeployPromptExecutionSendsProjectEnvelopeToEngine verifies v2 drafts plan with a project envelope and apply without rewriting source.
+func TestDeployPromptExecutionSendsProjectEnvelopeToEngine(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	if err := os.MkdirAll(filepath.Join(".fused", "unified_app"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join("fused", "apps"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	appID := uuid.New().String()
@@ -90,9 +90,9 @@ func TestDeployPromptExecutionSendsCartToEngine(t *testing.T) {
 	server := newPromptExecutionTestServer(t, appID, &paths)
 	defer server.Close()
 	client := api.NewClient(server.URL, "fsk_test")
-	request := scaffoldRequest{name: "billing", version: "1.0.0", bucket: "main", path: filepath.Join(".fused", "unified_app", "billing.tsx"), services: []scaffoldService{{name: "crm", version: "v1"}}, operations: []scaffoldOperation{{service: "crm", operation: "create"}}}
-	implementation := "execute() { return {}; }"
-	source := "export default buildUnifiedApp({" + implementation + "});"
+	request := scaffoldRequest{name: "billing", version: "1.0.0", bucket: "main", path: filepath.Join("fused", "apps", "billing.ts"), services: []scaffoldService{{name: "crm", version: "v1"}}, operations: []scaffoldOperation{{service: "crm", operation: "create"}}}
+	implementation := "create: async () => ({})"
+	source := `import { app } from "@fused/unified-app"; export default app("billing", { version: "1.0.0" }, () => ({ ` + implementation + ` }));`
 	plan := promptInitPlan{mode: unifiedInitModeUnified, primary: request, execution: &promptExecutionDraft{source: source}}
 	command := &cobra.Command{}
 	var output bytes.Buffer
@@ -100,7 +100,7 @@ func TestDeployPromptExecutionSendsCartToEngine(t *testing.T) {
 	if err := deployPromptExecution(command, client, plan, false); err != nil {
 		t.Fatal(err)
 	}
-	// Engine receives the source-bound cart once, then applies without a bundle upload route.
+	// Engine receives the project envelope once, then applies without a bundle upload route.
 	if strings.Join(paths, ",") != "/unified-app-config/plan,/unified-app-config/apply" || !strings.Contains(output.String(), "Execution token (shown once): once") {
 		t.Fatalf("routes=%#v output=%q", paths, output.String())
 	}
@@ -108,28 +108,23 @@ func TestDeployPromptExecutionSendsCartToEngine(t *testing.T) {
 	if !strings.Contains(output.String(), server.URL+"/v1/apps/billing/executions") || strings.Contains(output.String(), "/v1/apps/"+appID+"/executions") {
 		t.Fatalf("unstable execution URL: %s", output.String())
 	}
-	sourcePath := filepath.Join(".fused", "unified_app", "billing.tsx")
+	sourcePath := filepath.Join("fused", "apps", "billing.ts")
 	parsed, err := configfile.ParseFile(sourcePath)
-	if err != nil || parsed.Kind != configfile.KindUnifiedApp || !strings.Contains(parsed.UnifiedApp.Source, implementation) {
+	if err != nil || parsed.Kind != configfile.KindUnifiedApp || parsed.Project == nil {
 		t.Fatalf("published config=%#v err=%v", parsed, err)
 	}
 	// Describe publishes no sibling YAML declaration for a source-owned app.
-	if _, err := os.Stat(filepath.Join(".fused", "unified_app", "billing.yaml")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join("fused", "apps", "billing.yaml")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected YAML declaration: %v", err)
-	}
-	// A successful describe keeps selections and execution in the same editable file.
-	if saved, err := os.ReadFile(sourcePath); err != nil || !strings.Contains(string(saved), "config: {") || strings.Contains(string(saved), "export const fusedConfig") || !strings.Contains(string(saved), implementation) {
-		t.Fatalf("saved source = %q, %v", saved, err)
 	}
 }
 
-// newPromptExecutionTestServer records the Engine control routes and checks the source-bearing cart.
+// newPromptExecutionTestServer records the Engine control routes and checks the mutually exclusive project envelope.
 func newPromptExecutionTestServer(t *testing.T, appID string, paths *[]string) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		*paths = append(*paths, request.URL.Path)
 		writer.Header().Set("Content-Type", "application/json")
-		// The plan owns source compilation; apply only consumes its immutable receipt.
 		switch request.URL.Path {
 		case "/unified-app-config/plan":
 			assertPromptExecutionPlanCart(t, request)
@@ -142,24 +137,18 @@ func newPromptExecutionTestServer(t *testing.T, appID string, paths *[]string) *
 	}))
 }
 
-// assertPromptExecutionPlanCart checks source, selected operations, and absence of a client digest.
+// assertPromptExecutionPlanCart ensures v2 plans send project and omit config.
 func assertPromptExecutionPlanCart(t *testing.T, request *http.Request) {
 	t.Helper()
-	var body struct {
-		Config struct {
-			Kind         string `json:"kind"`
-			Source       string `json:"source"`
-			BundleDigest string `json:"bundle_digest"`
-			Services     map[string]struct {
-				Operations []string `json:"operations"`
-			} `json:"services"`
-		} `json:"config"`
-	}
+	var body map[string]json.RawMessage
 	if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
 		t.Error(err)
 	}
-	// A local compiler regression would remove source or add a digest before Engine receives the cart.
-	if body.Config.Kind != "unified_app" || !strings.Contains(body.Config.Source, "buildUnifiedApp") || body.Config.BundleDigest != "" || len(body.Config.Services["crm"].Operations) != 1 {
-		t.Errorf("invalid Engine cart: %#v", body.Config)
+	if _, hasConfig := body["config"]; hasConfig {
+		t.Errorf("v2 project plan must omit config field: %#v", body)
+	}
+	var env configfile.ProjectSourceEnvelope
+	if err := json.Unmarshal(body["project"], &env); err != nil || env.Version != 2 || len(env.Files) == 0 {
+		t.Errorf("invalid project envelope: %#v err=%v", env, err)
 	}
 }

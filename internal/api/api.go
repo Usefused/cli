@@ -2027,12 +2027,27 @@ func (c *Client) DownloadSDK(appID string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
+// PlanDenial records exact denial attribution returned when a v2 project plan fails authorization.
+type PlanDenial struct {
+	Operation    string `json:"operation,omitempty"`
+	Entry        string `json:"entry,omitempty"`
+	Principal    string `json:"principal,omitempty"`
+	Team         string `json:"team,omitempty"`
+	Service      string `json:"service,omitempty"`
+	Reason       string `json:"reason"`
+	MissingGrant string `json:"missing_grant,omitempty"`
+}
+
 type SDKConfigPlanResponse struct {
 	PlanID              string                  `json:"plan_id"`
 	OwnerType           string                  `json:"owner_type"`
 	ConfigKey           string                  `json:"config_key"`
 	SourceHash          string                  `json:"source_hash"`
 	Summary             map[string]any          `json:"summary"`
+	// Diff carries Engine's structured v2 review diff returned separately from summary counts.
+	Diff                map[string]any          `json:"diff,omitempty"`
+	Denied              bool                    `json:"denied,omitempty"`
+	Denials             []PlanDenial            `json:"denials,omitempty"`
 	Notifications       NotificationInbox       `json:"notifications"`
 	CredentialReadiness *CredentialReadiness    `json:"credential_readiness,omitempty"`
 	RequiredPermissions []PermissionRequirement `json:"required_permissions"`
@@ -2131,7 +2146,10 @@ type DesiredConfigPlanIntent struct {
 	SourceHash    string
 	ConfigKey     string
 	OwnerTeamSlug string
+	// Bucket forwards the optional v2 project bucket hint; omitted on legacy config requests.
+	Bucket        string
 	Config        json.RawMessage
+	Project       json.RawMessage
 }
 
 // PlanSDKConfig sends SDK/API desired state through the shared app plan client
@@ -2164,10 +2182,25 @@ func (c *Client) PlanWebhookConfig(intent DesiredConfigPlanIntent) (*SDKConfigPl
 // planDesiredConfig keeps SDK and MCP command behavior identical while the
 // Engine routes each kind to its distinct executor.
 func (c *Client) planDesiredConfig(kind string, intent DesiredConfigPlanIntent) (*SDKConfigPlanResponse, error) {
+	hasConfig := len(bytes.TrimSpace(intent.Config)) > 0
+	hasProject := len(bytes.TrimSpace(intent.Project)) > 0
+	// A plan request must never send competing config and project authorities simultaneously.
+	if hasConfig && hasProject {
+		return nil, errors.New("plan request cannot include both config and project envelopes")
+	}
 	reqBody := map[string]any{
 		"source_hash": intent.SourceHash,
 		"config_key":  intent.ConfigKey,
-		"config":      intent.Config,
+	}
+	// Mutually exclusive wire field: v2 projects send project and omit config.
+	if hasProject {
+		reqBody["project"] = intent.Project
+		// UnifiedAppPlanRequest accepts a top-level bucket hint; legacy SDKConfigPlanRequest rejects unknown fields.
+		if bucket := strings.TrimSpace(intent.Bucket); bucket != "" {
+			reqBody["bucket"] = bucket
+		}
+	} else {
+		reqBody["config"] = intent.Config
 	}
 	// Omission makes the authenticated subject the owner. A team is only
 	// selected explicitly, by stable slug, and apply never accepts an override.
@@ -2201,6 +2234,10 @@ func (c *Client) planDesiredConfig(kind string, intent DesiredConfigPlanIntent) 
 		if kind == "sdk" {
 			failureResource = "app"
 		}
+		// Surface an explicit upgrade error when older Engines reject the v2 project envelope.
+		if hasProject && isUnsupportedProjectPlanResponse(resp.StatusCode, respBody) {
+			return nil, fmt.Errorf("this Fused server does not support v2 project plans (POST /%s-config/plan with project envelope); upgrade Fused Engine to plan fused/apps/*.ts projects (HTTP %d): %w", failureResource, resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
+		}
 		return nil, fmt.Errorf("plan %s config failed (HTTP %d): %w", failureResource, resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
 	}
 
@@ -2209,6 +2246,25 @@ func (c *Client) planDesiredConfig(kind string, intent DesiredConfigPlanIntent) 
 		return nil, err
 	}
 	return &out, nil
+}
+
+// isUnsupportedProjectPlanResponse detects older Engines that lack project-envelope handling on unified-app-config/plan.
+func isUnsupportedProjectPlanResponse(status int, body []byte) bool {
+	// Missing/unimplemented routes unambiguously indicate an older server binary.
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
+		return true
+	}
+	// Only inspect structured validation responses for legacy missing-config or unknown-project diagnostics.
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	return strings.Contains(lower, "project_plan_unsupported") ||
+		strings.Contains(lower, "unknown field \"project\"") ||
+		strings.Contains(lower, "unknown field 'project'") ||
+		strings.Contains(lower, "config is required") ||
+		strings.Contains(lower, "missing config") ||
+		strings.Contains(lower, "unsupported project")
 }
 
 // WorkspaceRemovalTarget carries explicit destructive scope into workspace plan review.
