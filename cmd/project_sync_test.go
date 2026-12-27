@@ -315,6 +315,29 @@ func TestProjectPlanReviewDiffAndDenialWritesNoReceipt(t *testing.T) {
 		}
 	}
 
+	// Engine planEntryAccess rows must render as "+ entry → ops" arrows instead of raw JSON blobs.
+	var accessBuf bytes.Buffer
+	if err := printPlanSummary(&accessBuf, map[string]any{
+		"internal_access": []any{
+			map[string]any{"entry_id": "refundInvoice", "change": "added", "added_ops": []any{"op_billing_createRefund", "op_billing_getInvoice"}},
+			map[string]any{"entry_id": "sync", "change": "changed", "added_ops": []any{"op_a"}, "removed_apps": []any{"dir.lookup"}},
+			map[string]any{"entry_id": "legacy", "change": "removed"},
+		},
+		"hidden_from_direct_callers": []any{"op_billing_createRefund"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		"+ refundInvoice → op_billing_createRefund, op_billing_getInvoice",
+		"~ sync → +op_a, -app:dir.lookup",
+		"- legacy\n",
+		"    - op_billing_createRefund\n",
+	} {
+		if !strings.Contains(accessBuf.String(), line) {
+			t.Fatalf("missing %q in rendered internal access:\n%s", line, accessBuf.String())
+		}
+	}
+
 	// Denied project plan must emit exact attribution in both human and --json modes and write ZERO receipt file.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1074,6 +1097,81 @@ func TestCompileServiceSourceAuthAllSixSchemesAndForms(t *testing.T) {
 	})
 	if err != nil || oidcScoped == nil || len(oidcScoped.SecurityRequirements[0].Schemes[0].Scopes) != 2 {
 		t.Fatalf("expected OIDC scopes to succeed, got (%#v, %v)", oidcScoped, err)
+	}
+}
+
+// TestSyncAttachesMultiSurfaceServiceSourceOntoPrimaryVersion verifies a multi-surface defineServiceSource
+// (OpenAPI + A2A Agent Card) imports the OpenAPI contract first, then attaches the Agent Card onto the exact
+// version Registry reported, carrying auth/header overlays only on the primary import.
+func TestSyncAttachesMultiSurfaceServiceSourceOntoPrimaryVersion(t *testing.T) {
+	dir := t.TempDir()
+	writeSprintConfig(t, dir, "fused/specs/billing.yaml", "openapi: 3.1.0\ninfo: { title: Billing, version: 1.0.0 }\npaths: {}\n")
+	writeSprintConfig(t, dir, "fused/specs/billing-agent.json", `{"name":"Billing Agent","skills":[]}`)
+	writeSprintConfig(t, dir, "fused/services/billing.ts", `
+import { defineServiceSource, service } from "@fused/services";
+export const billing = defineServiceSource("acme-billing", {
+  from: { a2a: "../specs/billing-agent.json", openapi: "../specs/billing.yaml" },
+  headers: { "X-Api-Version": "2026-01" },
+});
+export default service("billing-managed", { version: "1.0.0" }, () => ({}));
+`)
+	var planned []api.SpecImportPlanRequest
+	targetVersion := "1.0.0"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Only Registry import plan/apply endpoints participate in defineServiceSource submission.
+		switch r.URL.Path {
+		case "/integrations/import/plan":
+			var req api.SpecImportPlanRequest
+			// Malformed wire payloads must fail the test immediately.
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			planned = append(planned, req)
+			_ = json.NewEncoder(w).Encode(map[string]any{"plan_id": "11111111-1111-4111-8111-111111111111", "review_hash": "rh", "action": "update_version", "target_version": targetVersion})
+		case "/integrations/import/apply":
+			// Apply responses must prove the committed outcome or the client rejects them.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id": "11111111-1111-4111-8111-111111111111", "operation_id": "11111111-1111-4111-8111-111111111111",
+				"status": "applied", "phase": "complete", "commit_state": "committed",
+				"service_id": "22222222-2222-4222-8222-222222222222", "service_version_id": "33333333-3333-4333-8333-333333333333",
+				"slug": "acme-billing", "version": "1.0.0", "revision": 1,
+			})
+		default:
+			t.Errorf("unexpected HTTP path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	report, err := runProjectSync(api.NewClient(server.URL, "test-key"), projectSyncOptions{dir: dir})
+	if err != nil {
+		t.Fatalf("runProjectSync() failed: %v", err)
+	}
+	// One declaration is reported once even though it produced two Registry imports.
+	if !reflect.DeepEqual(report.ImportsApplied, []string{"acme-billing"}) || len(planned) != 2 {
+		t.Fatalf("ImportsApplied=%v planned=%d, want one source and two imports", report.ImportsApplied, len(planned))
+	}
+	primary, attached := planned[0], planned[1]
+	// The OpenAPI primary goes first, carries the header overlay, and targets no explicit version.
+	if primary.SourceFormat != "openapi" || primary.TargetType != "" || primary.DestinationVersion != "" || primary.OverlayContent == nil {
+		t.Fatalf("unexpected primary import: %+v", primary)
+	}
+	// The Agent Card attaches onto the reported version under the same service identity without an overlay.
+	if attached.SourceFormat != "a2a_agent_card" || attached.TargetType != "agent" || attached.DestinationVersion != "1.0.0" ||
+		attached.Slug != primary.Slug || attached.Name != "acme-billing" || attached.OverlayContent != nil || !strings.Contains(attached.SourceContent, "Billing Agent") {
+		t.Fatalf("unexpected attachment import: %+v", attached)
+	}
+
+	// Without a reported primary version, attachment must fail closed rather than guess a destination.
+	targetVersion = ""
+	planned = nil
+	if _, err := runProjectSync(api.NewClient(server.URL, "test-key"), projectSyncOptions{dir: dir}); err == nil || !strings.Contains(err.Error(), "did not report the primary contract version") {
+		t.Fatalf("expected missing target_version error, got %v (planned=%d)", err, len(planned))
+	}
+	// The attachment plan must never be sent when the anchor version is unknown.
+	if len(planned) != 1 {
+		t.Fatalf("planned %d imports without a primary version, want 1", len(planned))
 	}
 }
 

@@ -882,12 +882,55 @@ func formatCompactReviewItem(item interface{}) string {
 	if s, ok := item.(string); ok {
 		return s
 	}
+	// Engine internal_access rows read better as "+ entry → ops" arrows matching the documented review layout.
+	if row, ok := item.(map[string]interface{}); ok {
+		if rendered, ok := formatEntryAccessReviewItem(row); ok {
+			return rendered
+		}
+	}
 	data, err := json.Marshal(item)
 	// Fall back to Go formatting if an unexpected value cannot be marshaled.
 	if err != nil {
 		return fmt.Sprintf("%v", item)
 	}
 	return string(data)
+}
+
+// formatEntryAccessReviewItem renders one Engine planEntryAccess row (entry_id + change with added/removed
+// operation and app-export lists) as a compact arrow line; ok=false leaves other shapes to JSON rendering.
+func formatEntryAccessReviewItem(row map[string]interface{}) (string, bool) {
+	entryID, hasEntry := row["entry_id"].(string)
+	change, hasChange := row["change"].(string)
+	// Only rows carrying both identity and change kind are entry-access rows; anything else stays JSON.
+	if !hasEntry || !hasChange || entryID == "" {
+		return "", false
+	}
+	prefix := map[string]string{"added": "+", "removed": "-", "changed": "~"}[change]
+	// Unknown change kinds keep their literal name so new Engine values are never silently mislabeled.
+	if prefix == "" {
+		prefix = change
+	}
+	var targets []string
+	for _, spec := range []struct {
+		key  string
+		sign string
+		kind string
+	}{{"added_ops", "+", ""}, {"removed_ops", "-", ""}, {"added_apps", "+", "app:"}, {"removed_apps", "-", "app:"}} {
+		values, _ := row[spec.key].([]interface{})
+		for _, value := range values {
+			name := fmt.Sprintf("%s%v", spec.kind, value)
+			// Only changed rows mix additions and removals, so per-target signs are needed only there.
+			if change == "changed" {
+				name = spec.sign + name
+			}
+			targets = append(targets, name)
+		}
+	}
+	// Entries without provider or app access (pure functions, removed entries) render as the bare entry.
+	if len(targets) == 0 {
+		return fmt.Sprintf("%s %s", prefix, entryID), true
+	}
+	return fmt.Sprintf("%s %s → %s", prefix, entryID, strings.Join(targets, ", ")), true
 }
 
 // printPlanDenials prints exact denial attribution for each rejected operation/grant.

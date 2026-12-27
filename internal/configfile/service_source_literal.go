@@ -49,6 +49,19 @@ var supportedServiceSourceKinds = map[string]bool{
 	"asyncapi":        true,
 }
 
+// attachableServiceSourceKinds mirrors ATTACHABLE_SERVICE_SOURCE_KINDS in execution/src/services.ts: surfaces Registry
+// can attach onto an existing endpoint contract version (import target agent/mcp + destination_version).
+var attachableServiceSourceKinds = map[string]bool{
+	"a2a": true,
+	"mcp": true,
+}
+
+// ServiceSourceSurface is one protocol + location pair attached onto a defineServiceSource primary contract.
+type ServiceSourceSurface struct {
+	Kind     string `json:"kind"`
+	Location string `json:"location"`
+}
+
 // protectedAndSmugglingHeaders mirrors AUTH_SMUGGLING_HEADERS in execution/src/auth_headers.ts.
 var protectedAndSmugglingHeaders = map[string]bool{
 	"authorization":       true,
@@ -164,6 +177,19 @@ func ValidateServiceSourceDecl(decl ProjectServiceSourceDecl) error {
 	if strings.TrimSpace(decl.Location) == "" {
 		return errors.New("defineServiceSource requires a non-empty from location")
 	}
+	// Attachments need an endpoint-bearing primary version and must each be an attachable protocol with a location.
+	if len(decl.Attach) > 0 {
+		// An a2a/mcp primary has no endpoint-bearing version for other surfaces to attach onto.
+		if attachableServiceSourceKinds[decl.FromKind] {
+			return errors.New(multiSurfacePrimaryError)
+		}
+		for _, surface := range decl.Attach {
+			// Directly constructed declarations get the same guarantees as statically parsed ones.
+			if !attachableServiceSourceKinds[surface.Kind] || strings.TrimSpace(surface.Location) == "" {
+				return fmt.Errorf("defineServiceSource attachment %q requires an a2a or mcp protocol with a non-empty location", surface.Kind)
+			}
+		}
+	}
 	// Security requirement tuples cannot reference scheme names when auth was omitted.
 	if decl.HasSecurity && (!decl.HasAuth || strings.TrimSpace(decl.RawAuthSpec) == "") {
 		return errors.New("defineServiceSource security requires an auth declaration")
@@ -199,6 +225,13 @@ func serviceSourceFingerprint(decl ProjectServiceSourceDecl) string {
 	b.WriteString(decl.FromKind)
 	b.WriteByte(0)
 	b.WriteString(normalizeServiceSourceLocationForFingerprint(decl.SourceFile, decl.Location))
+	b.WriteByte(0)
+	// Attachments are already sorted by kind, so differing attached surfaces conflict deterministically.
+	for _, surface := range decl.Attach {
+		b.WriteString("+" + surface.Kind + ":")
+		b.WriteString(normalizeServiceSourceLocationForFingerprint(decl.SourceFile, surface.Location))
+		b.WriteByte('\n')
+	}
 	b.WriteByte(0)
 	// Serialize headers in sorted key order so map iteration cannot cause false conflicts.
 	if len(decl.Headers) > 0 {
@@ -293,15 +326,19 @@ func writeCanonicalTSValue(b *strings.Builder, v any) {
 	}
 }
 
-// NormalizeServiceSourceFrom normalizes either `{ kind, location }` or `{ openapi: "..." }` shorthand.
-func NormalizeServiceSourceFrom(obj TSObject) (string, string, error) {
+// multiSurfacePrimaryError mirrors the execution/src/services.ts message for ambiguous multi-surface `from` objects.
+const multiSurfacePrimaryError = "defineServiceSource multi-surface from requires exactly one endpoint contract (openapi, swagger2, graphql, googleDiscovery, postman, or asyncapi) plus a2a and/or mcp attachments"
+
+// NormalizeServiceSourceFrom normalizes `{ kind, location }`, single-protocol `{ openapi: "..." }` shorthand, or
+// multi-surface `{ openapi: "...", a2a: "..." }` shorthand into a primary kind/location plus sorted attachments.
+func NormalizeServiceSourceFrom(obj TSObject) (string, string, []ServiceSourceSurface, error) {
 	_, hasKind := obj.Lookup("kind")
 	_, hasLocation := obj.Lookup("location")
 	// Handle explicit { kind, location } form while forbidding mixed shorthand keys on the same object.
 	if hasKind || hasLocation {
 		// Reject partial `{ kind }` / `{ location }` objects or extra properties mixed alongside kind and location.
 		if len(obj.Fields) != 2 || !hasKind || !hasLocation {
-			return "", "", errors.New("defineServiceSource from with kind/location must specify both kind and location only")
+			return "", "", nil, errors.New("defineServiceSource from with kind/location must specify both kind and location only")
 		}
 		kindField, _ := obj.Lookup("kind")
 		locField, _ := obj.Lookup("location")
@@ -309,29 +346,48 @@ func NormalizeServiceSourceFrom(obj TSObject) (string, string, error) {
 		locStr, locOK := locField.Value.(string)
 		// Both protocol kind and location must be non-empty static string literals.
 		if !kindOK || strings.TrimSpace(kindStr) == "" {
-			return "", "", errors.New("defineServiceSource from.kind must be a non-empty string")
+			return "", "", nil, errors.New("defineServiceSource from.kind must be a non-empty string")
 		}
 		// Reject blank or non-string source locations on explicit `{ kind, location }` descriptors.
 		if !locOK || strings.TrimSpace(locStr) == "" {
-			return "", "", errors.New("defineServiceSource from.location must be a non-empty string")
+			return "", "", nil, errors.New("defineServiceSource from.location must be a non-empty string")
 		}
 		// Reject unrecognized source protocol identifiers loudly.
 		if !IsSupportedServiceSourceKind(kindStr) {
-			return "", "", fmt.Errorf("unsupported defineServiceSource protocol %q", kindStr)
+			return "", "", nil, fmt.Errorf("unsupported defineServiceSource protocol %q", kindStr)
 		}
-		return kindStr, locStr, nil
+		return kindStr, locStr, nil, nil
 	}
-	// Shorthand form must provide exactly one supported protocol key such as { openapi: "./spec.yaml" } or { mcp: "https://..." }.
-	if len(obj.Fields) != 1 || !IsSupportedServiceSourceKind(obj.Fields[0].Key) {
-		return "", "", errors.New("defineServiceSource from must specify { kind, location } or one supported protocol shorthand key")
+	// Every shorthand key must be a supported protocol such as { openapi: "./spec.yaml" } or { mcp: "https://..." }.
+	if len(obj.Fields) == 0 {
+		return "", "", nil, errors.New("defineServiceSource from must specify { kind, location } or supported protocol shorthand keys")
 	}
-	only := obj.Fields[0]
-	locStr, ok := only.Value.(string)
-	// Reject blank or non-string shorthand locations.
-	if !ok || strings.TrimSpace(locStr) == "" {
-		return "", "", fmt.Errorf("defineServiceSource from.%s must be a non-empty string", only.Key)
+	var primaries []TSObjectField
+	var attach []ServiceSourceSurface
+	for _, field := range obj.Fields {
+		// Unknown keys fail closed so typos never silently drop a surface.
+		if !IsSupportedServiceSourceKind(field.Key) {
+			return "", "", nil, errors.New("defineServiceSource from must specify { kind, location } or supported protocol shorthand keys")
+		}
+		locStr, ok := field.Value.(string)
+		// Reject blank or non-string shorthand locations on every surface.
+		if !ok || strings.TrimSpace(locStr) == "" {
+			return "", "", nil, fmt.Errorf("defineServiceSource from.%s must be a non-empty string", field.Key)
+		}
+		// With several keys, a2a/mcp become attachments and everything else competes for the primary slot.
+		if len(obj.Fields) > 1 && attachableServiceSourceKinds[field.Key] {
+			attach = append(attach, ServiceSourceSurface{Kind: field.Key, Location: locStr})
+			continue
+		}
+		primaries = append(primaries, field)
 	}
-	return only.Key, locStr, nil
+	// Attachments need exactly one endpoint contract version to land on.
+	if len(primaries) != 1 {
+		return "", "", nil, errors.New(multiSurfacePrimaryError)
+	}
+	// Sort attachments so authoring key order never changes fingerprints or import order.
+	sort.Slice(attach, func(i, j int) bool { return attach[i].Kind < attach[j].Kind })
+	return primaries[0].Key, primaries[0].Value.(string), attach, nil
 }
 
 // parseDefineServiceSourceCall parses the raw inner argument slice of `defineServiceSource(...)` without executing JS.
@@ -391,7 +447,7 @@ func applyParsedServiceSourceSpec(decl *ProjectServiceSourceDecl, specObj TSObje
 				decl.ParseError = "defineServiceSource requires a literal from object"
 				return
 			}
-			kind, loc, err := NormalizeServiceSourceFrom(fromObj)
+			kind, loc, attach, err := NormalizeServiceSourceFrom(fromObj)
 			// Propagate protocol or location validation errors onto the declaration.
 			if err != nil {
 				decl.ParseError = err.Error()
@@ -399,6 +455,7 @@ func applyParsedServiceSourceSpec(decl *ProjectServiceSourceDecl, specObj TSObje
 			}
 			decl.FromKind = kind
 			decl.Location = loc
+			decl.Attach = attach
 		case "headers":
 			headersObj, ok := field.Value.(TSObject)
 			// Headers must be a static string map rather than an array or primitive.

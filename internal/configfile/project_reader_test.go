@@ -3,6 +3,7 @@ package configfile
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -666,7 +667,7 @@ func TestServiceSourceRejectsTemplatedHeadersAndDynamicExpressions(t *testing.T)
 		{
 			name:    "unsupported protocol shorthand",
 			snippet: `defineServiceSource("acme", { from: { grpc: "./service.proto" } });`,
-			wantErr: "one supported protocol shorthand key",
+			wantErr: "supported protocol shorthand keys",
 		},
 		{
 			name:    "unsupported explicit protocol kind",
@@ -674,9 +675,26 @@ func TestServiceSourceRejectsTemplatedHeadersAndDynamicExpressions(t *testing.T)
 			wantErr: "unsupported defineServiceSource protocol",
 		},
 		{
-			name:    "ambiguous multiple shorthand protocols",
-			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml", mcp: "https://mcp.example" } });`,
-			wantErr: "one supported protocol shorthand key",
+			// Two endpoint contracts cannot share one version, so multi-surface from stays ambiguous here.
+			name:    "ambiguous multiple endpoint contracts",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml", graphql: "./schema.graphql" } });`,
+			wantErr: "exactly one endpoint contract",
+		},
+		{
+			// Attachments with no endpoint contract have no version to land on.
+			name:    "attachments without endpoint contract",
+			snippet: `defineServiceSource("acme", { from: { a2a: "./agent.json", mcp: "https://mcp.example" } });`,
+			wantErr: "exactly one endpoint contract",
+		},
+		{
+			name:    "blank attachment location",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml", a2a: "" } });`,
+			wantErr: "from.a2a must be a non-empty string",
+		},
+		{
+			name:    "conflicting attachment under same name",
+			snippet: `defineServiceSource("acme", { from: { openapi: "./a.yaml", a2a: "./x.json" } }); defineServiceSource("acme", { from: { openapi: "./a.yaml", a2a: "./y.json" } });`,
+			wantErr: "conflicting defineServiceSource definition",
 		},
 		{
 			name:    "conflicting duplicate service source definitions",
@@ -697,6 +715,35 @@ func TestServiceSourceRejectsTemplatedHeadersAndDynamicExpressions(t *testing.T)
 				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestServiceSourceExtractsMultiSurfaceAttachments verifies multi-surface `from` yields one primary endpoint
+// contract plus kind-sorted a2a/mcp attachments, and that key order alone never creates a conflict.
+func TestServiceSourceExtractsMultiSurfaceAttachments(t *testing.T) {
+	files := []ProjectSourceFile{{
+		Path: "fused/services/billing.ts",
+		Content: `import { defineServiceSource } from "@fused/services";
+defineServiceSource("acme-billing", { from: { openapi: "../specs/billing.yaml", mcp: "https://mcp.acme.example", a2a: "../specs/agent.json" } });
+defineServiceSource("acme-billing", { from: { a2a: "../specs/agent.json", openapi: "../specs/billing.yaml", mcp: "https://mcp.acme.example" } });
+`,
+	}}
+	sources, _, _, err := ExtractAndValidateProjectDeclarations(files)
+	if err != nil {
+		t.Fatalf("ExtractAndValidateProjectDeclarations: %v", err)
+	}
+	// Reordered duplicate declarations deduplicate into a single source.
+	if len(sources) != 1 {
+		t.Fatalf("got %d sources, want 1: %+v", len(sources), sources)
+	}
+	want := []ServiceSourceSurface{{Kind: "a2a", Location: "../specs/agent.json"}, {Kind: "mcp", Location: "https://mcp.acme.example"}}
+	if sources[0].FromKind != "openapi" || sources[0].Location != "../specs/billing.yaml" || !reflect.DeepEqual(sources[0].Attach, want) {
+		t.Fatalf("unexpected multi-surface declaration: %+v", sources[0])
+	}
+	// Directly constructed declarations with an attachable primary are rejected by validation.
+	bad := ProjectServiceSourceDecl{Name: "x", FromKind: "a2a", Location: "./a.json", Attach: []ServiceSourceSurface{{Kind: "mcp", Location: "https://m"}}}
+	if err := ValidateServiceSourceDecl(bad); err == nil || !strings.Contains(err.Error(), "exactly one endpoint contract") {
+		t.Fatalf("ValidateServiceSourceDecl(a2a primary with attachment) err = %v", err)
 	}
 }
 

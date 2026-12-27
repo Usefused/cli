@@ -274,6 +274,8 @@ func collectUniqueProjectFiles(projects []configfile.DiscoveredProject) []config
 type preparedServiceSourceImport struct {
 	name string
 	req  api.SpecImportPlanRequest
+	// attach holds A2A/MCP surface imports that land on the primary contract's version after it is applied.
+	attach []api.SpecImportPlanRequest
 }
 
 // prepareDefinedServiceSourceImports validates local spec paths and compiles ImportOverlay v2 payloads read-only before network calls.
@@ -285,7 +287,16 @@ func prepareDefinedServiceSourceImports(absRoot string, sources []configfile.Pro
 		if err != nil {
 			return nil, fmt.Errorf("defineServiceSource %q: %w", src.Name, err)
 		}
-		prepared = append(prepared, preparedServiceSourceImport{name: src.Name, req: req})
+		item := preparedServiceSourceImport{name: src.Name, req: req}
+		for _, surface := range src.Attach {
+			attachReq, err := buildServiceSourceAttachmentRequest(absRoot, src, surface)
+			// Attachment specs are read and validated up front so a bad agent card never half-applies a sync.
+			if err != nil {
+				return nil, fmt.Errorf("defineServiceSource %q %s attachment: %w", src.Name, surface.Kind, err)
+			}
+			item.attach = append(item.attach, attachReq)
+		}
+		prepared = append(prepared, item)
 	}
 	return prepared, nil
 }
@@ -307,25 +318,112 @@ func shouldApplySpecImportPlan(planResp *api.SpecImportPlanResponse) bool {
 	}
 }
 
-// submitPreparedServiceSources submits pre-validated defineServiceSource import requests through Registry import plan/apply.
+// submitPreparedServiceSources submits pre-validated defineServiceSource import requests through Registry import plan/apply,
+// then attaches any declared A2A/MCP surfaces onto the version the primary contract produced.
 func submitPreparedServiceSources(client *api.Client, prepared []preparedServiceSourceImport) ([]string, error) {
 	applied := make([]string, 0, len(prepared))
 	for _, item := range prepared {
-		planResp, err := client.PlanSpecImport(item.req)
-		// A failed import plan never proceeds to apply.
+		planResp, err := planAndApplySpecImport(client, item.req)
+		// Abort sync immediately on primary import failure so downstream contract resolution sees consistent state.
 		if err != nil {
-			return applied, fmt.Errorf("plan import for defineServiceSource %q: %w", item.name, err)
+			return applied, fmt.Errorf("defineServiceSource %q: %w", item.name, err)
 		}
-		// Apply only when Registry produced a reviewable plan with mutations to commit.
-		if shouldApplySpecImportPlan(planResp) {
-			// Abort sync immediately if applying the planned import fails so downstream contract resolution sees consistent state.
-			if _, err := client.ApplySpecImport(planResp.PlanID, planResp.ReviewHash); err != nil {
-				return applied, fmt.Errorf("apply import for defineServiceSource %q: %w", item.name, err)
+		// Only multi-surface sources need the primary version identity for destination attachment.
+		if len(item.attach) > 0 {
+			if err := submitServiceSourceAttachments(client, item, planResp); err != nil {
+				return applied, err
 			}
 		}
 		applied = append(applied, item.name)
 	}
 	return applied, nil
+}
+
+// planAndApplySpecImport plans one Registry import and applies it only when the plan carries mutations.
+func planAndApplySpecImport(client *api.Client, req api.SpecImportPlanRequest) (*api.SpecImportPlanResponse, error) {
+	planResp, err := client.PlanSpecImport(req)
+	// A failed import plan never proceeds to apply.
+	if err != nil {
+		return nil, fmt.Errorf("plan import: %w", err)
+	}
+	// Apply only when Registry produced a reviewable plan with mutations to commit.
+	if shouldApplySpecImportPlan(planResp) {
+		if _, err := client.ApplySpecImport(planResp.PlanID, planResp.ReviewHash); err != nil {
+			return nil, fmt.Errorf("apply import: %w", err)
+		}
+	}
+	return planResp, nil
+}
+
+// submitServiceSourceAttachments attaches each A2A/MCP surface onto the exact version the primary import targeted.
+func submitServiceSourceAttachments(client *api.Client, item preparedServiceSourceImport, primary *api.SpecImportPlanResponse) error {
+	destination := ""
+	// Registry reports the created/updated version as target_version; it is the only safe attachment anchor.
+	if primary != nil {
+		destination = strings.TrimSpace(primary.TargetVersion)
+	}
+	// Guessing a version could attach an agent card onto the wrong revision, so fail closed instead.
+	if destination == "" {
+		return fmt.Errorf("defineServiceSource %q: Registry did not report the primary contract version; cannot attach %d surface(s)", item.name, len(item.attach))
+	}
+	for _, attachReq := range item.attach {
+		attachReq.DestinationVersion = destination
+		// Each surface is applied independently; a failure stops sync before lockfile materialization.
+		if _, err := planAndApplySpecImport(client, attachReq); err != nil {
+			return fmt.Errorf("defineServiceSource %q %s attachment onto %s: %w", item.name, attachReq.TargetType, destination, err)
+		}
+	}
+	return nil
+}
+
+// buildServiceSourceAttachmentRequest builds an additive Registry import (target agent or mcp) for one attached surface.
+// Auth and static headers stay on the primary overlay because they describe the shared service version.
+func buildServiceSourceAttachmentRequest(absRoot string, src configfile.ProjectServiceSourceDecl, surface configfile.ServiceSourceSurface) (api.SpecImportPlanRequest, error) {
+	sourceFormat, targetType, err := mapServiceSourceFormat(surface.Kind)
+	// Only protocols with an additive Registry target (agent, mcp) can attach onto an existing version.
+	if err != nil || (targetType != "agent" && targetType != "mcp") {
+		return api.SpecImportPlanRequest{}, fmt.Errorf("unsupported attachment protocol %q", surface.Kind)
+	}
+	req := api.SpecImportPlanRequest{
+		Name:         src.Name,
+		Slug:         safeConfigFileName(src.Name),
+		SourceFormat: sourceFormat,
+		TargetType:   targetType,
+	}
+	req.SourceURL, req.SourceContent, err = readServiceSourceLocation(absRoot, src.SourceFile, surface.Location)
+	return req, err
+}
+
+// readServiceSourceLocation returns either a pass-through HTTP(S) source URL or bounded local file content resolved
+// relative to the declaring TypeScript file and confined to absRoot.
+func readServiceSourceLocation(absRoot, sourceFile, rawLocation string) (string, string, error) {
+	loc := strings.TrimSpace(rawLocation)
+	// Remote HTTP(S) URLs pass through as source_url (via isURL -> configfile.IsHTTPURL); local files are read strictly within absRoot.
+	if isURL(loc) {
+		return loc, "", nil
+	}
+	// Reject backslashes before POSIX joining so cross-platform separators cannot obscure traversal.
+	if strings.Contains(loc, "\\") {
+		return "", "", fmt.Errorf("contract location %q must use POSIX '/' separators", loc)
+	}
+	// Local contract references must stay relative to the declaring source file inside absRoot,
+	// rejecting Windows drive-letter prefixes before POSIX joining can disguise them as relative paths.
+	if strings.HasPrefix(loc, "/") || filepath.IsAbs(loc) || configfile.IsWindowsAbsPath(loc) {
+		return "", "", fmt.Errorf("contract location %q must be relative to the project", loc)
+	}
+	joined := path.Clean(path.Join(path.Dir(sourceFile), loc))
+	relSpec, err := configfile.ValidatedRelPathWithinRoot(absRoot, joined)
+	// Block escapes and any symlink ancestor or leaf inside absRoot before opening the spec file.
+	if err != nil {
+		return "", "", fmt.Errorf("contract location %q invalid: %w", loc, err)
+	}
+	specPath := filepath.Join(absRoot, filepath.FromSlash(relSpec))
+	data, _, err := configfile.ReadRegularFileBounded(specPath, maxLocalSpecBytes)
+	// Missing, symlinked, non-regular, unreadable, or oversized contract files fail before any import plan request.
+	if err != nil {
+		return "", "", fmt.Errorf("read contract %q: %w", loc, err)
+	}
+	return "", string(data), nil
 }
 
 // buildServiceSourceImportRequest translates a static defineServiceSource declaration into a SpecImportPlanRequest plus compiled ImportOverlay.
@@ -350,33 +448,10 @@ func buildServiceSourceImportRequest(absRoot string, src configfile.ProjectServi
 		SourceFormat: sourceFormat,
 		TargetType:   targetType,
 	}
-	loc := strings.TrimSpace(src.Location)
-	// Remote HTTP(S) URLs pass through as source_url (via isURL -> configfile.IsHTTPURL); local files are read strictly within absRoot.
-	if isURL(loc) {
-		req.SourceURL = loc
-	} else {
-		// Reject backslashes before POSIX joining so cross-platform separators cannot obscure traversal.
-		if strings.Contains(loc, "\\") {
-			return api.SpecImportPlanRequest{}, fmt.Errorf("contract location %q must use POSIX '/' separators", loc)
-		}
-		// Local contract references must stay relative to the declaring source file inside absRoot,
-		// rejecting Windows drive-letter prefixes before POSIX joining can disguise them as relative paths.
-		if strings.HasPrefix(loc, "/") || filepath.IsAbs(loc) || configfile.IsWindowsAbsPath(loc) {
-			return api.SpecImportPlanRequest{}, fmt.Errorf("contract location %q must be relative to the project", loc)
-		}
-		joined := path.Clean(path.Join(path.Dir(src.SourceFile), loc))
-		relSpec, err := configfile.ValidatedRelPathWithinRoot(absRoot, joined)
-		// Block escapes and any symlink ancestor or leaf inside absRoot before opening the spec file.
-		if err != nil {
-			return api.SpecImportPlanRequest{}, fmt.Errorf("contract location %q invalid: %w", loc, err)
-		}
-		specPath := filepath.Join(absRoot, filepath.FromSlash(relSpec))
-		data, _, err := configfile.ReadRegularFileBounded(specPath, maxLocalSpecBytes)
-		// Missing, symlinked, non-regular, unreadable, or oversized contract files fail before any import plan request.
-		if err != nil {
-			return api.SpecImportPlanRequest{}, fmt.Errorf("read contract %q: %w", loc, err)
-		}
-		req.SourceContent = string(data)
+	req.SourceURL, req.SourceContent, err = readServiceSourceLocation(absRoot, src.SourceFile, src.Location)
+	// Unreadable, escaping, or malformed contract locations fail before overlay compilation or network calls.
+	if err != nil {
+		return api.SpecImportPlanRequest{}, err
 	}
 	overlay, err := compileServiceSourceImportOverlay(src)
 	// Overlay compilation errors reject malformed headers or auth declarations locally.

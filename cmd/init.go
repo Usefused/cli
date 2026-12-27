@@ -266,6 +266,7 @@ export default app(%q, { version: %q }, () => ({
 		fmt.Fprintf(out, "Skipped existing %s\n", lockPath)
 	}
 	fmt.Fprintf(out, "Ensured %s\n", servicesDir)
+	fmt.Fprintln(out, "Add a reusable service module with: fused-cli service init <service> --openapi <spec> [--a2a <agent-card>] [--auth oauth2]")
 	return nil
 }
 

@@ -69,18 +69,20 @@ type ProjectEntryMeta struct {
 
 // ProjectServiceSourceDecl captures a static defineServiceSource(...) declaration for sync.
 type ProjectServiceSourceDecl struct {
-	Name            string            `json:"name"`
-	FromKind        string            `json:"from_kind"`
-	Location        string            `json:"location"`
-	AuthJSON        string            `json:"auth_json,omitempty"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	SourceFile      string            `json:"source_file"`
-	HasAuth         bool              `json:"has_auth,omitempty"`
-	HasSecurity     bool              `json:"has_security,omitempty"`
-	HasHeaders      bool              `json:"has_headers,omitempty"`
-	RawAuthSpec     string            `json:"-"`
-	RawSecuritySpec string            `json:"-"`
-	ParseError      string            `json:"-"`
+	Name     string `json:"name"`
+	FromKind string `json:"from_kind"`
+	Location string `json:"location"`
+	// Attach lists A2A/MCP surfaces (sorted by kind) attached onto the primary contract's version.
+	Attach          []ServiceSourceSurface `json:"attach,omitempty"`
+	AuthJSON        string                 `json:"auth_json,omitempty"`
+	Headers         map[string]string      `json:"headers,omitempty"`
+	SourceFile      string                 `json:"source_file"`
+	HasAuth         bool                   `json:"has_auth,omitempty"`
+	HasSecurity     bool                   `json:"has_security,omitempty"`
+	HasHeaders      bool                   `json:"has_headers,omitempty"`
+	RawAuthSpec     string                 `json:"-"`
+	RawSecuritySpec string                 `json:"-"`
+	ParseError      string                 `json:"-"`
 }
 
 // ProjectServiceRefDecl captures a static useService(...) reference for sync contract resolution.
