@@ -150,6 +150,62 @@ func TestFusedCLISkillDocumentsImportTargetScope(t *testing.T) {
 	}
 }
 
+// TestDevSkillsDocumentFusedAsCodeAndMultiSurfaceRegistry ensures the bundled skills stay current with
+// TypeScript service modules (`service init`, `defineServiceSource`, multi-surface OpenAPI + A2A/MCP),
+// `fused-cli sync`, and Manifest v2 `app()` authoring.
+func TestDevSkillsDocumentFusedAsCodeAndMultiSurfaceRegistry(t *testing.T) {
+	checks := []struct {
+		skill    string
+		required []string
+	}{
+		{
+			skill: "fused-cli",
+			required: []string{
+				"fused-cli service init",
+				"fused-cli init billing-ops --code",
+				"fused-cli sync",
+				"--target agent",
+				"--target mcp",
+				"defineServiceSource",
+				"zero-op standalone MCP/A2A",
+			},
+		},
+		{
+			skill: "fused-workspace",
+			required: []string{
+				"fused-cli service init",
+				"defineServiceSource",
+				"Multi-surface `from`",
+				"export default service(",
+				"fused-cli sync",
+			},
+		},
+		{
+			skill: "fused-unified-app",
+			required: []string{
+				"fused-cli init billing-ops --code",
+				"useBucket(",
+				"useFunction(",
+				"Hidden from direct callers",
+				"fused/contracts.lock.json",
+			},
+		},
+	}
+	for _, tc := range checks {
+		data, err := os.ReadFile(filepath.Join("..", "skills", "dev", tc.skill, "SKILL.md"))
+		// Missing skill files must fail loudly rather than passing silently.
+		if err != nil {
+			t.Fatalf("read %s skill: %v", tc.skill, err)
+		}
+		for _, token := range tc.required {
+			// Each token pins one part of the Fused-as-Code / multi-surface Registry workflow.
+			if !strings.Contains(string(data), token) {
+				t.Errorf("%s skill missing %q", tc.skill, token)
+			}
+		}
+	}
+}
+
 func TestDevSkillsDocumentServicePublicationGate(t *testing.T) {
 	paths := []string{
 		filepath.Join("..", "skills", "dev", "fused-cli", "SKILL.md"),

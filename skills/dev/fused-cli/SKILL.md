@@ -1,13 +1,58 @@
 ---
 name: fused-cli
-description: "Set up and operate fused-cli: install or authenticate it, inspect identity, log out, configure Engine access, discover/import Registry services, manage teams/people/RBAC/workspace access/personal credentials, select an owner team or domain skill, start an Engine, or diagnose connection failures. Trigger on 'fused-cli', 'whoami', 'logout', 'engine-url', 'api-key', 'find a service', 'import discover', 'team access', 'workspace access', 'workspace role', 'add user', 'personal credential', 'owner-team', 'required permissions', 'FUSED_LICENSE_KEY', 'create an MCP', or no running Engine. For an SDK requested inside a coding agent, use fused-sdk."
+description: "Set up and operate fused-cli: install or authenticate it, inspect identity, log out, configure Engine access, discover/import Registry services (OpenAPI, GraphQL, MCP, A2A Agent Card), scaffold TypeScript services (`service init`) and apps (`init --code`), run `fused-cli sync`, manage teams/people/RBAC/workspace access/personal credentials, select an owner team or domain skill, start an Engine, or diagnose connection failures. Trigger on 'fused-cli', 'whoami', 'logout', 'engine-url', 'api-key', 'find a service', 'import discover', 'service init', 'fused-cli sync', 'defineServiceSource', 'a2a', 'agent card', 'init --code', 'team access', 'workspace access', 'workspace role', 'add user', 'personal credential', 'owner-team', 'required permissions', 'FUSED_LICENSE_KEY', 'create an MCP', or no running Engine. For an SDK requested inside a coding agent, use fused-sdk."
 ---
 
 # fused-cli
 
-`fused-cli` is the config-as-code interface to a Fused Engine: YAML/JSON files
-under `.fused/` (or `-f <path>`) declare desired state, `plan` previews the
-diff against the Engine, `apply` pushes it.
+`fused-cli` is the config-as-code and TypeScript-as-code interface to a Fused
+Engine: YAML/JSON files under `.fused/` or TypeScript modules under
+`fused/services/` and `fused/apps/` (or `-f <path>`) declare desired state,
+`sync` imports declared sources and materializes typed contracts, `plan`
+previews the diff against the Engine, and `apply` pushes it.
+
+## Fused-as-Code workflow (TypeScript services and apps)
+
+For TypeScript-authored service modules and Manifest v2 Unified Apps, keep
+reusable service modules in `fused/services/*.ts`, app entrypoints in
+`fused/apps/*.ts`, generated declarations in `fused/generated/`, and the
+committed dependency lock in `fused/contracts.lock.json`:
+
+```sh
+# 1. Scaffold a reusable service module (supports multi-surface OpenAPI + A2A/MCP)
+fused-cli service init acme-billing \
+  --openapi fused/specs/acme-billing.yaml \
+  --a2a fused/specs/acme-billing-agent.json \
+  --auth oauth2
+
+# 2. Scaffold a TypeScript app project (creates missing files only)
+fused-cli init billing-ops --code
+
+# 3. Import declared defineServiceSource(...) contracts & overlays, resolve
+#    activated workspace services and promoted useApp(...) public exports,
+#    and materialize fused/generated/ + fused/contracts.lock.json
+fused-cli sync
+fused-cli sync --check   # read-only drift check; exits nonzero on drift
+fused-cli sync --update  # upgrade lock pins and print the contract diff
+
+# 4. Plan and publish a reusable cross-repo service(...) module
+fused-cli plan -f fused/services/acme-billing.ts --receipt-out acme-billing.service.plan.json
+fused-cli apply -f fused/services/acme-billing.ts --receipt acme-billing.service.plan.json
+
+# 5. Plan and deploy a Manifest v2 app (prints Public operations, Internal access,
+#    Hidden from direct callers, Policy, and Version pins)
+fused-cli plan -f fused/apps/billing-ops.ts --receipt-out billing-ops.plan.json
+fused-cli apply -f fused/apps/billing-ops.ts --receipt billing-ops.plan.json
+```
+
+`service init` and `init --code` never overwrite existing files. In
+`fused/services/*.ts`, `defineServiceSource(...)` can onboard one endpoint
+contract (`openapi`, `swagger2`, `graphql`, `googleDiscovery`, `postman`,
+`asyncapi`), a standalone `a2a` or `mcp` source, or a multi-surface
+`from: { openapi: "...", a2a: "...", mcp: "..." }` declaration (where `sync`
+imports the endpoint contract first with its `auth`/`headers` overlay and then
+attaches A2A/MCP onto the exact version Registry reports). See `fused-workspace`
+for service modules and `fused-unified-app` for Manifest v2 apps.
 
 ## Shared app management
 
@@ -339,8 +384,10 @@ automation. Read
 default-bucket selection; this command never creates a bucket.
 
 For explicit legacy maintenance, `fused-cli service refresh-missing-contracts --limit <n>` refreshes a bounded batch of activated
-versions whose runtime snapshot is missing or unpinned. It never runs as an
-implicit workspace-wide fallback. Preserve its Registry-issued generation pin
+versions whose runtime snapshot is missing or unpinned. It skips complete
+zero-op standalone MCP/A2A snapshots (active snapshots with zero endpoints and
+zero webhooks) so they are not re-selected on subsequent runs, and never runs as
+an implicit workspace-wide fallback. Preserve its Registry-issued generation pin
 exactly and report partial failures instead of widening or replaying the batch.
 
 ## How plan/apply staleness is caught
@@ -520,6 +567,16 @@ fused-cli import plan ./webhooks.openapi.yaml --name "Billing API" \
   --slug billing-api --target webhooks --destination-version 2026-08-19
 fused-cli import apply
 
+# Attach an A2A 1.0 Agent Card or MCP server onto an existing service version
+# (or omit --destination-version to import a standalone agent or MCP service).
+fused-cli import plan ./billing-agent.json --name "Billing API" \
+  --slug billing-api --target agent --destination-version 2026-08-19
+fused-cli import apply
+
+fused-cli import plan --url https://mcp.billing.example/mcp --name "Billing API" \
+  --slug billing-api --target mcp --destination-version 2026-08-19
+fused-cli import apply
+
 # Read-only recovery after a timeout or lost apply response. The plan ID is
 # also the stable operation ID.
 fused-cli import status <operation-id>
@@ -564,6 +621,16 @@ policy; `webhooks` replaces webhook rows and webhook policy while retaining
 endpoint rows, authentication, routing, connection profiles, and core execution
 policy. Use `all` only when one reviewed artifact authoritatively contains both.
 
+`--target` also accepts `mcp` (live MCP server discovery on `--url`) and `agent`
+(A2A 1.0 Agent Card JSON via local file or `--url`). Omit `--destination-version`
+to create or update a standalone MCP or A2A service, or pass
+`--destination-version <exact-version>` with `--target mcp` or `--target agent`
+to attach that surface onto an existing owned endpoint version so one service
+version carries both its API endpoints and its MCP/Agent tab. In TypeScript
+projects, `defineServiceSource(...)` in `fused/services/*.ts` submits the same
+Registry import plan/apply + overlay pipeline during `fused-cli sync`, including
+multi-surface `from: { openapi: "...", a2a: "...", mcp: "..." }`.
+
 For a webhook-only fragment whose `info.version` identifies the source artifact
 rather than the destination service version, pass `--destination-version` with
 `--target webhooks`. The destination must be an exact existing version of the
@@ -586,8 +653,9 @@ the service `public: true` and independently confirm the intended version is
 not staged private. Never substitute version visibility for the service gate.
 
 Supported spec inputs are OpenAPI 3.0/3.1, Swagger 2.0, Google Discovery REST
-Descriptions, AsyncAPI, Postman Collection, GraphQL SDL, and
-introspectable GraphQL endpoints. Swagger 2 is converted through the shared
+Descriptions, AsyncAPI, Postman Collection, GraphQL SDL, introspectable GraphQL
+endpoints, live MCP servers (`--target mcp`), and A2A 1.0 Agent Cards
+(`--target agent`). Swagger 2 is converted through the shared
 OpenAPI adapter. Google Discovery is mapped natively into the same canonical
 endpoint contract: nested resources, JSON request/response schemas, Google
 OAuth scopes, API-key shape, and pageToken/nextPageToken pagination are
@@ -877,9 +945,9 @@ workspace/bucket/connect steps above do not change.
 
 | Skill | Covers |
 |---|---|
-| `fused-workspace` | Workspace services, visibility, advisory deprecation, and owner-only Registry deletion or deletion dates |
+| `fused-workspace` | Workspace services, visibility, TypeScript service modules (`fused/services/*.ts`, `defineServiceSource`, `service()`), advisory deprecation, and owner-only Registry deletion or deletion dates |
 | `fused-sdk` | Generating a typed SDK package and constructing physical Engine execution API calls |
-| `fused-unified-app` | Building and deploying a hosted TypeScript Unified App, including connected-user routing |
+| `fused-unified-app` | Building and deploying hosted TypeScript Unified Apps (`app()` / Manifest v2 under `fused/apps/` and legacy `buildUnifiedApp`), including connected-user routing |
 | `fused-mcp` | Generating an Engine-hosted MCP server from selected operations and explicit provider event resources |
 | `fused-webhook` | Registering inbound webhook ingress (`kind: webhook`) and attaching it to an SDK or MCP app via `webhook_attachment` |
 | `fused-bucket` | Credential containers: secrets, static values, registering a service's OAuth/OIDC app, starting an OAuth connect session, managing a connected user's resources |

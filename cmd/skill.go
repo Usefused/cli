@@ -55,7 +55,7 @@ var skillSpecs = []skillSpec{
 	},
 	{
 		name:    "fused-workspace",
-		summary: "Workspace services, visibility, deprecation, and Registry deletion or deletion dates",
+		summary: "Workspace services, TypeScript service modules (defineServiceSource/service), visibility, deprecation, and Registry deletion",
 		manifest: []string{
 			"SKILL.md",
 		},
@@ -70,7 +70,7 @@ var skillSpecs = []skillSpec{
 	},
 	{
 		name:    "fused-unified-app",
-		summary: "Building and deploying hosted TypeScript Unified Apps with selected service operations",
+		summary: "Building and deploying hosted TypeScript Unified Apps (app()/Manifest v2 and buildUnifiedApp)",
 		manifest: []string{
 			"SKILL.md",
 		},

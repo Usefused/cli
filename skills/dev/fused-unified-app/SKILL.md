@@ -1,22 +1,98 @@
 ---
 name: fused-unified-app
-description: "Build, configure, deploy, or call a hosted Fused Unified App. Use for `kind: unified_app`, `buildUnifiedApp`, `.fused/unified_app/`, `fused-cli app`, selected operations, webhook events, connected-user routing, and Unified App OAuth. For generated SDK packages use fused-sdk; for credential setup use fused-bucket."
+description: "Build, configure, deploy, or call a hosted Fused Unified App. Use for Fused-as-Code TypeScript apps (`app()`, `useFunction`, `useService`, `useApp`, `useBucket`, `useMcp`, `useSdk`, `fused/apps/`, `fused-cli init --code`, `fused-cli sync`), as well as `kind: unified_app`, `buildUnifiedApp`, `.fused/unified_app/`, `fused-cli app`, selected operations, webhook events, connected-user routing, and Unified App OAuth. For reusable service modules use fused-workspace; for generated SDK packages use fused-sdk; for credential setup use fused-bucket."
 ---
 
 # Unified Apps
 
-A Unified App is hosted TypeScript that calls selected provider operations through Engine. Keep its metadata and default-exported `buildUnifiedApp` in one `.ts` or `.tsx` file under `.fused/unified_app/`. Use `fused-cli app --help` to check the installed command surface.
+A Unified App is hosted TypeScript that calls selected provider operations (and
+optionally other Unified Apps) through Engine. Prefer the Fused-as-Code
+(`app()` / Manifest v2) layout under `fused/apps/` and `fused/services/` for new
+projects; single-file `buildUnifiedApp` apps under `.fused/unified_app/` remain
+supported for existing apps and `fused-cli describe`. Use `fused-cli app --help`
+to check the installed command surface.
 
 When service auth is omitted, Engine planning selects a unique compatible scheme
 with complete credentials in that service's bucket. Multiple ready schemes require
-`services.<service>.auth.type` and `auth.name`; none ready produces the ordinary
+an explicit auth selector (`useService(ref, { auth: { type, name } })` or
+`services.<service>.auth.type` and `auth.name`); none ready produces the ordinary
 missing-credentials warning. Review the resolved auth in the plan summary. It is
 saved with the immutable version and does not change when bucket credentials change.
 Explicit auth and managed references always take precedence.
 
-## Create and deploy
+## Fused-as-Code (`app()` / Manifest v2 — recommended)
 
-Use `fused-cli describe '<goal>' --kind unified` to draft a new app from exact Registry operations and webhook events. When the goal needs inbound provider events, describe reuses a compatible registration or provisions one before deploying the app. Review the generated source, event scope, and registration before confirmation. To write one directly, create `.fused/unified_app/customer-app.tsx`:
+Scaffold the project and any reusable service module without overwriting
+existing files, then run `fused-cli sync` to import declared service contracts
+and generate typed declarations under `fused/generated/` plus
+`fused/contracts.lock.json`:
+
+```sh
+fused-cli service init acme-billing --openapi fused/specs/acme-billing.yaml --a2a fused/specs/acme-billing-agent.json --auth oauth2
+fused-cli init billing-ops --code
+fused-cli sync
+```
+
+Author the app in `fused/apps/billing-ops.ts`:
+
+```ts
+import * as z from "zod/mini";
+import { app, useBucket, useFunction, useMcp, useSdk } from "@fused/unified-app";
+import { useAcmeBilling } from "../services/acme-billing";
+
+export default app("billing-ops", { version: "1.0.0", idempotency: "on" }, () => {
+  const billing = useAcmeBilling();
+  useBucket("billing-prod");
+  useMcp("Inspect Acme Billing invoices and issue verified refunds.");
+  useSdk("typescript");
+
+  const refundInvoice = useFunction({
+    input: z.object({ invoiceId: z.string(), reason: z.string() }),
+    output: z.object({ invoiceId: z.string(), refundId: z.string(), status: z.string() }),
+    idempotency: "required",
+    async execute({ invoiceId, reason }) {
+      const invoice = await billing.getInvoice({ invoiceId });
+      const receipt = await billing.createRefund({
+        invoiceId: invoice.id,
+        body: { reason, amountCents: invoice.amountCents },
+      });
+      return { invoiceId: invoice.id, refundId: receipt.refundId, status: receipt.status };
+    },
+  });
+
+  // Only returned entries become public; raw billing.createRefund stays internal.
+  return {
+    invoices: { get: billing.getInvoice, list: billing.listInvoices },
+    refundInvoice,
+  };
+});
+```
+
+Key rules for `app()` projects:
+- The returned object alone defines the public catalog (nested objects flatten to dotted paths like `invoices.get`). Provider operations called inside `useFunction(...)` that are not returned natively stay hidden from direct callers.
+- `useBucket("<bucket>")` binds the credential bucket directly in code (Engine enforces `bucket.use` at plan time).
+- `useMcp("<description>")` enables hosted MCP delivery; `useSdk("typescript" | "python" | "go")` builds thin client SDK artifacts.
+- `useApp("support@2")` consumes another deployed Unified App across repos: `fused-cli sync` materializes declarations for its public returned exports only, `plan` checks `app.unified_app.use`, and runtime executes the target in its own sandbox and bucket.
+- `fused-cli sync` preserves existing pins in `fused/contracts.lock.json`; use `fused-cli sync --update` to upgrade pins and `fused-cli sync --check` for read-only drift verification.
+
+Plan and deploy with an explicit receipt:
+
+```sh
+fused-cli plan -f fused/apps/billing-ops.ts --receipt-out billing-ops.plan.json
+fused-cli apply -f fused/apps/billing-ops.ts --receipt billing-ops.plan.json
+```
+
+`plan` runs Engine's 3-pass compiler + QuickJS inspection and prints the
+structured **Review diff** (`Public operations`, `Internal access` rendered as
+`+ entry → ops`, `Background access`, `Policy`, `Hidden from direct callers`
+listing private entries and unexported operations such as `op_billing_createRefund`,
+`Removals`, `Schema breaks`, and `Version pins`). Use
+`fused-cli app openapi billing-ops@1.0.0 --format json` to verify the exported
+public OpenAPI contract.
+
+## Single-file legacy format (`buildUnifiedApp`)
+
+Use `fused-cli describe '<goal>' --kind unified` to draft a single-file app from exact Registry operations and webhook events. When the goal needs inbound provider events, describe reuses a compatible registration or provisions one before deploying the app. Review the generated source, event scope, and registration before confirmation. To write one directly, create `.fused/unified_app/customer-app.tsx`:
 
 ```ts
 import * as z from "zod/mini";

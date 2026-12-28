@@ -1,6 +1,6 @@
 ---
 name: fused-workspace
-description: "Manage Fused workspace services and Registry service lifecycle with fused-cli: enable or remove services/versions, publish visibility, inspect webhook registrations, delete an owned Registry service, or schedule, inspect, change, or cancel its deletion. Use for workspace config, service allowlists, deprecation, deletion dates, and retained service history. For webhook registration use fused-webhook; for execution policy and connection profiles use fused-config; for credentials use fused-bucket."
+description: "Manage Fused workspace services, TypeScript service modules (`fused/services/*.ts`, `defineServiceSource`, `service()`, `fused-cli service init`, `fused-cli sync`), multi-surface OpenAPI + MCP/A2A onboarding, and Registry service lifecycle with fused-cli: enable or remove services/versions, publish visibility, inspect webhook registrations, delete an owned Registry service, or schedule, inspect, change, or cancel its deletion. Use for workspace config, service modules, service allowlists, deprecation, deletion dates, and retained service history. For webhook registration use fused-webhook; for execution policy and connection profiles use fused-config; for credentials use fused-bucket."
 ---
 
 # Workspace config
@@ -86,6 +86,71 @@ private service, and versions default public, so do not fail private validation
 merely because the version is public. Version visibility is an independent
 staging control for versions of a public service. After validation, set the
 service `public: true` and confirm the intended version is not staged private.
+
+## TypeScript service modules and multi-surface onboarding (Fused-as-Code)
+
+Instead of hand-maintaining YAML or running separate manual imports, you can
+onboard provider contracts and publish reusable service defaults in TypeScript
+under `fused/services/<name>.ts`:
+
+```sh
+# Scaffold a service module (never overwrites an existing file).
+# Combine one endpoint contract (--openapi, --graphql, --swagger2, --google-discovery,
+# --postman, --asyncapi) with optional --a2a and/or --mcp attachments, or pass --a2a
+# or --mcp alone for a standalone agent/MCP service.
+fused-cli service init acme-billing \
+  --openapi fused/specs/acme-billing.yaml \
+  --a2a fused/specs/acme-billing-agent.json \
+  --auth oauth2
+```
+
+A service module pairs `defineServiceSource(...)` (contract onboarding + static
+overlay) with a reusable `use<Name>()` hook and an `export default service(...)`
+that publishes shared defaults across repositories:
+
+```ts
+import { cache, defineServiceSource, retry, service, timeout, useService } from "@fused/services";
+
+// Multi-surface `from` onboards the OpenAPI contract first (with auth + static headers
+// compiled into a Registry ImportOverlay v2) and attaches the A2A Agent Card onto the
+// exact version Registry reports during `fused-cli sync`.
+export const acmeBillingSource = defineServiceSource("acme-billing", {
+  from: { openapi: "../specs/acme-billing.yaml", a2a: "../specs/acme-billing-agent.json" },
+  auth: {
+    oauth2: {
+      name: "acme_oauth",
+      pkceRequired: true,
+      flows: {
+        authorizationCode: {
+          authorizationUrl: "https://auth.acme-billing.example/oauth/authorize",
+          tokenUrl: "https://auth.acme-billing.example/oauth/token",
+          scopes: { "invoices:read": "Read invoices", "invoices:write": "Issue refunds" },
+        },
+      },
+    },
+  },
+  headers: { "X-Api-Version": "2026-01" },
+});
+
+export function useAcmeBilling() {
+  const billing = useService("acme-billing@1.0.0", {
+    auth: { type: "oauth2", name: "acme_oauth" },
+    headers: { "X-Billing-Profile": "managed" },
+  });
+  billing.getInvoice.use(cache("5m", { stale: "10m", clearedBy: [billing.createRefund] }), retry(3));
+  billing.listInvoices.use(retry(2), timeout("15s"));
+  return billing;
+}
+
+export default service("acme-billing-managed", { version: "1.0.0" }, () => useAcmeBilling());
+```
+
+Workflow:
+- `fused-cli sync` validates all `defineServiceSource(...)` calls, plans and applies each primary contract + overlay to Registry, attaches any `a2a`/`mcp` surfaces onto the primary contract's reported target version, and materializes `fused/generated/*.d.ts` + `fused/contracts.lock.json`. (If an attachment needs its own distinct headers/overlay, declare it as a separate `defineServiceSource`.)
+- Multi-surface `from` admits exactly one endpoint contract plus `a2a` and/or `mcp`; combining two endpoint contracts or pairing `a2a` + `mcp` with no endpoint contract is rejected.
+- `defineServiceSource` headers must be static literals; dynamic `${bucket.*}` and `${resource.*}` header bindings belong on `useService(...)`.
+- `fused-cli plan -f fused/services/acme-billing.ts --receipt-out acme-billing.service.plan.json` followed by `fused-cli apply -f fused/services/acme-billing.ts --receipt acme-billing.service.plan.json` publishes the reusable service module so other repos can call `useService("acme-billing-managed@1")` and inherit its auth selector, headers, compiled cache/retry/timeout defaults, and `useConnect`/`useWebhook` hooks.
+- Standalone zero-op MCP/A2A services carry no SDK endpoints or webhooks; Registry skips SDK generation contract synthesis for them and `fused-cli service refresh-missing-contracts` excludes already-active zero-op snapshots.
 
 ## Workspace removal and advisory deprecation
 
@@ -182,8 +247,10 @@ fused-cli workspace init --extend --service '<service>[@<version>]'
 fused-cli workspace plan
 fused-cli workspace apply
 fused-cli service list [--search "<provider or product>"]
+fused-cli service init <service-name> [--openapi <spec>] [--a2a <agent-card>] [--mcp <url>] [--auth none|bearer|apiKey|oauth2]
 fused-cli service version list <slug>
 fused-cli service operation list <slug>
+fused-cli service refresh-missing-contracts --limit <n>
 fused-cli webhook list --service <slug>   # read-only: lists this service's kind: webhook registrations, see fused-webhook
 fused-cli service add <query-or-slug> [query-or-slug...] [--version <v>] [--no-input] [--apply]
 fused-cli service remove <slug> [--force]

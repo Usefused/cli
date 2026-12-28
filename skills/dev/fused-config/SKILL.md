@@ -37,7 +37,13 @@ closed policy and `reference/connection-profiles.md` for runtime behavior.
 When workspace bucket auth selects a type with several named schemes, carry
 both `auth_type` and the exact `auth_name`; never choose the first scheme in
 that type. The same identity rule applies to version connection-profile
-attachments and to `connect --type ... --auth-name ...`.
+attachments, to `connect --type ... --auth-name ...`, and to Fused-as-Code
+`useService(ref, { auth: { type, name } })` selectors. In TypeScript service
+modules (`fused/services/*.ts`), `defineServiceSource(name, { from, auth,
+security, headers })` compiles static `auth`, `security`, and static `headers`
+into the same Registry ImportOverlay v2 payload during `fused-cli sync` (while
+dynamic `${bucket.*}` and `${resource.*}` header templates belong on
+`useService()`).
 
 Provider documentation and similarly named vendor extensions are evidence,
 not executable policy. During curation, prefer standard OpenAPI security and
