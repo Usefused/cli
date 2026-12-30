@@ -12,269 +12,159 @@ import (
 	"github.com/Usefused/cli/internal/configfile"
 )
 
-// TestWorkspaceRejectsBucketCredentialState proves generic buckets cannot transport provider credential configuration.
-func TestWorkspaceRejectsBucketCredentialState(t *testing.T) {
-	_, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: workspace
-services:
-  jira:
-    versions: [{version: "v1"}]
-buckets:
-  default:
-    service_config:
-      jira:
-        auth: {auth_type: bearer, token: $TOKEN}
-`), "workspace.yaml")
-	// Strict decoding must reject the retired provider-credential field while preserving generic buckets.
-	if err == nil || !strings.Contains(err.Error(), "field service_config not found") {
-		t.Fatalf("legacy workspace service_config error = %v", err)
-	}
-}
-
-// TestWorkspaceBucketSecretsRemainApplyOnly preserves the generic webhook-secret path without admitting provider auth.
-func TestWorkspaceBucketSecretsRemainApplyOnly(t *testing.T) {
-	t.Setenv("FUSED_TEST_WEBHOOK_SECRET", "resolved-webhook-secret")
-	parsed, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: workspace
-services: {}
-buckets:
-  prod:
-    secrets:
-      webhook_signing: $FUSED_TEST_WEBHOOK_SECRET
-`), "workspace.yaml")
-	// A generic named secret remains valid because it is not provider credential state.
-	if err != nil {
-		t.Fatalf("Parse() error = %v", err)
-	}
-	materials, err := parsed.WorkspaceBucketSecretMaterials()
-	// Apply-time resolution must preserve bucket and key scope without exposing the value in YAML.
-	if err != nil || materials["prod\x00webhook_signing"] != "resolved-webhook-secret" {
-		t.Fatalf("WorkspaceBucketSecretMaterials() = %#v, %v", materials, err)
-	}
-}
-
-// TestWorkspaceBucketSecretsRejectLiteralValue keeps plaintext generic secrets out of workspace YAML.
-func TestWorkspaceBucketSecretsRejectLiteralValue(t *testing.T) {
-	_, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: workspace
-services: {}
-buckets:
-  prod:
-    secrets:
-      webhook_signing: literal
-`), "workspace.yaml")
-	// Only an environment reference may cross the declarative parse boundary.
-	if err == nil || !strings.Contains(err.Error(), "requires a $ENV reference") {
-		t.Fatalf("literal workspace bucket secret error = %v", err)
-	}
-}
-
-// TestAppAuthReferenceRoundTripsSDKAndMCP proves both app kinds preserve one exact Engine-owned credential reference.
-func TestAppAuthReferenceRoundTripsSDKAndMCP(t *testing.T) {
-	for _, kind := range []string{"sdk", "mcp"} {
-		// Shared app parsing must keep the same reference contract for generated and hosted runtimes.
-		t.Run(kind, func(t *testing.T) {
-			language := ""
-			description := ""
-			// Only SDK configs select a generated package language.
-			if kind == "sdk" {
-				language = "language: typescript\n"
-			}
-			// Only MCP configs advertise authored server identity during protocol initialization.
-			if kind == "mcp" {
-				description = "description: Find and coordinate customer support work.\n"
-			}
-			parsed, err := configfile.Parse([]byte(fmt.Sprintf(`apiVersion: fused/v1
-kind: %s
-name: support
-version: 1.0.0
-%s%sservices:
-  confluence:
-    version: v1
-    operations: [issues.list]
-    auth:
-      type: oauth
-      name: confluenceOAuth
-      ref: "${bucket.auth.jira.jiraOAuth}"
-`, kind, description, language)), kind+".yaml")
-			if err != nil {
-				t.Fatalf("Parse() error = %v", err)
-			}
-			config := parsed.SDK
-			// MCP and SDK aliases share one AppConfig transport shape.
-			if kind == "mcp" {
-				config = parsed.MCP
-			}
-			auth := config.Services["confluence"].Auth
-			if auth == nil || auth.Type != "oauth" || auth.Name != "confluenceOAuth" || auth.Ref != "${bucket.auth.jira.jiraOAuth}" {
-				t.Fatalf("auth reference changed: %#v", auth)
-			}
-			payload, err := json.Marshal(config)
-			if err != nil || !strings.Contains(string(payload), `"ref":"${bucket.auth.jira.jiraOAuth}"`) {
-				t.Fatalf("plan JSON lost auth ref: payload=%s err=%v", payload, err)
+// TestParseRejectsYAMLAndNonTSConfigs verifies Fused v1 fails closed on YAML and non-TypeScript config files.
+func TestParseRejectsYAMLAndNonTSConfigs(t *testing.T) {
+	yamlDoc := []byte("apiVersion: fused/v1\nkind: workspace\nservices:\n  stripe:\n    versions: [{version: v1}]\n")
+	for _, filename := range []string{"workspace.yaml", ".fused/services/stripe.yml", "app.YAML"} {
+		t.Run(filename, func(t *testing.T) {
+			_, err := configfile.Parse(yamlDoc, filename)
+			// Every YAML config extension must fail closed with the actionable TypeScript migration message.
+			if err == nil || !strings.Contains(err.Error(), configfile.YAMLNotSupportedMessage) {
+				t.Fatalf("Parse(%q) error = %v, want %q", filename, err, configfile.YAMLNotSupportedMessage)
 			}
 		})
 	}
-}
-
-// TestAppAuthReferenceRejectsInvalidSelectors pins the local syntax and OAuth/OIDC destination boundary.
-func TestAppAuthReferenceRejectsInvalidSelectors(t *testing.T) {
-	tests := []struct{ name, auth, want string }{
-		{name: "static family", auth: `type: basic, name: target, ref: "${bucket.auth.jira.source}"`, want: "requires type oauth or oidc"},
-		{name: "missing target name", auth: `type: oauth, ref: "${bucket.auth.jira.source}"`, want: "requires an exact name"},
-		{name: "padded target name", auth: `type: oauth, name: " target ", ref: "${bucket.auth.jira.source}"`, want: "requires an exact name"},
-		{name: "named bucket", auth: `type: oauth, name: target, ref: "${bucket.prod.auth.jira.source}"`, want: "must use ${bucket.auth.<source-service>.<source-authName>}"},
-		{name: "padded reference", auth: `type: oauth, name: target, ref: " ${bucket.auth.jira.source}"`, want: "must use ${bucket.auth.<source-service>.<source-authName>}"},
-		{name: "missing source auth", auth: `type: oidc, name: target, ref: "${bucket.auth.jira}"`, want: "must name one source service and auth scheme"},
-		{name: "nested source", auth: `type: oauth, name: target, ref: "${bucket.auth.team.jira.source}"`, want: "must name one source service and auth scheme"},
-		{name: "spaced source", auth: `type: oauth, name: target, ref: "${bucket.auth.jira team.source}"`, want: "must name one source service and auth scheme"},
-		{name: "extra terminator", auth: `type: oauth, name: target, ref: "${bucket.auth.jira.source}}"`, want: "must name one source service and auth scheme"},
+	dir := t.TempDir()
+	yamlPath := writeFile(t, dir, ".fused/workspace.yaml", string(yamlDoc))
+	// LoadRun with an explicit YAML file must also fail closed rather than falling back to legacy decoding.
+	if _, err := configfile.LoadRun(yamlPath); err == nil || !strings.Contains(err.Error(), configfile.YAMLNotSupportedMessage) {
+		t.Fatalf("LoadRun(yaml) error = %v", err)
 	}
-	for _, test := range tests {
-		// Each malformed selector passes through the production strict parser.
-		t.Run(test.name, func(t *testing.T) {
-			body := fmt.Sprintf(`apiVersion: fused/v1
-kind: sdk
-name: support
-version: 1.0.0
-language: typescript
-services:
-  confluence:
-    version: v1
-    operations: [issues.list]
-    auth: {%s}
-`, test.auth)
-			_, err := configfile.Parse([]byte(body), "sdk.yaml")
-			if err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("Parse() error = %v, want %q", err, test.want)
-			}
-		})
+	// Non-TypeScript JSON config files must also be rejected in TypeScript-only Fused v1.
+	if _, err := configfile.Parse([]byte(`{"kind":"workspace"}`), "workspace.json"); err == nil || !strings.Contains(err.Error(), "must be TypeScript modules (.ts)") {
+		t.Fatalf("Parse(json) error = %v", err)
 	}
 }
 
-// TestAppServiceSelectionRejectsCompetingAuthorities proves SDK and MCP files share one exactly-one selection invariant.
-func TestAppServiceSelectionRejectsCompetingAuthorities(t *testing.T) {
-	// SDK and MCP documents must reject the same ambiguous physical-operation authority.
-	for _, kind := range []string{"sdk", "mcp"} {
-		// Both app kinds reach the same local validation boundary before any Engine plan request.
-		t.Run(kind, func(t *testing.T) {
-			kindFields := "language: typescript\n"
-			// MCP identity uses a server description instead of a generated package language.
-			if kind == "mcp" {
-				kindFields = "description: Coordinate customer support work.\n"
-			}
-			document := fmt.Sprintf(`apiVersion: fused/v1
-kind: %s
-name: support
-version: 1.0.0
-%sservices:
-  linear:
-    version: v1
-    operations: [issueGet]
-    select_all: true
-`, kind, kindFields)
-			_, err := configfile.Parse([]byte(document), kind+".yaml")
-			// The diagnostic names both competing fields so authors can remove either one deliberately.
-			if err == nil || !strings.Contains(err.Error(), "exactly one of operations or select_all: true") {
-				t.Fatalf("Parse() error = %v", err)
-			}
-		})
-	}
-}
-
+// TestWorkspacePaginationV2IsRejected verifies legacy v2 pagination blocks fail strict TypeScript contract decoding.
 func TestWorkspacePaginationV2IsRejected(t *testing.T) {
-	_, err := configfile.ParseFile("testdata/workspace_pagination_v2.yaml")
-	if err == nil || !strings.Contains(err.Error(), "field type not found") {
-		t.Fatalf("legacy workspace pagination must fail strict YAML decoding, got %v", err)
+	legacyModule := `import { service } from "@fused/services";
+export default service("google-drive", {
+  executionPolicy: {
+    public: false,
+    pagination: {
+      version: 2,
+      type: "cursor",
+      items_path: "files",
+    },
+  },
+});
+`
+	_, err := configfile.Parse([]byte(legacyModule), "fused/services/google-drive.ts")
+	// Strict JSON contract decoding must reject legacy pagination v2 fields fail-closed.
+	if err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("legacy workspace pagination must fail strict decoding, got %v", err)
 	}
 }
 
+// TestWorkspacePaginationV3RoundTripsWithoutCLIInterpretation verifies composable pagination v3 survives TS lowering intact.
 func TestWorkspacePaginationV3RoundTripsWithoutCLIInterpretation(t *testing.T) {
-	payload, err := os.ReadFile(filepath.Join("..", "..", "..", "contract-fixtures", "pagination", "v3_graphql_templates.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	document := fmt.Sprintf(`{"apiVersion":"fused/v1","kind":"workspace","services":{"graphql":{"execution_policy":{"pagination":%s}}}}`, payload)
-	parsed, err := configfile.Parse([]byte(document), "workspace.json")
+	payload := readContractFixture(t, "pagination", "v3_graphql_templates.json")
+	module := fmt.Sprintf(`import { service } from "@fused/services";
+export default service("graphql", {
+  executionPolicy: {
+    pagination: %s,
+  },
+});
+`, payload)
+	parsed, err := configfile.Parse([]byte(module), "fused/services/graphql.ts")
+	// Valid composable pagination v3 must parse cleanly through TS service lowering.
 	if err != nil {
 		t.Fatalf("parse pagination v3: %v", err)
 	}
 	policy := parsed.Workspace.Services["graphql"].ExecutionPolicy.Pagination
+	// GraphQL and continuation sections must survive decoding without structural loss.
 	if policy == nil || policy.GraphQL == nil || len(policy.Continuation) != 1 {
 		t.Fatalf("composable pagination changed: %#v", policy)
 	}
 	encoded, err := json.Marshal(policy)
+	// Marshaling back to wire JSON must succeed so we can compare canonical semantics.
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got, want any
-	if err := json.Unmarshal(encoded, &got); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(payload, &want); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("CLI interpreted pagination v3\ngot:  %s\nwant: %s", encoded, payload)
-	}
+	assertSemanticPayload(t, encoded, payload)
 }
 
+// TestWorkspacePaginationRejectsLegacyFieldsWithoutInventingCompatibility rejects legacy pagination keys fail-closed.
 func TestWorkspacePaginationRejectsLegacyFieldsWithoutInventingCompatibility(t *testing.T) {
-	legacy, err := os.ReadFile(filepath.Join("..", "..", "..", "contract-fixtures", "pagination", "invalid_legacy_shape.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	document := fmt.Sprintf(`{"apiVersion":"fused/v1","kind":"workspace","services":{"legacy":{"execution_policy":{"pagination":%s}}}}`, legacy)
-	_, err = configfile.Parse([]byte(document), "legacy.json")
+	legacy := readContractFixture(t, "pagination", "invalid_legacy_shape.json")
+	module := fmt.Sprintf(`import { service } from "@fused/services";
+export default service("legacy", {
+  executionPolicy: {
+    pagination: %s,
+  },
+});
+`, legacy)
+	_, err := configfile.Parse([]byte(module), "fused/services/legacy.ts")
+	// Unknown legacy fields must fail strict decoding rather than being silently ignored.
 	if err == nil || !strings.Contains(err.Error(), "request_param") {
 		t.Fatalf("legacy pagination fields must be rejected by strict config decoding, got %v", err)
 	}
 }
 
+// TestWorkspacePaginationRejectsLegacyMultipleStrategies rejects legacy multi-strategy pagination blocks.
 func TestWorkspacePaginationRejectsLegacyMultipleStrategies(t *testing.T) {
-	multiple, err := os.ReadFile(filepath.Join("..", "..", "..", "contract-fixtures", "pagination", "invalid_multiple_strategies.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	document := fmt.Sprintf(`{"apiVersion":"fused/v1","kind":"workspace","services":{"mixed":{"execution_policy":{"pagination":%s}}}}`, multiple)
-	_, err = configfile.Parse([]byte(document), "mixed.json")
-	if err == nil || !strings.Contains(err.Error(), "type") {
+	multiple := readContractFixture(t, "pagination", "invalid_multiple_strategies.json")
+	module := fmt.Sprintf(`import { service } from "@fused/services";
+export default service("mixed", {
+  executionPolicy: {
+    pagination: %s,
+  },
+});
+`, multiple)
+	_, err := configfile.Parse([]byte(module), "fused/services/mixed.ts")
+	// Legacy pagination strategy discriminator fields must fail closed.
+	if err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("legacy pagination strategies must be rejected, got %v", err)
 	}
 }
 
+// TestWorkspaceRateLimitV2IsRejected rejects legacy v2 rate-limit payloads on TypeScript service modules.
 func TestWorkspaceRateLimitV2IsRejected(t *testing.T) {
-	payload, err := os.ReadFile(filepath.Join("..", "..", "..", "contract-fixtures", "rate-limit", "v2_mixed.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	document := fmt.Sprintf(`{"apiVersion":"fused/v1","kind":"workspace","services":{"drive":{"execution_policy":{"rate_limit":%s}}}}`, payload)
-	_, err = configfile.Parse([]byte(document), "workspace.json")
-	if err == nil || !strings.Contains(err.Error(), "scope") {
+	payload := readContractFixture(t, "rate-limit", "v2_mixed.json")
+	module := fmt.Sprintf(`import { service } from "@fused/services";
+export default service("drive", {
+  executionPolicy: {
+    rateLimit: %s,
+  },
+});
+`, payload)
+	_, err := configfile.Parse([]byte(module), "fused/services/drive.ts")
+	// Legacy v2 rate-limit fields must fail strict rate-limit v3 decoding.
+	if err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("legacy rate-limit policy must be rejected, got %v", err)
 	}
 }
 
+// TestWorkspaceQuotaAndRetryV3RoundTripWithoutCLIEnforcement proves v3 rateLimit and retry contracts round-trip intact.
 func TestWorkspaceQuotaAndRetryV3RoundTripWithoutCLIEnforcement(t *testing.T) {
 	rateLimit := readContractFixture(t, "rate-limit", "v3_dynamic_headers.json")
 	retry := readContractFixture(t, "retry", "v3_idempotency_predicates.json")
-	document := fmt.Sprintf(`{"apiVersion":"fused/v1","kind":"workspace","services":{"api":{"execution_policy":{"rate_limit":%s,"retry":%s}}}}`, rateLimit, retry)
-	parsed, err := configfile.Parse([]byte(document), "workspace.json")
+	module := fmt.Sprintf(`import { service } from "@fused/services";
+export default service("api", {
+  executionPolicy: {
+    rateLimit: %s,
+    retry: %s,
+  },
+});
+`, rateLimit, retry)
+	parsed, err := configfile.Parse([]byte(module), "fused/services/api.ts")
+	// Canonical v3 quota and retry payloads must parse without CLI reinterpretation.
 	if err != nil {
 		t.Fatalf("parse v3 execution policy: %v", err)
 	}
 	policy := parsed.Workspace.Services["api"].ExecutionPolicy
+	// Both rateLimit and retry blocks must be retained on the lowered execution policy.
 	if policy.RateLimit == nil || policy.Retry == nil {
 		t.Fatalf("v3 policy missing: %#v", policy)
 	}
 	encodedRate, err := json.Marshal(policy.RateLimit)
+	// RateLimit marshaling must succeed for semantic equivalence verification.
 	if err != nil {
 		t.Fatal(err)
 	}
 	encodedRetry, err := json.Marshal(policy.Retry)
+	// Retry marshaling must succeed for semantic equivalence verification.
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,413 +172,376 @@ func TestWorkspaceQuotaAndRetryV3RoundTripWithoutCLIEnforcement(t *testing.T) {
 	assertSemanticPayload(t, encodedRetry, retry)
 }
 
-// TestWorkspaceSignaturePolicyRoundTripsAsSecretReferenceOnly ensures fixture
-// cleanup cannot turn an out-of-band secret reference into persisted material.
+// TestWorkspaceSignaturePolicyRoundTripsAsSecretReferenceOnly ensures signature policy references survive TS lowering unchanged.
 func TestWorkspaceSignaturePolicyRoundTripsAsSecretReferenceOnly(t *testing.T) {
 	signature := readContractFixture(t, "signature", "v1_raw_body_callback_signature.json")
-	document := fmt.Sprintf(`{"apiVersion":"fused/v1","kind":"workspace","services":{"api":{"execution_policy":{"incoming_webhook_config":{"auth_type":"hmac_signature","signature_policy":%s}}}}}`, signature)
-	parsed, err := configfile.Parse([]byte(document), "workspace.json")
+	module := fmt.Sprintf(`import { service } from "@fused/services";
+export default service("api", {
+  executionPolicy: {
+    incomingWebhookConfig: {
+      authType: "hmac_signature",
+      signaturePolicy: %s,
+    },
+  },
+});
+`, signature)
+	parsed, err := configfile.Parse([]byte(module), "fused/services/api.ts")
+	// Valid structured signature policies must parse cleanly via TS lowering.
 	if err != nil {
 		t.Fatalf("parse structured signature policy: %v", err)
 	}
 	policy := parsed.Workspace.Services["api"].ExecutionPolicy.IncomingWebhookConfig.SignaturePolicy
+	// Signature rules must survive decoding without losing secret references.
 	if policy == nil || len(policy.Rules) != 1 {
 		t.Fatalf("structured signature policy missing: %#v", policy)
 	}
 	encoded, err := json.Marshal(policy)
+	// Re-marshaling must match the canonical contract fixture exactly.
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertSemanticPayload(t, encoded, signature)
 }
 
+// readContractFixture loads one canonical JSON contract fixture from the repository root.
 func readContractFixture(t *testing.T, directory, name string) []byte {
 	t.Helper()
 	payload, err := os.ReadFile(filepath.Join("..", "..", "..", "contract-fixtures", directory, name))
+	// Missing fixture files indicate a broken test setup and must fail immediately.
 	if err != nil {
 		t.Fatal(err)
 	}
 	return payload
 }
 
+// assertSemanticPayload verifies two JSON payloads decode to identical structured values.
 func assertSemanticPayload(t *testing.T, gotPayload, wantPayload []byte) {
 	t.Helper()
 	var got, want any
+	// Decode actual payload into generic JSON representation.
 	if err := json.Unmarshal(gotPayload, &got); err != nil {
 		t.Fatal(err)
 	}
+	// Decode expected payload into generic JSON representation.
 	if err := json.Unmarshal(wantPayload, &want); err != nil {
 		t.Fatal(err)
 	}
+	// Compare normalized JSON trees to prove zero semantic drift.
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("policy changed\ngot:  %s\nwant: %s", gotPayload, wantPayload)
 	}
 }
 
+// TestWorkspaceRateLimitRejectsLegacyFieldsWithoutCompatibility rejects legacy strategy keys fail-closed.
 func TestWorkspaceRateLimitRejectsLegacyFieldsWithoutCompatibility(t *testing.T) {
-	payload, err := os.ReadFile(filepath.Join("..", "..", "..", "contract-fixtures", "rate-limit", "invalid_legacy.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	document := fmt.Sprintf(`{"apiVersion":"fused/v1","kind":"workspace","services":{"legacy":{"execution_policy":{"rate_limit":%s}}}}`, payload)
-	_, err = configfile.Parse([]byte(document), "workspace.json")
-	if err == nil || !strings.Contains(err.Error(), "strategy") {
+	payload := readContractFixture(t, "rate-limit", "invalid_legacy.json")
+	module := fmt.Sprintf(`import { service } from "@fused/services";
+export default service("legacy", {
+  executionPolicy: {
+    rateLimit: %s,
+  },
+});
+`, payload)
+	_, err := configfile.Parse([]byte(module), "fused/services/legacy.ts")
+	// Legacy rate-limit fields must be rejected strictly at parse time.
+	if err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("legacy rate-limit fields must be rejected, got %v", err)
 	}
 }
 
+// TestWorkspaceRateLimitLeavesDiscriminatorValidationToEngine keeps Engine responsible for algorithm exclusivity checks.
 func TestWorkspaceRateLimitLeavesDiscriminatorValidationToEngine(t *testing.T) {
-	// Both branches are canonical fields; Engine remains responsible for the
-	// semantic exactly-one-algorithm decision.
 	payload := []byte(`{"version":3,"policies":[{"name":"conflicting","mode":"enforce","unit":"requests","identity":{"inputs":[{"kind":"service_version"}]},"cost":{"default":1,"rules":[]},"algorithm":"fixed_window","fixed_window":{"limit":100,"duration_ms":60000},"token_bucket":{"capacity":10,"refill_units":1,"refill_interval_ms":1000}}]}`)
-	document := fmt.Sprintf(`{"apiVersion":"fused/v1","kind":"workspace","services":{"mixed":{"execution_policy":{"rate_limit":%s}}}}`, payload)
-	parsed, err := configfile.Parse([]byte(document), "workspace.json")
+	module := fmt.Sprintf(`import { service } from "@fused/services";
+export default service("mixed", {
+  executionPolicy: {
+    rateLimit: %s,
+  },
+});
+`, payload)
+	parsed, err := configfile.Parse([]byte(module), "fused/services/mixed.ts")
+	// Both branches use canonical v3 field names, so CLI passes discriminator checks through to Engine.
 	if err != nil {
 		t.Fatalf("CLI must not duplicate Engine discriminator validation: %v", err)
 	}
 	policy := parsed.Workspace.Services["mixed"].ExecutionPolicy.RateLimit.Policies[0]
+	// Neither canonical algorithm branch should be stripped by CLI parsing.
 	if policy.FixedWindow == nil || policy.TokenBucket == nil {
 		t.Fatalf("CLI normalized known algorithm branches: %#v", policy)
 	}
 }
 
-func TestLoadRun_SingleSDKFile(t *testing.T) {
-	path := writeFile(t, t.TempDir(), "fused.yaml", `
-apiVersion: fused/v1
-kind: sdk
-name: security-detection
-version: "1.2.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations:
-      - listLogEvents
-      - getUser
+// TestLoadRun_SingleServiceFile verifies full serviceId, versions, serviceVersionId, and deprecations lower cleanly.
+func TestLoadRun_SingleServiceFile(t *testing.T) {
+	path := writeFile(t, t.TempDir(), "fused/services/okta.ts", `
+import { service } from "@fused/services";
+
+export default service("okta", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  versions: [
+    {
+      version: "2026-07-01",
+      serviceVersionId: "10000000-0000-0000-0000-000000000001",
+    },
+    "2026-08-01",
+  ],
+  deprecations: [
+    {
+      version: "2026-07-01",
+      deletionDate: "2026-10-01",
+      reason: "migration",
+    },
+  ],
+});
 `)
 
 	run, err := configfile.LoadRun(path)
-	if err != nil {
-		t.Fatalf("LoadRun failed: %v", err)
-	}
-	if len(run.Configs) != 1 {
-		t.Fatalf("expected 1 config, got %d", len(run.Configs))
-	}
-
-	cfg := run.Configs[0]
-	assertSingleSDKConfig(t, cfg)
-}
-
-func assertSingleSDKConfig(t *testing.T, cfg *configfile.ParsedConfig) {
-	t.Helper()
-	if cfg.Kind != configfile.KindSDK {
-		t.Fatalf("kind: got %q", cfg.Kind)
-	}
-	if cfg.ConfigKey != "sdk:security-detection:1.2.0" {
-		t.Errorf("config key: got %q", cfg.ConfigKey)
-	}
-	if cfg.SDK.Services["okta"].Version != "2026-07-01" {
-		t.Errorf("service version was not parsed: %+v", cfg.SDK.Services["okta"])
-	}
-	if got := cfg.SDK.Services["okta"].Operations; len(got) != 2 || got[0] != "listLogEvents" || got[1] != "getUser" {
-		t.Errorf("operations were not parsed: %+v", got)
-	}
-	if cfg.SourceHash == "" || !strings.HasPrefix(cfg.SourceHash, "sha256:") {
-		t.Errorf("expected sha256 source hash, got %q", cfg.SourceHash)
-	}
-}
-
-func TestLoadRun_SDKServiceVersionIsOptional(t *testing.T) {
-	path := writeFile(t, t.TempDir(), "security.yaml", `
-apiVersion: fused/v1
-kind: sdk
-name: security-detection
-version: "1.2.0"
-language: typescript
-services:
-  okta:
-    operations:
-      - listLogEvents
-`)
-
-	run, err := configfile.LoadRun(path)
-	if err != nil {
-		t.Fatalf("LoadRun failed: %v", err)
-	}
-	if got := run.Configs[0].SDK.Services["okta"].Version; got != "" {
-		t.Fatalf("expected omitted SDK service version to remain empty before Engine plan, got %q", got)
-	}
-}
-
-func TestLoadRun_SingleWorkspaceFile(t *testing.T) {
-	path := writeFile(t, t.TempDir(), "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  okta:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions:
-      - version: "2026-07-01"
-        service_version_id: "10000000-0000-0000-0000-000000000001"
-      - version: "2026-08-01"
-deprecations:
-  - service_id: "00000000-0000-0000-0000-000000000001"
-    version: "2026-07-01"
-    effective_at: "2026-10-01"
-    reason: "migration"
-`)
-
-	run, err := configfile.LoadRun(path)
+	// Valid TypeScript service module must lower into a canonical workspace config.
 	if err != nil {
 		t.Fatalf("LoadRun failed: %v", err)
 	}
 	assertWorkspaceConfigParsed(t, run.Configs[0])
 }
 
+// assertWorkspaceConfigParsed verifies serviceId, versions, serviceVersionId, and deprecations after lowering.
 func assertWorkspaceConfigParsed(t *testing.T, cfg *configfile.ParsedConfig) {
 	t.Helper()
+	// Lowered service module must route through the workspace plan/apply surface.
 	if cfg.Kind != configfile.KindWorkspace {
 		t.Fatalf("kind: got %q", cfg.Kind)
 	}
+	// ConfigKey must identify the workspace singleton.
 	if cfg.ConfigKey != "workspace" {
 		t.Errorf("config key: got %q", cfg.ConfigKey)
 	}
 	versions := cfg.Workspace.Services["okta"].Versions
-	if len(versions) != 2 || versions[0].Version != "2026-07-01" {
+	// Both object and string shorthand version entries must preserve declared order.
+	if len(versions) != 2 || versions[0].Version != "2026-07-01" || versions[1].Version != "2026-08-01" {
 		t.Errorf("versions: got %+v", versions)
 	}
+	// Immutable service UUID must survive lowering.
 	if got := cfg.Workspace.Services["okta"].ServiceID; got != "00000000-0000-0000-0000-000000000001" {
 		t.Errorf("service_id: got %q", got)
 	}
+	// Immutable version UUID must survive lowering on the matching version entry.
 	if got := versions[0].ServiceVersionID; got != "10000000-0000-0000-0000-000000000001" {
 		t.Errorf("service_version_id not parsed: %+v", versions)
 	}
-	if got := cfg.Workspace.Deprecations; len(got) != 1 || got[0].EffectiveAt != "2026-10-01" {
+	// Deprecation deletionDate must map onto EffectiveAt and inherit serviceId.
+	if got := cfg.Workspace.Deprecations; len(got) != 1 || got[0].EffectiveAt != "2026-10-01" || got[0].ServiceID != "00000000-0000-0000-0000-000000000001" {
 		t.Errorf("deprecations not parsed: %+v", got)
 	}
 }
 
+// TestLoadRun_WorkspaceAllowsSlugOnlyService verifies omitted from and serviceId default to an Engine-backed service.
 func TestLoadRun_WorkspaceAllowsSlugOnlyService(t *testing.T) {
-	path := writeFile(t, t.TempDir(), "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  okta:
-    versions: [{version: "2026-07-01"}]
+	path := writeFile(t, t.TempDir(), "fused/services/okta.ts", `
+import { service } from "@fused/services";
+
+export default service("okta", {
+  version: "2026-07-01",
+});
 `)
 
 	run, err := configfile.LoadRun(path)
+	// Minimal Engine-backed service module with only slug and version must parse cleanly.
 	if err != nil {
 		t.Fatalf("LoadRun failed: %v", err)
 	}
+	// ServiceID remains empty until Engine plan resolves or sync captures it.
 	if got := run.Configs[0].Workspace.Services["okta"].ServiceID; got != "" {
 		t.Fatalf("expected slug-only service_id to remain empty before Engine plan, got %q", got)
 	}
 }
 
+// TestWorkspaceExecutionPolicyTimeoutValidation verifies timeoutMs accepts positive integers and rejects zero.
 func TestWorkspaceExecutionPolicyTimeoutValidation(t *testing.T) {
-	valid := writeFile(t, t.TempDir(), "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  stripe:
-    execution_policy:
-      timeout_ms: 45000
+	valid := writeFile(t, t.TempDir(), "fused/services/stripe.ts", `
+import { service } from "@fused/services";
+export default service("stripe", {
+  executionPolicy: {
+    timeoutMs: 45000,
+  },
+});
 `)
 	parsed, err := configfile.ParseFile(valid)
+	// Positive timeoutMs must pass validation and preserve exact value.
 	if err != nil {
-		t.Fatalf("valid timeout_ms: %v", err)
+		t.Fatalf("valid timeoutMs: %v", err)
 	}
 	timeoutMs := parsed.Workspace.Services["stripe"].ExecutionPolicy.TimeoutMs
+	// Timeout pointer must hold the configured millisecond value.
 	if timeoutMs == nil || *timeoutMs != 45000 {
 		t.Fatalf("timeout_ms = %v, want 45000", timeoutMs)
 	}
 
-	invalid := writeFile(t, t.TempDir(), "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  stripe:
-    execution_policy:
-      timeout_ms: 0
+	invalid := writeFile(t, t.TempDir(), "fused/services/stripe.ts", `
+import { service } from "@fused/services";
+export default service("stripe", {
+  executionPolicy: {
+    timeoutMs: 0,
+  },
+});
 `)
+	// Zero timeoutMs must fail closed during parsing.
 	if _, err := configfile.ParseFile(invalid); err == nil || !strings.Contains(err.Error(), "timeout_ms") {
 		t.Fatalf("invalid timeout error = %v", err)
 	}
 }
 
+// TestWorkspaceExecutionPolicyServerVariablesValidation enforces safe serverVariables keys and values.
 func TestWorkspaceExecutionPolicyServerVariablesValidation(t *testing.T) {
-	valid := writeFile(t, t.TempDir(), "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  confluence:
-    execution_policy:
-      server_variables:
-        your-domain: acme
-        region: eu1
+	valid := writeFile(t, t.TempDir(), "fused/services/confluence.ts", `
+import { service } from "@fused/services";
+export default service("confluence", {
+  executionPolicy: {
+    serverVariables: {
+      "your-domain": "acme",
+      region: "eu1",
+    },
+  },
+});
 `)
 	parsed, err := configfile.ParseFile(valid)
+	// Valid serverVariables map must parse without altering keys or values.
 	if err != nil {
-		t.Fatalf("valid server_variables: %v", err)
+		t.Fatalf("valid serverVariables: %v", err)
 	}
 	variables := parsed.Workspace.Services["confluence"].ExecutionPolicy.ServerVariables
+	// Both server variable entries must survive lowering verbatim.
 	if !reflect.DeepEqual(variables, map[string]string{"your-domain": "acme", "region": "eu1"}) {
 		t.Fatalf("server_variables = %#v", variables)
 	}
 
 	invalidCases := []string{
-		"bad name: acme",
-		"tenant: evil/path",
+		`"bad name": "acme"`,
+		`tenant: "evil/path"`,
 	}
-	for _, variablesYAML := range invalidCases {
-		path := writeFile(t, t.TempDir(), "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  confluence:
-    execution_policy:
-      server_variables:
-        `+variablesYAML+`
-`)
+	for _, entry := range invalidCases {
+		path := writeFile(t, t.TempDir(), "fused/services/confluence.ts", fmt.Sprintf(`
+import { service } from "@fused/services";
+export default service("confluence", {
+  executionPolicy: {
+    serverVariables: {
+      %s,
+    },
+  },
+});
+`, entry))
+		// Malformed serverVariables names or path-traversing values must fail closed.
 		if _, err := configfile.ParseFile(path); err == nil || !strings.Contains(err.Error(), "server_variables") {
-			t.Fatalf("invalid server_variables %q error = %v", variablesYAML, err)
+			t.Fatalf("invalid serverVariables %q error = %v", entry, err)
 		}
 	}
 }
 
-// ─── kind: webhook services[*].secret: ${bucket.<name>.secret.<key>} grammar ──
-// (migrated from the removed runtime_config.webhooks -- see
-// plans/plan-webhook-kind.md; no backward compatibility, so these now
-// exercise kind: webhook's identical secret-ref grammar instead.)
-
-// TestWebhookSecret_AcceptsExplicitBucketForm proves the full
-// "${bucket.<name>.secret.<key>}" reference parses without error -- this is a
-// syntax check only; Engine apply is the authority on whether the bucket
-// actually exists.
-func TestWebhookSecret_AcceptsExplicitBucketForm(t *testing.T) {
-	path := writeFile(t, t.TempDir(), "webhook.yaml", `
-apiVersion: fused/v1
-kind: webhook
-name: repo-a
-services:
-  github:
-    secret: "${bucket.prod.secret.webhook_signing}"
-`)
-	if _, err := configfile.ParseFile(path); err != nil {
-		t.Fatalf("expected explicit ${bucket.<name>.secret.<key>} to parse, got %v", err)
-	}
-}
-
-// TestWebhookSecret_AcceptsDefaultBucketShorthand proves the
-// bucket-name-omitted shorthand "${bucket.secret.<key>}" also parses.
-func TestWebhookSecret_AcceptsDefaultBucketShorthand(t *testing.T) {
-	path := writeFile(t, t.TempDir(), "webhook.yaml", `
-apiVersion: fused/v1
-kind: webhook
-name: repo-a
-services:
-  github:
-    secret: "${bucket.secret.webhook_signing}"
-`)
-	if _, err := configfile.ParseFile(path); err != nil {
-		t.Fatalf("expected default-bucket shorthand to parse, got %v", err)
-	}
-}
-
-// TestWebhookSecret_RejectsLiteralValue proves literals cannot bypass webhook reference validation.
-func TestWebhookSecret_RejectsLiteralValue(t *testing.T) {
-	path := writeFile(t, t.TempDir(), "webhook.yaml", `
-apiVersion: fused/v1
-kind: webhook
-name: repo-a
-services:
-  github:
-    secret: "whsec_literal_value"
-`)
-	_, err := configfile.ParseFile(path)
-	if err == nil || !strings.Contains(err.Error(), `"${bucket.<name>.secret.<key>}"`) {
-		t.Fatalf("expected a malformed secret reference to be rejected, got %v", err)
-	}
-}
-
-// TestWorkspaceProfileMaterialsResolvesBindingEnvOutOfBand proves plan
-// data keeps the env reference while apply receives the local resolved value.
+// TestWorkspaceProfileMaterialsResolvesBindingEnvOutOfBand proves plan data keeps env references while apply resolves them locally.
 func TestWorkspaceProfileMaterialsResolvesBindingEnvOutOfBand(t *testing.T) {
 	t.Setenv("SHOPIFY_API_VERSION", "2026-07")
-	path := writeFile(t, t.TempDir(), "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  shopify:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions:
-      - version: "2026-07-01"
-        connection_profiles:
-          - auth_type: oauth
-            profile:
-              auth_type: oauth
-              resource_input:
-                fields: [{name: shop, required: true}]
-                base_url_template: "https://{shop}.myshopify.com"
-                resource_type: shop
-                allowed_hosts: ["*.myshopify.com"]
-              bindings:
-                - value: $SHOPIFY_API_VERSION
-                  location: header
-                  name: X-Shopify-API-Version
-                  mode: force
+	t.Setenv("SHOPIFY_REGION", "us-east")
+	path := writeFile(t, t.TempDir(), "fused/services/shopify.ts", `
+import { service } from "@fused/services";
+
+export default service("shopify", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  versions: [
+    {
+      version: "2026-07-01",
+      connectionProfiles: [
+        {
+          authType: "oauth",
+          profile: {
+            authType: "oauth",
+            resourceInput: {
+              fields: [{ name: "shop", required: true }],
+              baseUrlTemplate: "https://{shop}.myshopify.com",
+              resourceType: "shop",
+              allowedHosts: ["*.myshopify.com"],
+            },
+            bindings: [
+              {
+                value: "$SHOPIFY_API_VERSION",
+                location: "header",
+                name: "X-Shopify-API-Version",
+                mode: "force",
+              },
+              {
+                value: "${env.SHOPIFY_REGION}",
+                location: "header",
+                name: "X-Shopify-Region",
+                mode: "force",
+              },
+            ],
+          },
+        },
+      ],
+    },
+  ],
+});
 `)
 	parsed, err := configfile.ParseFile(path)
+	// Valid TypeScript connection profile with env binding references must parse cleanly.
 	if err != nil {
 		t.Fatalf("ParseFile failed: %v", err)
 	}
 	materials, err := parsed.WorkspaceProfileMaterials()
+	// Apply-time material extraction must resolve both $VAR and ${env.VAR} references from environment.
 	if err != nil {
 		t.Fatalf("WorkspaceProfileMaterials: %v", err)
 	}
-	if materials["shopify"].BindingValues["SHOPIFY_API_VERSION"] != "2026-07" {
+	// Both resolved binding values must be present for apply handoff.
+	if materials["shopify"].BindingValues["SHOPIFY_API_VERSION"] != "2026-07" ||
+		materials["shopify"].BindingValues["SHOPIFY_REGION"] != "us-east" {
 		t.Fatalf("profile binding env was not handed off: %#v", materials["shopify"])
 	}
 }
 
-// TestWorkspaceConnectionProfileDetachRequiresExclusiveIntent protects bucket
-// routing from a config that simultaneously requests replacement and removal.
+// TestWorkspaceConnectionProfileDetachRequiresExclusiveIntent prevents simultaneous profile replacement and reset.
 func TestWorkspaceConnectionProfileDetachRequiresExclusiveIntent(t *testing.T) {
 	dir := t.TempDir()
-	valid := writeFile(t, dir, "detach.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  jira:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions:
-      - version: "2026-07-01"
-        connection_profiles:
-          - auth_type: oauth
-            reset: true
+	valid := writeFile(t, dir, "detach.ts", `
+import { service } from "@fused/services";
+export default service("jira", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  versions: [
+    {
+      version: "2026-07-01",
+      connectionProfiles: [
+        { authType: "oauth", reset: true },
+      ],
+    },
+  ],
+});
 `)
+	// Standalone reset intent must be accepted.
 	if _, err := configfile.ParseFile(valid); err != nil {
 		t.Fatalf("valid profile detach: %v", err)
 	}
-	conflict := writeFile(t, dir, "detach-conflict.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  jira:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions:
-      - version: "2026-07-01"
-        connection_profiles:
-          - auth_type: oauth
-            profile_id: "00000000-0000-0000-0000-000000000002"
-            reset: true
+	conflict := writeFile(t, dir, "detach-conflict.ts", `
+import { service } from "@fused/services";
+export default service("jira", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  versions: [
+    {
+      version: "2026-07-01",
+      connectionProfiles: [
+        {
+          authType: "oauth",
+          profileId: "00000000-0000-0000-0000-000000000002",
+          reset: true,
+        },
+      ],
+    },
+  ],
+});
 `)
+	// Combining reset: true with profileId must fail closed.
 	if _, err := configfile.ParseFile(conflict); err == nil {
-		t.Fatal("profile detach with profile_id was accepted")
+		t.Fatal("profile detach with profileId was accepted")
 	}
 }
 
+// TestWorkspaceConnectionProfileValidatesOAuth2FlowSelection verifies allowed OAuth2 flow choices and authType coupling.
 func TestWorkspaceConnectionProfileValidatesOAuth2FlowSelection(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -705,6 +558,7 @@ func TestWorkspaceConnectionProfileValidatesOAuth2FlowSelection(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			path := writeOAuth2FlowWorkspace(t, test.auth, test.flow)
 			_, err := configfile.ParseFile(path)
+			// Parse result must match the expected flow validation outcome.
 			if (err != nil) != test.wantErr {
 				t.Fatalf("ParseFile error = %v, wantErr %v", err, test.wantErr)
 			}
@@ -712,72 +566,92 @@ func TestWorkspaceConnectionProfileValidatesOAuth2FlowSelection(t *testing.T) {
 	}
 }
 
-// TestWorkspaceVersionRetainsInlineOAuthProfileWithTimeout proves the live Jira config shape survives CLI parsing.
+// TestWorkspaceVersionRetainsInlineOAuthProfileWithTimeout proves the live Jira config shape survives TS parsing intact.
 func TestWorkspaceVersionRetainsInlineOAuthProfileWithTimeout(t *testing.T) {
 	parsed, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: workspace
-services:
-  jira:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions:
-      - version: "2026-08-01"
-        service_version_id: "00000000-0000-0000-0000-000000000002"
-        execution_policy: {timeout_ms: 60000}
-        connection_profiles:
-          - auth_type: oauth
-            profile:
-              auth_type: oauth
-              auth_name: JiraOAuth
-              oauth2_flow: authorizationCode
-              resource_discovery:
-                version: 1
-                stage: post_auth
-                operation_id: getAccessibleResources
-                server: api
-                id_path: "$[*].id"
-                name_path: "$[*].name"
-                scopes_path: "$[*].scopes"
-                base_url_template: "https://api.atlassian.com/ex/jira/{id}"
-                resource_type: jira_site
-                auto_run: after_oauth_callback
-                lifecycle: authoritative
-                allowed_hosts: [api.atlassian.com]
-              bindings:
-                - value: "${resource.base_url}"
-                  location: base_url
-                  mode: force
-                  operations: [listProjects, listCreateIssueTypes, getCreateFieldMetadata, createIssue]
-`), "workspace.yaml")
-	// Valid raw entries must survive CLI parsing without Engine-owned reinterpretation.
+import { service } from "@fused/services";
+
+export default service("jira", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  versions: [
+    {
+      version: "2026-08-01",
+      serviceVersionId: "00000000-0000-0000-0000-000000000002",
+      executionPolicy: { timeoutMs: 60000 },
+      connectionProfiles: [
+        {
+          authType: "oauth",
+          profile: {
+            authType: "oauth",
+            authName: "JiraOAuth",
+            oauth2Flow: "authorizationCode",
+            resourceDiscovery: {
+              version: 1,
+              stage: "post_auth",
+              operationId: "getAccessibleResources",
+              server: "api",
+              idPath: "$[*].id",
+              namePath: "$[*].name",
+              scopesPath: "$[*].scopes",
+              baseUrlTemplate: "https://api.atlassian.com/ex/jira/{id}",
+              resourceType: "jira_site",
+              autoRun: "after_oauth_callback",
+              lifecycle: "authoritative",
+              allowedHosts: ["api.atlassian.com"],
+            },
+            bindings: [
+              {
+                value: "${resource.base_url}",
+                location: "base_url",
+                mode: "force",
+                operations: ["listProjects", "listCreateIssueTypes", "getCreateFieldMetadata", "createIssue"],
+              },
+            ],
+          },
+        },
+      ],
+    },
+  ],
+});
+`), "fused/services/jira.ts")
+	// Valid raw profile entries must survive TS parsing without Engine-owned reinterpretation.
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
 	version := parsed.Workspace.Services["jira"].Versions[0]
 	assertJiraVersionPolicyFixture(t, version.ExecutionPolicy)
 	profile := decodeJiraProfileFixture(t, version.ConnectionProfiles)
+	// Lowered Jira profile must match the exact expected snake_case wire contract.
 	if !reflect.DeepEqual(profile, expectedJiraProfileFixture()) {
 		t.Fatalf("inline Jira profile changed: %#v", profile)
 	}
 }
 
-// TestWorkspaceConnectionProfileRetainsOuterAuthName proves the raw CLI transport preserves Registry selection identity beside an inline profile.
+// TestWorkspaceConnectionProfileRetainsOuterAuthName proves outer authName survives TS parsing alongside nested profile identity.
 func TestWorkspaceConnectionProfileRetainsOuterAuthName(t *testing.T) {
 	parsed, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: workspace
-services:
-  jira:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions:
-      - version: "2026-08-01"
-        connection_profiles:
-          - auth_type: oauth
-            auth_name: JiraOAuth
-            profile:
-              auth_type: oauth
-              auth_name: JiraOAuth
-`), "workspace.yaml")
+import { service } from "@fused/services";
+
+export default service("jira", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  versions: [
+    {
+      version: "2026-08-01",
+      connectionProfiles: [
+        {
+          authType: "oauth",
+          authName: "JiraOAuth",
+          profile: {
+            authType: "oauth",
+            authName: "JiraOAuth",
+          },
+        },
+      ],
+    },
+  ],
+});
+`), "fused/services/jira.ts")
+	// Valid outer authName selector must parse cleanly.
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
@@ -826,32 +700,37 @@ type jiraBindingFixture struct {
 // assertJiraVersionPolicyFixture requires only the intended local timeout.
 func assertJiraVersionPolicyFixture(t *testing.T, policy *configfile.ExecutionPolicy) {
 	t.Helper()
+	// Timeout must survive lowering without defaulting or altering value.
 	if policy == nil || policy.TimeoutMs == nil || *policy.TimeoutMs != 60000 {
 		t.Fatalf("timeout-only version policy was not retained: %#v", policy)
 	}
+	// Unspecified retry fields must remain nil.
 	if policy.Retry != nil || policy.RetryConfig != nil {
 		t.Fatalf("unexpected retry policy: %#v", policy)
 	}
 }
 
-// decodeJiraProfileFixture extracts the exact inline profile from raw CLI config data.
+// decodeJiraProfileFixture extracts the exact inline profile from lowered CLI config data.
 func decodeJiraProfileFixture(t *testing.T, intents []map[string]interface{}) jiraProfileFixture {
 	t.Helper()
+	// Exactly one oauth profile intent must be present.
 	if len(intents) != 1 || intents[0]["auth_type"] != "oauth" {
 		t.Fatalf("inline OAuth profile intent was not retained: %#v", intents)
 	}
 	encoded, err := json.Marshal(intents[0]["profile"])
+	// Re-encoding nested profile map must succeed for typed comparison.
 	if err != nil {
 		t.Fatal(err)
 	}
 	var profile jiraProfileFixture
+	// Decoding into the typed contract verifies exact wire key names.
 	if err := json.Unmarshal(encoded, &profile); err != nil {
 		t.Fatal(err)
 	}
 	return profile
 }
 
-// expectedJiraProfileFixture returns the tenant-neutral routing contract owned by workspace YAML.
+// expectedJiraProfileFixture returns the tenant-neutral routing contract expected by Engine.
 func expectedJiraProfileFixture() jiraProfileFixture {
 	return jiraProfileFixture{
 		AuthType: "oauth", AuthName: "JiraOAuth", OAuth2Flow: "authorizationCode",
@@ -868,530 +747,231 @@ func expectedJiraProfileFixture() jiraProfileFixture {
 	}
 }
 
+// writeOAuth2FlowWorkspace creates a TypeScript service fixture testing a single authType/oauth2Flow pair.
 func writeOAuth2FlowWorkspace(t *testing.T, authType, flow string) string {
 	t.Helper()
-	return writeFile(t, t.TempDir(), "workspace.yaml", fmt.Sprintf(`
-apiVersion: fused/v1
-kind: workspace
-services:
-  example:
-    versions:
-      - version: "v1"
-        connection_profiles:
-          - auth_type: %s
-            profile:
-              auth_type: %s
-              oauth2_flow: %s
+	return writeFile(t, t.TempDir(), "fused/services/example.ts", fmt.Sprintf(`
+import { service } from "@fused/services";
+export default service("example", {
+  versions: [
+    {
+      version: "v1",
+      connectionProfiles: [
+        {
+          authType: %q,
+          profile: {
+            authType: %q,
+            oauth2Flow: %q,
+          },
+        },
+      ],
+    },
+  ],
+});
 `, authType, authType, flow))
 }
 
-func TestLoadRun_DiscoversFusedFolderInOrder(t *testing.T) {
+// TestLoadRun_DiscoversTypeScriptFoldersInOrder verifies services precede apps and grants, while ignoring legacy YAML files.
+func TestLoadRun_DiscoversTypeScriptFoldersInOrder(t *testing.T) {
 	dir := t.TempDir()
-	writeFile(t, dir, ".fused/workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  okta:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions: [{version: "2026-07-01"}]
-`)
-	writeFile(t, dir, ".fused/sdks/security.yaml", `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
-`)
+	writeServiceModule(t, dir, "fused/services/okta.ts", "okta")
+	writeAppModule(t, dir, "fused/apps/security.ts", "security", "1.0.0")
+	writeGrantModule(t, dir, "fused/grants/ci.ts", "ci-runner")
+	// Legacy YAML files under .fused/ must be ignored completely by default discovery.
+	writeFile(t, dir, ".fused/workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices:\n  legacy:\n    versions: [{version: v1}]\n")
 
 	oldwd, err := os.Getwd()
+	// Capture current directory so cleanup restores process state reliably.
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	// Enter fixture directory to test default TypeScript discovery.
 	if err := os.Chdir(dir); err != nil {
 		t.Fatal(err)
 	}
 
 	run, err := configfile.LoadRun("")
+	// Services, apps, and grants must all be discovered cleanly without reading legacy YAML.
 	if err != nil {
 		t.Fatalf("LoadRun failed: %v", err)
 	}
-	if len(run.Configs) != 2 {
-		t.Fatalf("expected 2 configs, got %d", len(run.Configs))
+	// Discovery must yield workspace, then app, then grant in deterministic dependency order.
+	if len(run.Configs) != 3 {
+		t.Fatalf("expected 3 configs, got %d", len(run.Configs))
 	}
-	if run.Configs[0].Kind != configfile.KindWorkspace || run.Configs[1].Kind != configfile.KindSDK {
-		t.Fatalf("expected workspace before sdk, got %q then %q", run.Configs[0].Kind, run.Configs[1].Kind)
+	// Ordering guarantees services plan before apps, and apps plan before grants.
+	if run.Configs[0].Kind != configfile.KindWorkspace ||
+		run.Configs[1].Kind != configfile.KindUnifiedApp ||
+		run.Configs[2].Kind != configfile.KindGrant {
+		t.Fatalf("unexpected kind order: %q, %q, %q", run.Configs[0].Kind, run.Configs[1].Kind, run.Configs[2].Kind)
+	}
+	// Legacy YAML service must never leak into the discovered workspace config.
+	if _, leaked := run.Configs[0].Workspace.Services["legacy"]; leaked {
+		t.Fatalf("legacy .fused/workspace.yaml leaked into discovery: %#v", run.Configs[0].Workspace.Services)
 	}
 }
 
+// TestLoadRun_RejectsDuplicateConfigIdentities prevents two app modules from declaring the same name and version.
 func TestLoadRun_RejectsDuplicateConfigIdentities(t *testing.T) {
 	dir := t.TempDir()
-	writeSDK(t, dir, ".fused/sdks/one.yaml", "security")
-	writeSDK(t, dir, ".fused/sdks/two.yaml", "security")
+	writeAppModule(t, dir, "fused/apps/one.ts", "security", "1.0.0")
+	writeAppModule(t, dir, "fused/apps/two.ts", "security", "1.0.0")
 
 	oldwd, err := os.Getwd()
+	// Capture current directory so cleanup restores process state reliably.
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	// Enter fixture directory to exercise duplicate identity rejection.
 	if err := os.Chdir(dir); err != nil {
 		t.Fatal(err)
 	}
 
 	_, err = configfile.LoadRun("")
+	// Duplicate immutable identities must fail closed before planning.
 	if err == nil || !strings.Contains(err.Error(), "duplicate config identity") {
 		t.Fatalf("expected duplicate config identity error, got %v", err)
 	}
 }
 
-func TestLoadRun_DiscoversVersionedSDKAndMCPConfigs(t *testing.T) {
+// TestLoadRun_DiscoversMultipleUnifiedAppVersions verifies distinct immutable app versions coexist cleanly.
+func TestLoadRun_DiscoversMultipleUnifiedAppVersions(t *testing.T) {
 	dir := t.TempDir()
-	writeSDK(t, dir, ".fused/sdks/security-v1.yaml", "security")
-	writeFile(t, dir, ".fused/sdks/security-v2.yaml", `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "2.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
-`)
-	writeFile(t, dir, ".fused/mcps/security.yaml", `
-apiVersion: fused/v1
-kind: mcp
-name: security
-version: "1.0.0"
-description: Search and review security events in Okta.
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
-`)
+	writeAppModule(t, dir, "fused/apps/security-v1.ts", "security", "1.0.0")
+	writeAppModule(t, dir, "fused/apps/security-v2.ts", "security", "2.0.0")
 
 	oldwd, err := os.Getwd()
+	// Capture current directory so cleanup restores process state reliably.
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	// Enter fixture directory to verify multi-version discovery.
 	if err := os.Chdir(dir); err != nil {
 		t.Fatal(err)
 	}
 
 	run, err := configfile.LoadRun("")
+	// Distinct versions of the same app family must both load cleanly.
 	if err != nil {
 		t.Fatalf("LoadRun failed: %v", err)
 	}
-	if len(run.Configs) != 3 {
-		t.Fatalf("expected two SDK versions and one MCP config, got %d", len(run.Configs))
-	}
-	if run.Configs[2].ConfigKey != "mcp:security:1.0.0" {
-		t.Fatalf("expected discovered MCP config, got %#v", run.Configs[2])
+	// Expect exactly two versioned app configs in deterministic order.
+	if len(run.Configs) != 2 || run.Configs[0].ConfigKey != "unified_app:security:1.0.0" || run.Configs[1].ConfigKey != "unified_app:security:2.0.0" {
+		t.Fatalf("unexpected discovered configs: %#v", run.Configs)
 	}
 }
 
-func TestLoadRun_RejectsInvalidFiles(t *testing.T) {
-	tests := map[string]string{
-		"unknown kind": `
-apiVersion: fused/v1
-kind: service
-`,
-		"invalid language": `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: ruby
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
-`,
-		"invalid target": `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: typescript
-target: mobile
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
-`,
-		"malformed sdk service": `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-`,
-		"legacy endpoints key rejected": `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    endpoints: ["listLogEvents"]
-`,
-	}
-
-	for name, body := range tests {
-		t.Run(name, func(t *testing.T) {
-			path := writeFile(t, t.TempDir(), "fused.yaml", body)
-			if _, err := configfile.LoadRun(path); err == nil {
-				t.Fatal("expected validation error")
-			}
-		})
-	}
-}
-
-// TestParseAllowsSDKServiceWithOnlyWebhookEvents verifies inbound-only SDKs need no unrelated operation grant.
-func TestParseAllowsSDKServiceWithOnlyWebhookEvents(t *testing.T) {
-	data := []byte(`
-apiVersion: fused/v1
-kind: sdk
-name: payments
-version: "1.0.0"
-language: typescript
-webhook_attachment: payments-webhooks
-services:
-  stripe:
-    version: "2026-09-01"
-    webhooks: [payment.succeeded, payment.failed]
-`)
-	parsed, err := configfile.Parse(data, "payments.yaml")
-	if err != nil {
-		t.Fatalf("Parse event-only SDK: %v", err)
-	}
-	if parsed.SDK == nil || len(parsed.SDK.Services["stripe"].Operations) != 0 {
-		t.Fatalf("unexpected event-only SDK: %#v", parsed.SDK)
-	}
-}
-
-// TestParseAllowsMCPServiceWithOnlyExplicitWebhookEvents proves an MCP can expose a finite event-resource surface.
-func TestParseAllowsMCPServiceWithOnlyExplicitWebhookEvents(t *testing.T) {
-	data := []byte(`
-apiVersion: fused/v1
-kind: mcp
-name: payments
-version: "1.0.0"
-description: Receive payment events.
-webhook_attachment: payments-events
-services:
-  stripe:
-    version: "2026-09-01"
-    webhooks: [payment.succeeded]
-`)
-	parsed, err := configfile.Parse(data, "payments.yaml")
-	// Explicit events and their attachment are sufficient even without callable operations.
-	if err != nil || parsed.MCP == nil || parsed.MCP.Services["stripe"].Webhooks[0] != "payment.succeeded" {
-		t.Fatalf("unexpected event-only MCP parse: parsed=%#v err=%v", parsed.MCP, err)
-	}
-}
-
-func writeSDK(t *testing.T, dir, rel, name string) {
-	t.Helper()
-	writeFile(t, dir, rel, `
-apiVersion: fused/v1
-kind: sdk
-name: `+name+`
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
-`)
-}
-
-func writeFile(t *testing.T, dir, rel, body string) string {
-	t.Helper()
-	path := filepath.Join(dir, rel)
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(strings.TrimSpace(body)+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-func TestParseRejectsRetiredAppFields(t *testing.T) {
-	for name, body := range map[string]string{
-		"numeric version": "kind: sdk\nversion: 1\nname: reader\nsdkVersion: 1.0.0\nlanguage: typescript\nservices: {}\n",
-		"sdkVersion":      "apiVersion: fused/v1\nkind: sdk\nname: reader\nversion: 1.0.0\nsdkVersion: 1.0.0\nlanguage: typescript\nservices: {}\n",
-		"target":          "apiVersion: fused/v1\nkind: sdk\nname: reader\nversion: 1.0.0\nlanguage: typescript\ntarget: mcp\nservices: {}\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := configfile.Parse([]byte(body), "test.yaml"); err == nil {
-				t.Fatal("expected retired config field to be rejected")
-			}
-		})
-	}
-}
-
-// TestParseMCPConfigCarriesAuthPolicyWithoutCredentials verifies MCP identity and routing policy remain credential-free.
-func TestParseMCPConfigCarriesAuthPolicyWithoutCredentials(t *testing.T) {
-	parsed, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: mcp
-name: github-agent
-version: 1.0.0
-description: Review repositories and help manage GitHub work.
-bucket: customers
-services:
-  github:
-    version: "2026-07-01"
-    operations: [reposList]
-    auth:
-      type: oauth
-      name: oauthAuth
-    connect:
-      scopes: [read:user]
-`), "mcp.yaml")
-	if err != nil {
-		t.Fatalf("Parse() error = %v", err)
-	}
-	service := parsed.MCP.Services["github"]
-	if parsed.ConfigKey != "mcp:github-agent:1.0.0" || parsed.MCP.Description != "Review repositories and help manage GitHub work." || service.Auth.Type != "oauth" || service.Connect.Scopes[0] != "read:user" {
-		t.Fatalf("unexpected parsed MCP config: %#v", parsed)
-	}
-}
-
-// TestParseMCPConfigRequiresServerDescription prevents newly planned servers from advertising only generic runtime identity.
-func TestParseMCPConfigRequiresServerDescription(t *testing.T) {
-	_, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: mcp
-name: github-agent
-version: 1.0.0
-services:
-  github:
-    version: "2026-07-01"
-    operations: [reposList]
-`), "mcp.yaml")
-	// The diagnostic must name the missing authoring field so an agent can repair the config directly.
-	if err == nil || !strings.Contains(err.Error(), "description") {
-		t.Fatalf("missing description error = %v", err)
-	}
-}
-
-// TestParseSDKConfigWithHostedMCP keeps one SDK-kind identity while admitting hosted discovery metadata.
-func TestParseSDKConfigWithHostedMCP(t *testing.T) {
-	parsed, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: sdk
-name: customer-app
-version: 1.0.0
-language: typescript
-bucket: customer
-mcp:
-  description: Customer operations for agents
-  fused-intelligent-classifier: true
-services:
-  github:
-    version: "2026-07-01"
-    operations: [reposList]
-`), "app.yaml")
-	if err != nil {
-		t.Fatalf("parse combined App: %v", err)
-	}
-	// The nested delivery adds no second config key or version identity.
-	if parsed.ConfigKey != "sdk:customer-app:1.0.0" || parsed.SDK == nil || parsed.SDK.MCP == nil || !parsed.SDK.MCP.FusedIntelligentClassifier {
-		t.Fatalf("combined App identity or hosted metadata lost: %#v", parsed)
-	}
-}
-
-// TestParseSDKConfigCarriesGenerateAsTriState proves absent and explicit true
-// are distinguishable from an explicit false, so the historical
-// always-build-a-package default survives configs written before the field.
-func TestParseSDKConfigCarriesGenerateAsTriState(t *testing.T) {
-	body := `
-apiVersion: fused/v1
-kind: sdk
-name: ledger
-version: 1.0.0
-language: typescript
-services:
-  stripe:
-    version: "v1"
-    operations: [chargesList]
-`
-	absent, err := configfile.Parse([]byte(body), "sdk.yaml")
-	if err != nil {
-		t.Fatalf("Parse() error = %v", err)
-	}
-	if absent.SDK.Generate != nil {
-		t.Fatalf("absent generate must stay nil, got %#v", absent.SDK.Generate)
-	}
-
-	off, err := configfile.Parse([]byte(body+"generate: false\n"), "sdk.yaml")
-	if err != nil {
-		t.Fatalf("Parse() error = %v", err)
-	}
-	if off.SDK.Generate == nil || *off.SDK.Generate {
-		t.Fatalf("generate: false must decode to an explicit false, got %#v", off.SDK.Generate)
-	}
-
-	on, err := configfile.Parse([]byte(body+"generate: true\n"), "sdk.yaml")
-	if err != nil {
-		t.Fatalf("Parse() error = %v", err)
-	}
-	if on.SDK.Generate == nil || !*on.SDK.Generate {
-		t.Fatalf("generate: true must decode to an explicit true, got %#v", on.SDK.Generate)
-	}
-}
-
-// TestParseMCPConfigRejectsGenerate guards the shared AppConfig: packaging has
-// no meaning for an Engine-hosted MCP server.
-func TestParseMCPConfigRejectsGenerate(t *testing.T) {
-	_, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: mcp
-name: github-agent
-version: 1.0.0
-generate: false
-services:
-  github:
-    version: "2026-07-01"
-    operations: [reposList]
-`), "mcp.yaml")
-	if err == nil {
-		t.Fatal("expected kind: mcp to reject generate")
-	}
-	if !strings.Contains(err.Error(), "generate") {
-		t.Fatalf("error must name the field, got %q", err)
-	}
-}
-
-// TestParseSDKConfigRejectsMCPDescription keeps server identity prose out of package-only immutable state.
-func TestParseSDKConfigRejectsMCPDescription(t *testing.T) {
-	_, err := configfile.Parse([]byte(`
-apiVersion: fused/v1
-kind: sdk
-name: github-client
-version: 1.0.0
-language: typescript
-description: Manage GitHub repositories.
-services:
-  github:
-    version: "2026-07-01"
-    operations: [reposList]
-`), "sdk.yaml")
-	// The diagnostic must identify the inert cross-kind field directly.
-	if err == nil || !strings.Contains(err.Error(), "description") {
-		t.Fatalf("SDK description error = %v", err)
-	}
-}
-
-// TestLoadRunComposesServicesDocuments proves default discovery presents one sparse workspace request to plan/apply.
-func TestLoadRunComposesServicesDocuments(t *testing.T) {
+// TestLoadRunComposesServiceModules proves default discovery merges multiple fused/services/*.ts files into one workspace config.
+func TestLoadRunComposesServiceModules(t *testing.T) {
 	dir := t.TempDir()
-	writeWorkspaceTestFile(t, dir, ".fused/workspace.yaml", "stripe")
-	writeWorkspaceTestFile(t, dir, ".fused/services/payments/github.yaml", "github")
+	writeServiceModule(t, dir, "fused/services/stripe.ts", "stripe")
+	writeServiceModule(t, dir, "fused/services/payments/github.ts", "github")
 	oldWorkingDir, err := os.Getwd()
+	// Capture working directory so cleanup restores process state.
 	if err != nil {
 		t.Fatal(err)
 	}
-	// LoadRun discovers relative to the process workspace, matching CLI execution.
+	// LoadRun discovers relative to the current working directory.
 	if err := os.Chdir(dir); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWorkingDir) })
 
 	run, err := configfile.LoadRun("")
+	// Composing non-overlapping service modules must succeed.
 	if err != nil {
 		t.Fatalf("LoadRun() error = %v", err)
 	}
+	// All service modules collapse into one composed workspace request.
 	if len(run.Configs) != 1 || run.Configs[0].Workspace == nil {
 		t.Fatalf("expected one composed workspace config, got %#v", run.Configs)
 	}
+	// Both services must appear in the composed workspace map.
 	if len(run.Configs[0].Workspace.Services) != 2 {
-		t.Fatalf("expected both service documents, got %#v", run.Configs[0].Workspace.Services)
+		t.Fatalf("expected both service modules, got %#v", run.Configs[0].Workspace.Services)
 	}
-	if run.Configs[0].Path != filepath.Join(".fused", "workspace") {
+	// Composed workspace path identifies fused/services as the canonical source root.
+	if run.Configs[0].Path != filepath.Join("fused", "services") {
 		t.Fatalf("composed path = %q", run.Configs[0].Path)
 	}
 }
 
-// TestLoadRunRejectsDuplicateServicesDocument keeps document ordering from deciding policy ownership.
-func TestLoadRunRejectsDuplicateServicesDocument(t *testing.T) {
+// TestLoadRunRejectsDuplicateServiceModules prevents two TypeScript service modules from declaring the same slug.
+func TestLoadRunRejectsDuplicateServiceModules(t *testing.T) {
 	dir := t.TempDir()
-	writeWorkspaceTestFile(t, dir, ".fused/workspace.yaml", "stripe")
-	writeWorkspaceTestFile(t, dir, ".fused/services/payments.yaml", "stripe")
+	writeServiceModule(t, dir, "fused/services/stripe.ts", "stripe")
+	writeServiceModule(t, dir, "fused/services/payments.ts", "stripe")
 	oldWorkingDir, err := os.Getwd()
+	// Capture working directory so cleanup restores process state.
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Default discovery must see both documents before duplicate ownership can be diagnosed.
+	// Enter fixture root so default discovery scans both files.
 	if err := os.Chdir(dir); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWorkingDir) })
 
 	_, err = configfile.LoadRun("")
+	// Duplicate service declarations across TS modules must fail closed.
 	if err == nil || !strings.Contains(err.Error(), "declared in both") {
-		t.Fatalf("duplicate services document error = %v", err)
+		t.Fatalf("duplicate service module error = %v", err)
 	}
 }
 
-// writeWorkspaceTestFile creates one minimal independently usable aggregate or services document for discovery tests.
-func writeWorkspaceTestFile(t *testing.T, root, relativePath, service string) {
+// writeServiceModule writes a minimal valid TypeScript service module under dir/rel.
+func writeServiceModule(t *testing.T, dir, rel, slug string) {
 	t.Helper()
-	path := filepath.Join(root, relativePath)
-	// Nested services directories must exist before the fixture can be written.
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	discriminator := "type: services"
-	// Only the optional aggregate file retains the legacy kind: workspace discriminator.
-	if filepath.Base(relativePath) == "workspace.yaml" && filepath.Dir(relativePath) == ".fused" {
-		discriminator = "kind: workspace"
-	}
-	body := fmt.Sprintf("apiVersion: fused/v1\n%s\nservices:\n  %s:\n    versions:\n      - version: v1\n", discriminator, service)
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, dir, rel, fmt.Sprintf(`
+import { service } from "@fused/services";
+
+export default service(%q, {
+  version: "v1",
+});
+`, slug))
 }
 
-// TestParseServicesTypeRoutesThroughWorkspace validates the first-class local discriminator without changing Engine routing.
-func TestParseServicesTypeRoutesThroughWorkspace(t *testing.T) {
-	parsed, err := configfile.Parse([]byte("apiVersion: fused/v1\ntype: services\nservices: {}\n"), "github.yaml")
-	if err != nil {
-		t.Fatalf("Parse() error = %v", err)
-	}
-	// The CLI routes services documents through workspace plan/apply while preserving their local type for rewrite.
-	if parsed.Kind != configfile.KindWorkspace || parsed.Workspace == nil || parsed.Workspace.Type != configfile.KindServices {
-		t.Fatalf("unexpected parsed services document: %#v", parsed)
-	}
+// writeAppModule writes a minimal valid TypeScript Fused App module under dir/rel.
+func writeAppModule(t *testing.T, dir, rel, name, version string) {
+	t.Helper()
+	writeFile(t, dir, rel, fmt.Sprintf(`
+import { app, useFunction } from "@fused/app";
+
+export default app(%q, { version: %q }, () => {
+  const audit = useFunction("audit", async () => ({ ok: true }));
+  return { audit };
+});
+`, name, version))
 }
 
-// TestLoadRunNormalizesExplicitServicesDocument proves --file sends the established workspace wire contract to the Engine.
-func TestLoadRunNormalizesExplicitServicesDocument(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "payments.yaml")
-	body := []byte("apiVersion: fused/v1\ntype: services\nservices:\n  stripe:\n    versions: [{version: v1}]\n")
-	if err := os.WriteFile(path, body, 0o600); err != nil {
+// writeGrantModule writes a minimal valid TypeScript Execution Grant module under dir/rel.
+func writeGrantModule(t *testing.T, dir, rel, name string) {
+	t.Helper()
+	writeFile(t, dir, rel, fmt.Sprintf(`
+import { grant } from "@fused/runtime";
+
+export default grant(%q, {
+  bucket: "prod",
+  allow: ["security:audit"],
+  allowStaticTokens: true,
+});
+`, name))
+}
+
+// writeFile creates any missing parent directories and writes trimmed test fixture contents.
+func writeFile(t *testing.T, dir, rel, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, rel)
+	// Ensure fixture parent folders exist before writing.
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		t.Fatal(err)
 	}
-	run, err := configfile.LoadRun(path)
-	if err != nil {
-		t.Fatalf("LoadRun() error = %v", err)
+	// Persist the fixture with standard test permissions.
+	if err := os.WriteFile(path, []byte(strings.TrimSpace(body)+"\n"), 0644); err != nil {
+		t.Fatal(err)
 	}
-	// Engine routing receives kind: workspace with no local-only type field, while receipt identity stays tied to this file.
-	if len(run.Configs) != 1 || run.Configs[0].Workspace == nil || run.Configs[0].Workspace.Kind != configfile.KindWorkspace || run.Configs[0].Workspace.Type != "" || run.Configs[0].Path != path {
-		t.Fatalf("unexpected normalized services config: %#v", run.Configs)
-	}
+	return path
 }

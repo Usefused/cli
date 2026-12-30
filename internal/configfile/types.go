@@ -10,375 +10,274 @@ import (
 
 // ConfigKind defines the type of Fused config file.
 type ConfigKind string
+
+// ConfigAPIVersion identifies the declarative Fused schema version.
 type ConfigAPIVersion string
 
 const (
 	APIVersionV1   ConfigAPIVersion = "fused/v1"
 	KindWorkspace  ConfigKind       = "workspace"
 	KindServices   ConfigKind       = "services"
-	KindSDK        ConfigKind       = "sdk"
-	KindMCP        ConfigKind       = "mcp"
 	KindUnifiedApp ConfigKind       = "unified_app"
-	KindWebhook    ConfigKind       = "webhook"
+	KindGrant      ConfigKind       = "grant"
 )
 
 // BaseConfig represents the fields common to all Fused configs.
 type BaseConfig struct {
-	APIVersion ConfigAPIVersion `yaml:"apiVersion" json:"apiVersion"`
-	Kind       ConfigKind       `yaml:"kind,omitempty" json:"kind,omitempty"`
+	APIVersion ConfigAPIVersion `json:"apiVersion"`
+	Kind       ConfigKind       `json:"kind,omitempty"`
 	// Type gives scoped service documents a first-class identity distinct from the aggregate workspace file.
-	Type ConfigKind `yaml:"type,omitempty" json:"type,omitempty"`
+	Type ConfigKind `json:"type,omitempty"`
 }
 
 // WorkspaceConfig represents the desired state for a Fused workspace allowlist.
 type WorkspaceConfig struct {
-	BaseConfig   `yaml:",inline"`
-	Services     map[string]WorkspaceService     `yaml:"services" json:"services"`
-	Buckets      map[string]WorkspaceBucket      `yaml:"buckets,omitempty" json:"buckets,omitempty"`
-	Deprecations []WorkspaceDeprecationDirective `yaml:"deprecations,omitempty" json:"deprecations,omitempty"`
+	BaseConfig
+	Services     map[string]WorkspaceService     `json:"services"`
+	Buckets      map[string]WorkspaceBucket      `json:"buckets,omitempty"`
+	Deprecations []WorkspaceDeprecationDirective `json:"deprecations,omitempty"`
 }
 
-// WorkspaceBucket declares only generic named secrets used by resources such
-// as webhooks; provider credentials remain operational Engine bucket state.
+// WorkspaceBucket declares only generic named secrets referenced by bucket-scoped resources;
+// provider credentials remain operational Engine bucket state.
 type WorkspaceBucket struct {
-	Secrets map[string]string `yaml:"secrets,omitempty" json:"secrets,omitempty"`
+	Secrets map[string]string `json:"secrets,omitempty"`
 }
 
 // WorkspaceService represents service versions enabled for a workspace.
 type WorkspaceService struct {
-	ServiceID string `yaml:"service_id,omitempty" json:"service_id,omitempty"`
+	ServiceID string `json:"service_id,omitempty"`
 	// Public controls Registry-level service visibility via updateServicePublic.
-	// true  → service page is visible to all Registry consumers (owner only).
-	// false → service is private to this workspace's account.
+	// true  -> service page is visible to all Registry consumers (owner only).
+	// false -> service is private to this workspace's account.
 	// Omitted for third-party services (non-owners cannot set this field).
-	Public *bool `yaml:"public,omitempty" json:"public,omitempty"`
+	Public *bool `json:"public,omitempty"`
+	// OwnerTeam assigns a workspace team slug as the approving owner of this service.
+	OwnerTeam *string `json:"owner_team,omitempty"`
 	// Versions is one entry per enabled version: its identity (Version, plus
 	// the Engine-resolved ServiceVersionID once known), any per-version
 	// override of Public/ExecutionPolicy, and the connection profiles scoped
-	// to it. These used to be three separate service-level lists
-	// (resolved_versions, version_policies, connection_profiles), each keyed
-	// by a repeated `version` string; nesting them here means a version's
-	// identity is declared exactly once instead of once per list.
-	Versions []WorkspaceServiceVersion `yaml:"versions,omitempty" json:"versions,omitempty"`
-	// RuntimeConfig/runtime_config.webhooks (the workspace's own webhook
-	// registrations) was removed with no backward compatibility once
-	// kind: webhook shipped -- see plans/plan-webhook-kind.md. Registration
-	// now lives entirely in kind: webhook config files.
+	// to it.
+	Versions []WorkspaceServiceVersion `json:"versions,omitempty"`
 	// ExecutionPolicy is the default applied to every version in Versions
 	// unless that version sets its own ExecutionPolicy override.
-	ExecutionPolicy *ExecutionPolicy `yaml:"execution_policy,omitempty" json:"execution_policy,omitempty"`
+	ExecutionPolicy *ExecutionPolicy `json:"execution_policy,omitempty"`
 }
 
 // WorkspaceServiceVersion is one version a service enables, along with
 // everything scoped to just that version.
 type WorkspaceServiceVersion struct {
-	Version string `yaml:"version" json:"version"`
+	Version string `json:"version"`
 	// ServiceVersionID is the Engine-resolved immutable ID for Version, kept
 	// alongside it so CLI/CI can re-apply without a fresh registry lookup
 	// that could drift under a reused version label.
-	ServiceVersionID string `yaml:"service_version_id,omitempty" json:"service_version_id,omitempty"`
+	ServiceVersionID string `json:"service_version_id,omitempty"`
 	// Public controls Registry-level visibility for just this version via
-	// UpdateServiceVersionPublicStatus (owner only). Distinct from
-	// ExecutionPolicy.Public, which controls whether this version's
-	// rate_limit/retry are published, not whether the version itself is
-	// visible. Omitted means "leave this version's visibility unchanged".
-	Public *bool `yaml:"public,omitempty" json:"public,omitempty"`
+	// UpdateServiceVersionPublicStatus (owner only).
+	Public *bool `json:"public,omitempty"`
 	// ExecutionPolicy overrides the service-level default for just this
 	// version. Nil means "use the service-level default unchanged".
-	ExecutionPolicy *ExecutionPolicy `yaml:"execution_policy,omitempty" json:"execution_policy,omitempty"`
+	ExecutionPolicy *ExecutionPolicy `json:"execution_policy,omitempty"`
 	// ConnectionProfiles is intentionally raw in the CLI: Engine owns full
-	// validation, while CLI only resolves local env refs before apply. Each
-	// Version is already implied by nesting here. auth_name remains part of an
-	// entry when a provider declares several named schemes in the same family;
-	// Engine needs both values to select the reviewed scheme deterministically.
-	ConnectionProfiles []map[string]interface{} `yaml:"connection_profiles,omitempty" json:"connection_profiles,omitempty"`
+	// validation, while CLI only resolves local env refs before apply.
+	ConnectionProfiles []map[string]interface{} `json:"connection_profiles,omitempty"`
 }
 
+// ExecutionPolicy holds service-level or version-level transport policy overrides.
 type ExecutionPolicy struct {
 	// Public, when true, publishes the rate_limit, retry, and pagination
 	// settings through the Registry publish API so downstream consumers inherit
-	// these provider-declared limits. Only valid for services owned by this
-	// account; non-owners will receive an error from the Engine during apply.
-	Public      *bool            `yaml:"public,omitempty" json:"public,omitempty"`
-	RateLimit   *RateLimitConfig `yaml:"rate_limit,omitempty" json:"rate_limit,omitempty"`
-	Retry       *RetryConfig     `yaml:"retry,omitempty" json:"retry,omitempty"`
-	RetryConfig *RetryConfig     `yaml:"retry_config,omitempty" json:"retry_config,omitempty"`
-	TimeoutMs   *int             `yaml:"timeout_ms,omitempty" json:"timeout_ms,omitempty"`
-	// Pagination moved under execution_policy from the now-deleted
-	// runtime_config.pagination (see plans/plan-service-config-restructure.md
-	// item 1) -- one value per service/version, sharing this same Public flag
-	// rather than having its own.
-	Pagination *PaginationConfig `yaml:"pagination,omitempty" json:"pagination,omitempty"`
+	// these provider-declared limits.
+	Public      *bool             `json:"public,omitempty"`
+	RateLimit   *RateLimitConfig  `json:"rate_limit,omitempty"`
+	Retry       *RetryConfig      `json:"retry,omitempty"`
+	RetryConfig *RetryConfig      `json:"retry_config,omitempty"`
+	TimeoutMs   *int              `json:"timeout_ms,omitempty"`
+	Pagination  *PaginationConfig `json:"pagination,omitempty"`
 	// BaseURL overrides a wrong or missing spec-derived base_url for this
 	// service (or, on one WorkspaceServiceVersion's own ExecutionPolicy
-	// override, just that version). Takes effect
-	// locally in this workspace on every apply regardless of Public; Public
-	// additionally publishes it to the provider contract so every other
-	// consumer's effective base_url inherits it too.
-	BaseURL *string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	// override, just that version).
+	BaseURL *string `json:"base_url,omitempty"`
 	// ServerVariables binds reviewed OpenAPI server-template variables without
-	// requiring an authentication profile. Values remain ordinary workspace
-	// configuration; Engine owns final enum, host, and URL safety validation.
-	ServerVariables map[string]string `yaml:"server_variables,omitempty" json:"server_variables,omitempty"`
-	// EventExtractionPath and IncomingWebhookConfig are the provider's own
-	// outbound webhook verification recipe
-	// (plans/plan-service-config-restructure.md item 3) -- how *this service*
-	// signs the webhooks it sends, not this workspace's own webhook
-	// registrations (those stay under runtime_config.webhooks,
-	// workspace-private). The json/yaml key keeps the established
-	// incoming_webhook_config wire name (not a "webhook_config" alias) so this
-	// struct round-trips unchanged through the Engine and Registry publish API.
-	// Safe to publish under this same Public flag because
-	// IncomingWebhookConfig never carries a secret, only the verification
-	// mechanism.
-	EventExtractionPath   *string        `yaml:"event_extraction_path,omitempty" json:"event_extraction_path,omitempty"`
-	IncomingWebhookConfig *WebhookVerify `yaml:"incoming_webhook_config,omitempty" json:"incoming_webhook_config,omitempty"`
-	Reset                 bool           `yaml:"reset,omitempty" json:"reset,omitempty"`
+	// requiring an authentication profile.
+	ServerVariables map[string]string `json:"server_variables,omitempty"`
+	// EventExtractionPath and IncomingWebhookConfig define how the provider
+	// signs outbound webhooks without carrying any signing secret values.
+	EventExtractionPath   *string        `json:"event_extraction_path,omitempty"`
+	IncomingWebhookConfig *WebhookVerify `json:"incoming_webhook_config,omitempty"`
+	// AfterHooks declares workspace-local post-call response hooks (for example PII tokenization)
+	// evaluated in declaration order; never published to the Registry.
+	AfterHooks []AfterHookPolicy `json:"after_hooks,omitempty"`
+	Reset      bool              `json:"reset,omitempty"`
+}
+
+// AfterHookPolicy declares one workspace-local post-call response hook evaluated by Engine.
+type AfterHookPolicy struct {
+	Kind      string          `json:"kind"`
+	MCPOnly   *bool           `json:"mcp_only,omitempty"`
+	Fields    map[string]bool `json:"fields,omitempty"`
+	Service   string          `json:"service,omitempty"`
+	OnFailure string          `json:"on_failure,omitempty"`
 }
 
 // WebhookVerify is the provider-declared verification recipe: auth mechanism
-// and where to find the signature. It intentionally has no secret field --
-// see ExecutionPolicy.IncomingWebhookConfig's doc comment.
+// and where to find the signature. It intentionally carries no secret values.
 type WebhookVerify struct {
-	AuthType            string                   `yaml:"auth_type,omitempty" json:"auth_type,omitempty"`
-	AuthLocation        string                   `yaml:"auth_location,omitempty" json:"auth_location,omitempty"`
-	AuthKeyName         string                   `yaml:"auth_key_name,omitempty" json:"auth_key_name,omitempty"`
-	SignatureHeader     string                   `yaml:"signature_header,omitempty" json:"signature_header,omitempty"`
-	VerificationHeaders []string                 `yaml:"verification_headers,omitempty" json:"verification_headers,omitempty"`
-	SignaturePolicy     *signaturepolicy.Config  `yaml:"signature_policy,omitempty" json:"signature_policy,omitempty"`
-	Lifecycle           *webhooklifecycle.Config `yaml:"lifecycle,omitempty" json:"lifecycle,omitempty"`
+	AuthType            string                   `json:"auth_type,omitempty"`
+	AuthLocation        string                   `json:"auth_location,omitempty"`
+	AuthKeyName         string                   `json:"auth_key_name,omitempty"`
+	SignatureHeader     string                   `json:"signature_header,omitempty"`
+	VerificationHeaders []string                 `json:"verification_headers,omitempty"`
+	SignaturePolicy     *signaturepolicy.Config  `json:"signature_policy,omitempty"`
+	Lifecycle           *webhooklifecycle.Config `json:"lifecycle,omitempty"`
 }
 
-// PaginationConfig is an alias so workspace files and Registry projections
-// transport the exact same v3 shape without duplicated field mappings.
+// PaginationConfig aliases the shared transport contract so workspace files and
+// Registry projections transport the exact same shape without duplicated mappings.
 type PaginationConfig = pagination.Config
 
-// RateLimitConfig aliases the canonical transport contract. The CLI must
-// preserve it exactly while the Engine owns semantic validation and runtime
-// enforcement.
+// RateLimitConfig aliases the canonical transport contract.
 type RateLimitConfig = ratelimitpolicy.Config
 
+// RetryConfig aliases the canonical retry transport contract.
 type RetryConfig = retrypolicy.Config
 
-// ConnectMaterial carries apply-time-resolved values Engine never re-derives
-// itself. BindingValues carries connection-profile bindings that reference an
-// $ENV placeholder; workspace YAML never carries bucket credential material.
+// ConnectMaterial carries apply-time-resolved values Engine never re-derives itself.
 type ConnectMaterial struct {
 	BindingValues map[string]string
-}
-
-// WebhookConfig is kind: webhook -- a named, team-owned bundle of
-// webhook ingress registrations that can span multiple services, with its
-// own independent plan/apply lifecycle (see plans/plan-webhook-kind.md).
-// Name is the registration identity: the (service, Name) pair is what
-// fused_workspace_webhooks is keyed on now, replacing the old free-form
-// per-service label RuntimeConfig.Webhooks used. Name must be globally
-// unique per (service) across every kind: webhook config in the account.
-// A second config cannot silently claim a registration another config owns.
-type WebhookConfig struct {
-	BaseConfig      `yaml:",inline"`
-	Name            string                    `yaml:"name" json:"name"`
-	CallbackBaseURL string                    `yaml:"callback_base_url,omitempty" json:"callback_base_url,omitempty"`
-	Services        map[string]WebhookService `yaml:"services" json:"services"`
-}
-
-// WebhookManagedAuth selects the pinned service auth scheme used by Engine
-// when invoking remote webhook lifecycle hooks (register, renew, unregister, hydrate).
-type WebhookManagedAuth struct {
-	Type string `yaml:"type" json:"type"`
-	Name string `yaml:"name,omitempty" json:"name,omitempty"`
-}
-
-// WebhookManagedConfig opts a kind: webhook service into Engine-managed remote
-// webhook registration, expiry renewal, teardown, and optional change hydration.
-type WebhookManagedConfig struct {
-	Bucket string              `yaml:"bucket" json:"bucket"`
-	Auth   *WebhookManagedAuth `yaml:"auth,omitempty" json:"auth,omitempty"`
-	Events []string            `yaml:"events,omitempty" json:"events,omitempty"`
-	Params map[string]any      `yaml:"params,omitempty" json:"params,omitempty"`
-}
-
-// WebhookService is one service's registration within a kind:
-// webhook config -- just the signing secret reference, relay policy, or managed
-// lifecycle configuration, since the config's own Name is the registration identity.
-type WebhookService struct {
-	Relay   *WebhookRelay         `yaml:"relay,omitempty" json:"relay,omitempty"`
-	Secret  string                `yaml:"secret,omitempty" json:"secret,omitempty"`
-	Managed *WebhookManagedConfig `yaml:"managed,omitempty" json:"managed,omitempty"`
 }
 
 // WorkspaceDeprecationDirective keeps deprecation as explicit config intent,
 // rather than an apply-time decision hidden behind a removal flag.
 type WorkspaceDeprecationDirective struct {
-	ServiceID   string `yaml:"service_id" json:"service_id"`
-	Version     string `yaml:"version,omitempty" json:"version,omitempty"`
-	EffectiveAt string `yaml:"effective_at" json:"effective_at"`
-	Reason      string `yaml:"reason,omitempty" json:"reason,omitempty"`
+	ServiceID   string `json:"service_id"`
+	Version     string `json:"version,omitempty"`
+	EffectiveAt string `json:"effective_at"`
+	Reason      string `json:"reason,omitempty"`
+	// Replacement records an optional TypeScript replacement hint without altering Engine's strict JSON wire schema.
+	Replacement string `json:"-"`
 }
 
-// AppConfig carries the shared, versioned declaration for generated SDKs
-// and Engine-projected MCP servers. Keeping selection shape shared prevents
-// their plan results from drifting while their executors remain distinct.
-// UnifiedAppReference selects one hosted app version under a caller-defined alias.
-type UnifiedAppReference struct {
-	Name    string `yaml:"name" json:"name"`
-	Version string `yaml:"version" json:"version"`
-}
-
+// AppConfig carries the immutable, credential-free declaration for a Capability App (kind: unified_app).
 type AppConfig struct {
-	// Agents adds registered communication targets alongside ordinary service operations.
-	Agents map[string]AgentReference `yaml:"agents,omitempty" json:"agents,omitempty"`
-	// UnifiedApps adds hosted capabilities without embedding source or credentials.
-	Bridges     map[string]BridgeReference     `yaml:"bridges,omitempty" json:"bridges,omitempty"`
-	UnifiedApps map[string]UnifiedAppReference `yaml:"unified_apps,omitempty" json:"unified_apps,omitempty"`
-	BaseConfig  `yaml:",inline"`
-	Name        string `yaml:"name" json:"name"`
-	Version     string `yaml:"version" json:"version"`
-	// Description is the LLM-authored, server-level capability summary that
-	// MCP hosts receive during initialization; operation detail stays in search_docs.
-	Description string `yaml:"description,omitempty" json:"description,omitempty"`
-	// FusedIntelligentClassifier opts an immutable MCP version into Registry-hosted Jev classification.
-	FusedIntelligentClassifier bool `yaml:"fused-intelligent-classifier,omitempty" json:"fused-intelligent-classifier,omitempty"`
-	// MCP opts an SDK-kind version into hosted transport using the same App ID and execution token.
-	MCP      *AppMCPDelivery `yaml:"mcp,omitempty" json:"mcp,omitempty"`
-	Language string          `yaml:"language,omitempty" json:"language,omitempty"`
-	Bucket   string          `yaml:"bucket,omitempty" json:"bucket,omitempty"`
-	// RuntimeBuckets opts Unified Apps into an explicitly bounded execution scope.
-	RuntimeBuckets []string `yaml:"runtime_buckets,omitempty" json:"runtime_buckets,omitempty"`
-	// Generate is SDK-only and tri-state on purpose: absent means the
-	// historical default of building a downloadable package. Only an explicit
-	// `generate: false` suppresses codegen, publishing an app version that is
-	// still callable over REST execution and describable via `sdk openapi`,
-	// with no package behind it. It lives in the config rather than on a flag
-	// so the choice is declared, which means flipping it changes SourceHash
-	// and needs a version bump -- the same rule as any other scope change.
-	Generate *bool `yaml:"generate,omitempty" json:"generate,omitempty"`
-	// BundleDigest pins the exact hosted TypeScript compiler output in the immutable Engine plan.
-	BundleDigest string `yaml:"bundle_digest,omitempty" json:"bundle_digest,omitempty"`
-	// Source is compiled by Engine during plan; keeping it in desired state binds review and source_hash to the exact code.
-	Source string `yaml:"source,omitempty" json:"source,omitempty"`
-	// WebhookAttachment names one kind: webhook config (its own top-level
-	// `name:`) this SDK/MCP wants webhook delivery from. Deliberately a
-	// single scalar, not a list, and hoisted here at the app's top
-	// level rather than nested per-service -- one webhook config can
-	// itself span multiple services (see WebhookConfig), so pinning
-	// the attachment here once covers every service below that the attached
-	// webhook config also registers, instead of repeating the same name under
-	// each service. Only one attachment is supported per SDK/MCP app
-	// until multiple bucket attachments exist (plans/deferred-work.md).
-	// Per-service AppService.Webhooks/WebhooksSelectAll then scope
-	// which events, from this one attached webhook config, actually get
-	// delivered/generated for each service.
-	WebhookAttachment string                `yaml:"webhook_attachment,omitempty" json:"webhook_attachment,omitempty"`
-	Services          map[string]AppService `yaml:"services" json:"services"`
+	BaseConfig
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	Description string `json:"description,omitempty"`
+	Language    string `json:"language,omitempty"`
+	// Bucket remains optional for backward-compatible Engine planning while v1 Capability Apps bind buckets at Execution Token issuance.
+	Bucket string `json:"bucket,omitempty"`
+	// Source holds TypeScript capability source compiled by Engine during plan.
+	Source string `json:"source,omitempty"`
+	// OwnerTeam assigns a workspace team slug as the owner of this Capability App family.
+	OwnerTeam string                `json:"owner_team,omitempty"`
+	Services  map[string]AppService `json:"services,omitempty"`
 }
 
-// AppMCPDelivery supplies immutable hosted discovery metadata for a combined App.
-type AppMCPDelivery struct {
-	Description                string `yaml:"description" json:"description"`
-	FusedIntelligentClassifier bool   `yaml:"fused-intelligent-classifier,omitempty" json:"fused-intelligent-classifier,omitempty"`
-}
-
-type SDKConfig = AppConfig
-type MCPConfig = AppConfig
+// UnifiedAppConfig aliases AppConfig for capability app callers.
 type UnifiedAppConfig = AppConfig
 
 // AppService represents the requested immutable provider version and
-// selected surface shared by SDK and MCP app declarations.
-//
-// Webhooks/WebhooksSelectAll are the delivery/codegen surface for whatever
-// kind: webhook config this service's owning AppConfig attaches via
-// WebhookAttachment (see AppConfig.WebhookAttachment's doc comment) --
-// they select *which events* to receive/generate typed methods for, never
-// which webhook config. An empty/omitted Webhooks list means no events at
-// all (explicit opt-in), mirroring how Operations requires SelectAll rather
-// than an implicit "all" default; WebhooksSelectAll is the equivalent
-// explicit "give me every event" escape hatch for Webhooks, kept as its own
-// field rather than overloading SelectAll since Operations/Webhooks are
-// independent selections.
+// selected surface used internally by a Capability App.
 type AppService struct {
-	// MCP pins imported capabilities independently from physical endpoints and events.
-	MCP               *ImportedMCPSelection `yaml:"mcp,omitempty" json:"mcp,omitempty"`
-	Version           string                `yaml:"version" json:"version"`
-	Operations        []string              `yaml:"operations" json:"operations"`
-	Webhooks          []string              `yaml:"webhooks,omitempty" json:"webhooks,omitempty"`
-	WebhooksSelectAll bool                  `yaml:"webhooks_select_all,omitempty" json:"webhooks_select_all,omitempty"`
-	SelectAll         bool                  `yaml:"select_all,omitempty" json:"select_all,omitempty"`
-	Auth              *AppAuth              `yaml:"auth,omitempty" json:"auth,omitempty"`
-	Connect           *AppConnect           `yaml:"connect,omitempty" json:"connect,omitempty"`
-	// Bucket overrides the app-level default AppConfig.Bucket for this
-	// service only, letting one app route different services' credentials
-	// through different buckets. Omitted means this service resolves
-	// through the app-level default bucket, matching today's behavior.
-	Bucket     string            `yaml:"bucket,omitempty" json:"bucket,omitempty"`
-	Injections []InjectionConfig `yaml:"injections,omitempty" json:"injections,omitempty"`
+	Version    string            `json:"version"`
+	Operations []string          `json:"operations,omitempty"`
+	SelectAll  bool              `json:"select_all,omitempty"`
+	Auth       *AppAuth          `json:"auth,omitempty"`
+	Connect    *AppConnect       `json:"connect,omitempty"`
+	Injections []InjectionConfig `json:"injections,omitempty"`
 }
 
 // InjectionConfig injects a value into a specific location of a request at
-// runtime. The Value field supports dynamic interpolation via ${...} tags
-// (e.g., ${bucket.env.FROM_EMAIL}, ${bucket.secrets.API_KEY}).
+// runtime. The Value field supports dynamic interpolation via ${...} tags.
 type InjectionConfig struct {
-	Value    string `yaml:"value" json:"value"`
-	Location string `yaml:"location" json:"location"`
-	Name     string `yaml:"name" json:"name"`
-	Mode     string `yaml:"mode,omitempty" json:"mode,omitempty"`
+	Value    string `json:"value"`
+	Location string `json:"location"`
+	Name     string `json:"name"`
+	Mode     string `json:"mode,omitempty"`
 }
 
 // AppAuth selects a Registry-declared scheme; credential material stays
 // in the bucket or user connection and is never accepted in app config.
 type AppAuth struct {
-	Type string `yaml:"type" json:"type"`
-	Name string `yaml:"name,omitempty" json:"name,omitempty"`
+	Type string `json:"type"`
+	Name string `json:"name,omitempty"`
 	// Ref reuses one exact OAuth/OIDC application credential family from the
-	// selected bucket without copying secrets into app config or plan state.
-	Ref string `yaml:"ref,omitempty" json:"ref,omitempty"`
+	// runtime bucket without copying secrets into app config or plan state.
+	Ref string `json:"ref,omitempty"`
 }
 
 // AppConnect narrows OAuth/OIDC consent without carrying tokens or
 // provider application secrets in source control.
 type AppConnect struct {
-	Scopes []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
+	Scopes []string `json:"scopes,omitempty"`
 }
 
-type SDKService = AppService
+// GrantClaimRule expresses one non-regex declarative JWT claim predicate in a Grant config.
+type GrantClaimRule struct {
+	Claim  string   `json:"claim,omitempty"`
+	Path   []string `json:"path,omitempty"`
+	Op     string   `json:"op"`
+	Value  any      `json:"value,omitempty"`
+	Values []any    `json:"values,omitempty"`
+}
+
+// GrantOIDCBindingConfig declares one OIDC workload/actor trust binding inside a declarative Grant config.
+type GrantOIDCBindingConfig struct {
+	Name                  string           `json:"name"`
+	OIDCProviderID        string           `json:"oidc_provider_id"`
+	ClaimRules            []GrantClaimRule `json:"claim_rules"`
+	ActorProviderID       string           `json:"actor_provider_id,omitempty"`
+	ActorExpectedAudience string           `json:"actor_expected_audience,omitempty"`
+	ActorClaimRules       []GrantClaimRule `json:"actor_claim_rules,omitempty"`
+	ActorEndUserRefClaim  string           `json:"actor_end_user_ref_claim,omitempty"`
+	MaxTTLOverrideSec     *int             `json:"max_ttl_override_sec,omitempty"`
+	Enabled               *bool            `json:"enabled,omitempty"`
+}
+
+// GrantConfig represents the desired state for a secret-free Fused Execution Grant (kind: grant).
+type GrantConfig struct {
+	BaseConfig
+	Name               string                   `json:"name"`
+	OwnerTeam          string                   `json:"owner_team,omitempty"`
+	DefaultBucket      string                   `json:"default_bucket,omitempty"`
+	DefaultBucketID    string                   `json:"default_bucket_id,omitempty"`
+	ServiceBuckets     map[string]string        `json:"service_buckets,omitempty"`
+	WebhookBuckets     map[string]string        `json:"webhook_buckets,omitempty"`
+	Allow              []string                 `json:"allow,omitempty"`
+	Events             []string                 `json:"events,omitempty"`
+	Transports         []string                 `json:"transports,omitempty"`
+	VersionPins        map[string]string        `json:"version_pins,omitempty"`
+	BindingMode        string                   `json:"binding_mode,omitempty"`
+	ActorMode          string                   `json:"actor_mode,omitempty"`
+	DefaultTTLSec      *int                     `json:"default_ttl_sec,omitempty"`
+	MaxTTLSec          *int                     `json:"max_ttl_sec,omitempty"`
+	CapTTLToSubjectExp *bool                    `json:"cap_ttl_to_subject_exp,omitempty"`
+	AllowStaticTokens  *bool                    `json:"allow_static_tokens,omitempty"`
+	AllowDeveloperMint *bool                    `json:"allow_developer_mint,omitempty"`
+	CanDelegate        *bool                    `json:"can_delegate,omitempty"`
+	MaxChildTTLSec     *int                     `json:"max_child_ttl_sec,omitempty"`
+	RateLimitRPM       *int                     `json:"rate_limit_rpm,omitempty"`
+	ConcurrencyLimit   *int                     `json:"concurrency_limit,omitempty"`
+	OIDCBindings       []GrantOIDCBindingConfig `json:"oidc_bindings,omitempty"`
+}
 
 // ParsedConfig is a container for the parsed configuration.
 type ParsedConfig struct {
-	Kind       ConfigKind
-	Path       string
-	ConfigKey  string
-	SourceHash string
-	Workspace  *WorkspaceConfig
-	SDK        *SDKConfig
-	MCP        *MCPConfig
-	UnifiedApp *UnifiedAppConfig
-	Webhook    *WebhookConfig
+	Kind           ConfigKind
+	Path           string
+	ConfigKey      string
+	SourceHash     string
+	Workspace      *WorkspaceConfig
+	UnifiedApp     *UnifiedAppConfig
+	Grant          *GrantConfig
+	ServiceSources []ServiceSourceDecl `json:"-"`
 }
 
 // Run represents a set of parsed configs loaded for a CLI execution.
 type Run struct {
 	Configs []*ParsedConfig
-}
-
-// WebhookRelay selects broker-verified export or an explicit local receiver; Engine validates all ownership.
-type WebhookRelay struct {
-	Publish *WebhookRelayRouting `yaml:"publish,omitempty" json:"publish,omitempty"`
-	Source  *WebhookRelaySource  `yaml:"source,omitempty" json:"source,omitempty"`
-}
-
-// WebhookRelayRouting carries reviewed provider paths without any signing secret value.
-type WebhookRelayRouting struct {
-	AuthName          string `yaml:"auth_name" json:"auth_name"`
-	TokenResourcePath string `yaml:"token_resource_path" json:"token_resource_path"`
-	TokenAppPath      string `yaml:"token_app_path" json:"token_app_path"`
-	EventResourcePath string `yaml:"event_resource_path" json:"event_resource_path"`
-	EventAppPath      string `yaml:"event_app_path" json:"event_app_path"`
-	EventIDPath       string `yaml:"event_id_path" json:"event_id_path"`
-}
-
-// WebhookRelaySource requires a bucket-owned connection instead of a claimed provider workspace ID.
-type WebhookRelaySource struct {
-	Bucket         string `yaml:"bucket" json:"bucket"`
-	ConnectionID   string `yaml:"connection_id" json:"connection_id"`
-	RegistrationID string `yaml:"registration_id" json:"registration_id"`
+	// SourcePaths tracks every local config file loaded into this run, preserving
+	// multi-file counts even when multiple service files merge into one workspace payload.
+	SourcePaths []string
 }

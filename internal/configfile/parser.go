@@ -9,19 +9,234 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-
-	"gopkg.in/yaml.v3"
+	"unicode"
 )
 
-var canonicalSHA256Pattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+// YAMLNotSupportedMessage is the actionable fail-closed error emitted whenever a .yaml/.yml config file is passed.
+const YAMLNotSupportedMessage = "YAML config files are not supported in Fused v1; use TypeScript modules under fused/services/*.ts, fused/apps/*.ts, or fused/grants/*.ts (run 'fused-cli service sync' to pull services into fused/services/)"
 
-// LoadRun loads the config files required for a CLI run.
-// If path is empty, it discovers from the .fused/ directory.
+// LoadRun loads the TypeScript config modules required for a CLI run.
+// If path is empty, it discovers from fused/{services,apps,grants}/.
 func LoadRun(path string) (*Run, error) {
+	// Route explicit file paths directly through single-file parsing.
 	if path != "" {
 		return loadSingleConfig(path)
 	}
 	return loadFusedDirectory()
+}
+
+// LoadServiceRun loads one explicit TypeScript service module or discovers all service modules under fused/services/*.ts.
+func LoadServiceRun(path string) (*Run, error) {
+	// Enforce service-only identity when an explicit file path is supplied.
+	if path != "" {
+		return loadSingleServiceConfig(path)
+	}
+	return loadServiceDirectories()
+}
+
+// LoadAppRun loads one explicit Fused App module or discovers all apps under fused/apps/*.ts without parsing unrelated service or grant files.
+func LoadAppRun(path string) (*Run, error) {
+	// Enforce Fused App identity when an explicit file path is supplied.
+	if path != "" {
+		parsed, err := ParseFile(path)
+		// Propagate syntax and validation errors before checking config kind.
+		if err != nil {
+			return nil, err
+		}
+		// Reject service, workspace, or grant configs passed to app commands fail-closed.
+		if parsed.Kind != KindUnifiedApp {
+			return nil, fmt.Errorf("expected %s config in %s, got %s", KindUnifiedApp, path, parsed.Kind)
+		}
+		return &Run{Configs: []*ParsedConfig{parsed}, SourcePaths: []string{parsed.Path}}, nil
+	}
+	return loadAppDirectories()
+}
+
+// LoadGrantRun loads one explicit Execution Grant module or discovers all grants under fused/grants/*.ts without parsing unrelated service or app files.
+func LoadGrantRun(path string) (*Run, error) {
+	// Enforce Execution Grant identity when an explicit file path is supplied.
+	if path != "" {
+		parsed, err := ParseFile(path)
+		// Propagate syntax and validation errors before checking config kind.
+		if err != nil {
+			return nil, err
+		}
+		// Reject service, workspace, or app configs passed to grant commands fail-closed.
+		if parsed.Kind != KindGrant {
+			return nil, fmt.Errorf("expected %s config in %s, got %s", KindGrant, path, parsed.Kind)
+		}
+		return &Run{Configs: []*ParsedConfig{parsed}, SourcePaths: []string{parsed.Path}}, nil
+	}
+	return loadGrantDirectory()
+}
+
+// loadSingleServiceConfig parses one explicit service config and rejects aggregate workspace or non-service kinds.
+func loadSingleServiceConfig(path string) (*Run, error) {
+	parsed, err := ParseFile(path)
+	// Surface file read, syntax, or semantic validation errors immediately.
+	if err != nil {
+		return nil, err
+	}
+	// Reject non-workspace kinds (such as unified_app or grant) passed to service commands.
+	if parsed.Kind != KindWorkspace {
+		return nil, fmt.Errorf("expected service config in %s, got %s", path, parsed.Kind)
+	}
+	// Distinguish aggregate workspace documents from scoped service modules so only TypeScript service modules are accepted.
+	if parsed.Workspace == nil || parsed.Workspace.Type != KindServices {
+		return nil, fmt.Errorf("expected a service config in %s; declare a TypeScript service(...) module under fused/services/", path)
+	}
+	merged, err := mergeWorkspaceConfigs([]*ParsedConfig{parsed})
+	// Normalization strips the local-only type: services discriminator while preserving the local source hash.
+	if err != nil {
+		return nil, err
+	}
+	return &Run{Configs: []*ParsedConfig{merged}, SourcePaths: []string{parsed.Path}}, nil
+}
+
+// loadServiceDirectories discovers and merges only fused/services/*.ts TypeScript service modules.
+func loadServiceDirectories() (*Run, error) {
+	tsServicesDir := filepath.Join("fused", "services")
+	hasTSServices, err := inspectOptionalConfigDir(tsServicesDir)
+	// Fail closed on permission errors or non-directory collisions at fused/services.
+	if err != nil {
+		return nil, err
+	}
+	// Return an empty run when no fused/services directory exists so callers emit a scoped diagnostic.
+	if !hasTSServices {
+		return &Run{}, nil
+	}
+	paths, err := discoverTypeScriptSourcePaths(tsServicesDir)
+	// Traversal errors abort discovery so partial service sets are never planned.
+	if err != nil {
+		return nil, err
+	}
+	// Return an empty run when no service modules exist so callers emit a scoped diagnostic.
+	if len(paths) == 0 {
+		return &Run{}, nil
+	}
+	configs := make([]*ParsedConfig, 0, len(paths))
+	for _, svcPath := range paths {
+		parsed, parseErr := ParseFile(svcPath)
+		// Reject any malformed service module before merging into a workspace plan.
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		// Reject misplaced app or grant modules inside fused/services/ fail-closed.
+		if parsed.Kind != KindWorkspace || parsed.Workspace == nil || parsed.Workspace.Type != KindServices {
+			return nil, fmt.Errorf("expected service declaration in %s", svcPath)
+		}
+		configs = append(configs, parsed)
+	}
+	merged, err := mergeWorkspaceConfigs(configs)
+	// Reject duplicate service, bucket, or deprecation ownership across service files fail-closed.
+	if err != nil {
+		return nil, err
+	}
+	return &Run{Configs: []*ParsedConfig{merged}, SourcePaths: paths}, nil
+}
+
+// LoadWorkspaceFromServiceDir parses and merges every `.ts` service module in dir, returning a canonical
+// empty workspace config when dir has zero remaining service modules (used after deleting a final service file).
+func LoadWorkspaceFromServiceDir(dir string) (*ParsedConfig, error) {
+	hasDir, err := inspectOptionalConfigDir(dir)
+	// Propagate permission or non-directory errors fail-closed.
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	// Collect remaining .ts service modules only when dir exists.
+	if hasDir {
+		paths, err = discoverTypeScriptSourcePaths(dir)
+		// Traversal errors stop before planning a partial workspace state.
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Return a canonical empty workspace config when no service modules remain in dir.
+	if len(paths) == 0 {
+		emptyHash := sha256.Sum256([]byte("fused/v1:workspace:empty"))
+		return &ParsedConfig{
+			Kind:       KindWorkspace,
+			Path:       dir,
+			ConfigKey:  "workspace",
+			SourceHash: fmt.Sprintf("sha256:%x", emptyHash),
+			Workspace: &WorkspaceConfig{
+				BaseConfig: BaseConfig{APIVersion: APIVersionV1, Kind: KindWorkspace},
+				Services:   map[string]WorkspaceService{},
+			},
+		}, nil
+	}
+	configs := make([]*ParsedConfig, 0, len(paths))
+	for _, svcPath := range paths {
+		parsed, parseErr := ParseFile(svcPath)
+		// Reject broken sibling service files before proposing a removal plan.
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		// Skip non-service TypeScript files only if they aren't workspace kind; reject misplaced files fail-closed.
+		if parsed.Kind != KindWorkspace || parsed.Workspace == nil {
+			return nil, fmt.Errorf("expected service declaration in %s, got %s", svcPath, parsed.Kind)
+		}
+		configs = append(configs, parsed)
+	}
+	return mergeWorkspaceConfigs(configs)
+}
+
+// loadAppDirectories discovers all Fused App TypeScript modules under fused/apps/.
+func loadAppDirectories() (*Run, error) {
+	tsAppsDir := filepath.Join("fused", "apps")
+	hasTSApps, err := inspectOptionalConfigDir(tsAppsDir)
+	// Fail closed on permission errors or non-directory collisions at fused/apps.
+	if err != nil {
+		return nil, err
+	}
+	run := &Run{}
+	// Include canonical TypeScript Fused Apps under fused/apps/ when present.
+	if hasTSApps {
+		if err := appendCapabilityAppSources(run, tsAppsDir); err != nil {
+			return nil, err
+		}
+	}
+	// Reject duplicate name@version identities across discovered app files.
+	if err := rejectDuplicateConfigIdentities(run.Configs); err != nil {
+		return nil, err
+	}
+	populateRunSourcePaths(run)
+	return run, nil
+}
+
+// loadGrantDirectory discovers all Execution Grant configs under fused/grants/.
+func loadGrantDirectory() (*Run, error) {
+	grantsDir := filepath.Join("fused", "grants")
+	hasGrants, err := inspectOptionalConfigDir(grantsDir)
+	// Fail closed on permission errors or non-directory collisions at fused/grants.
+	if err != nil {
+		return nil, err
+	}
+	run := &Run{}
+	// Discover standalone .ts grant modules when fused/grants/ exists.
+	if hasGrants {
+		if err := appendGrantSources(run, grantsDir); err != nil {
+			return nil, err
+		}
+	}
+	// Reject duplicate grant names across discovered grant files.
+	if err := rejectDuplicateConfigIdentities(run.Configs); err != nil {
+		return nil, err
+	}
+	populateRunSourcePaths(run)
+	return run, nil
+}
+
+// populateRunSourcePaths records each non-empty parsed config path on run for diagnostic display and counts.
+func populateRunSourcePaths(run *Run) {
+	run.SourcePaths = make([]string, 0, len(run.Configs))
+	for _, cfg := range run.Configs {
+		// Skip synthetic in-memory configs without a filesystem path.
+		if cfg.Path != "" {
+			run.SourcePaths = append(run.SourcePaths, cfg.Path)
+		}
+	}
 }
 
 // loadSingleConfig parses one explicit file and normalizes local-only document types for Engine routing.
@@ -31,6 +246,7 @@ func loadSingleConfig(path string) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Normalize local type: services files into Engine's kind: workspace payload shape.
 	if parsed.Kind == KindWorkspace && parsed.Workspace.Type == KindServices {
 		parsed, err = mergeWorkspaceConfigs([]*ParsedConfig{parsed})
 		// Normalization preserves the local source hash while removing the local-only document discriminator.
@@ -38,150 +254,136 @@ func loadSingleConfig(path string) (*Run, error) {
 			return nil, err
 		}
 	}
-	return &Run{Configs: []*ParsedConfig{parsed}}, nil
+	return &Run{Configs: []*ParsedConfig{parsed}, SourcePaths: []string{parsed.Path}}, nil
 }
 
-// loadFusedDirectory collects the supported local declarations into one planning run.
+// loadFusedDirectory collects TypeScript service, Capability App, and Grant modules strictly from fused/{services,apps,grants}/.
 func loadFusedDirectory() (*Run, error) {
-	fusedDir := ".fused"
-	if err := ensureFusedDirectory(fusedDir); err != nil {
-		return nil, err
-	}
-	run := &Run{}
-	if err := appendWorkspaceConfig(run, fusedDir); err != nil {
-		return nil, err
-	}
-	if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "sdks"), KindSDK); err != nil {
-		return nil, err
-	}
-	// Unified App declarations retain their own family identity and directory.
-	if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "unified_app"), KindUnifiedApp); err != nil {
-		return nil, err
-	}
-	if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "mcps"), KindMCP); err != nil {
-		return nil, err
-	}
-	if err := appendDesiredConfigs(run, filepath.Join(fusedDir, "webhooks"), KindWebhook); err != nil {
-		return nil, err
-	}
-	return run, rejectDuplicateConfigIdentities(run.Configs)
-}
+	servicesDir := filepath.Join("fused", "services")
+	appsDir := filepath.Join("fused", "apps")
+	grantsDir := filepath.Join("fused", "grants")
 
-func ensureFusedDirectory(fusedDir string) error {
-	info, err := os.Stat(fusedDir)
-	if os.IsNotExist(err) {
-		return fmt.Errorf("no .fused directory found")
-	}
+	hasServices, err := inspectOptionalConfigDir(servicesDir)
+	// Surface permission errors or non-directory collisions on fused/services fail-closed.
 	if err != nil {
-		return fmt.Errorf("failed to access .fused directory: %w", err)
+		return nil, err
 	}
-	if !info.IsDir() {
-		return fmt.Errorf(".fused must be a directory")
+	hasApps, err := inspectOptionalConfigDir(appsDir)
+	// Surface permission errors or non-directory collisions on fused/apps fail-closed.
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	hasGrants, err := inspectOptionalConfigDir(grantsDir)
+	// Surface permission errors or non-directory collisions on fused/grants fail-closed.
+	if err != nil {
+		return nil, err
+	}
+	// Fail closed when no conventional TypeScript declarative discovery root exists in the current project.
+	if !hasServices && !hasApps && !hasGrants {
+		return nil, fmt.Errorf("no fused/{services,apps,grants} directory found")
+	}
+
+	run := &Run{}
+	// 1. Service modules (fused/services/*.ts) always plan first as one composed workspace config.
+	if hasServices {
+		if err := appendServiceModuleConfigs(run, servicesDir); err != nil {
+			return nil, err
+		}
+	}
+	// 2. Capability Apps (fused/apps/*.ts) plan after workspace services.
+	if hasApps {
+		// Propagate invalid, misplaced, or retired TypeScript app errors before duplicate identity checks.
+		if err := appendCapabilityAppSources(run, appsDir); err != nil {
+			return nil, err
+		}
+	}
+	// 3. Execution Grants (fused/grants/*.ts) plan AFTER services and apps because grants reference both.
+	if hasGrants {
+		// Propagate invalid or misplaced Grant declaration errors before duplicate identity checks.
+		if err := appendGrantSources(run, grantsDir); err != nil {
+			return nil, err
+		}
+	}
+	// Reject duplicate immutable app or grant identities across discovered files.
+	if err := rejectDuplicateConfigIdentities(run.Configs); err != nil {
+		return nil, err
+	}
+	// Preserve individual source paths when only apps/grants were loaded alongside composed service files.
+	if len(run.SourcePaths) == 0 {
+		populateRunSourcePaths(run)
+	}
+	return run, nil
 }
 
-// appendWorkspaceConfig composes optional aggregate and services documents into one sparse workspace request.
-func appendWorkspaceConfig(run *Run, fusedDir string) error {
-	paths, err := DiscoverWorkspaceConfigPaths(fusedDir)
-	// An unreadable services directory cannot safely produce a partial workspace plan.
+// inspectOptionalConfigDir reports whether dir exists as a directory and fails closed on non-directory paths or stat errors.
+func inspectOptionalConfigDir(dir string) (bool, error) {
+	info, err := os.Stat(dir)
+	// Absence is normal when a project uses only a subset of fused/{services,apps,grants}/.
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	// Propagate filesystem permission or I/O failures immediately.
+	if err != nil {
+		return false, fmt.Errorf("failed to access %s directory: %w", dir, err)
+	}
+	// A regular file where a config directory is expected cannot be silently skipped.
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s must be a directory", dir)
+	}
+	return true, nil
+}
+
+// appendServiceModuleConfigs composes all fused/services/*.ts modules into one workspace request.
+func appendServiceModuleConfigs(run *Run, servicesTSDir string) error {
+	paths, err := discoverTypeScriptSourcePaths(servicesTSDir)
+	// Propagate filesystem traversal errors fail-closed.
 	if err != nil {
 		return err
 	}
-	// Workspaces managed entirely through the UI need no local workspace document.
+	// Workspaces with an empty fused/services directory need no local workspace plan payload.
 	if len(paths) == 0 {
 		return nil
 	}
 	configs := make([]*ParsedConfig, 0, len(paths))
-	for _, wsPath := range paths {
-		parsed, parseErr := ParseFile(wsPath)
-		// Every discovered file must be a complete document so it remains independently usable with --file.
+	for _, svcPath := range paths {
+		parsed, parseErr := ParseFile(svcPath)
+		// Every discovered service module must parse cleanly before merging.
 		if parseErr != nil {
 			return parseErr
 		}
-		// A misplaced app document must not silently join the sparse workspace request.
-		if parsed.Kind != KindWorkspace {
-			return fmt.Errorf("expected workspace config or services type in %s", wsPath)
-		}
-		isRoot := filepath.Clean(wsPath) == filepath.Clean(filepath.Join(fusedDir, "workspace.yaml"))
-		// The conventional aggregate file retains kind: workspace for backward compatibility and explicit full imports.
-		if isRoot && parsed.Workspace.Kind != KindWorkspace {
-			return fmt.Errorf("expected kind: workspace in %s", wsPath)
-		}
-		// Files under .fused/services use the first-class type: services discriminator.
-		if !isRoot && parsed.Workspace.Type != KindServices {
-			return fmt.Errorf("expected type: services in %s", wsPath)
+		// Reject misplaced app or grant modules inside fused/services/ fail-closed.
+		if parsed.Kind != KindWorkspace || parsed.Workspace == nil || parsed.Workspace.Type != KindServices {
+			return fmt.Errorf("expected service declaration in %s, got %s", svcPath, parsed.Kind)
 		}
 		configs = append(configs, parsed)
 	}
 	merged, err := mergeWorkspaceConfigs(configs)
-	// Duplicate ownership is ambiguous because two local documents cannot safely manage the same service or bucket.
+	// Duplicate ownership is ambiguous because two local modules cannot safely manage the same service.
 	if err != nil {
 		return err
 	}
 	run.Configs = append(run.Configs, merged)
+	run.SourcePaths = append(run.SourcePaths, paths...)
 	return nil
 }
 
-// DiscoverWorkspaceConfigPaths returns the optional aggregate file plus recursively discovered services documents in stable order.
-func DiscoverWorkspaceConfigPaths(fusedDir string) ([]string, error) {
+// discoverTypeScriptSourcePaths returns recursively discovered .ts source files (excluding .d.ts) in stable sorted order.
+func discoverTypeScriptSourcePaths(dir string) ([]string, error) {
 	paths := make([]string, 0)
-	rootPath := filepath.Join(fusedDir, "workspace.yaml")
-	// The aggregate workspace file remains an optional member of the sparse local declaration set.
-	if info, err := os.Stat(rootPath); err == nil && !info.IsDir() {
-		paths = append(paths, rootPath)
-	} else if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("failed to access %s: %w", rootPath, err)
-	}
-	servicesDir := filepath.Join(fusedDir, "services")
-	// A missing services directory is valid for UI-only and aggregate-file workspaces.
-	if _, err := os.Stat(servicesDir); os.IsNotExist(err) {
-		sort.Strings(paths)
-		return paths, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("failed to access %s: %w", servicesDir, err)
-	}
-	err := filepath.WalkDir(servicesDir, func(path string, entry fs.DirEntry, walkErr error) error {
-		// Filesystem traversal errors must stop discovery before any incomplete bundle is planned.
-		if walkErr != nil {
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		// Propagate traversal errors and skip directories or non-.ts / .d.ts files.
+		if walkErr != nil || d.IsDir() || !IsCapabilityAppSourcePath(d.Name()) {
 			return walkErr
 		}
-		// Directories and non-YAML files are organizational details, not service declarations.
-		if entry.IsDir() || !isYAMLFile(entry.Name()) {
-			return nil
-		}
-		paths = append(paths, path)
+		paths = append(paths, p)
 		return nil
 	})
-	// Stable ordering makes the composite source hash independent of filesystem enumeration order.
+	// Fail closed on filesystem read errors before building a partial config list.
 	if err != nil {
 		return nil, err
 	}
 	sort.Strings(paths)
 	return paths, nil
-}
-
-// ValidateWorkspaceConfigPaths preflights a selected workspace document set so sync cannot write through ambiguous ownership.
-func ValidateWorkspaceConfigPaths(paths []string) error {
-	configs := make([]*ParsedConfig, 0, len(paths))
-	for _, path := range paths {
-		parsed, err := ParseFile(path)
-		// Every selected document must parse before aggregate ownership can be trusted.
-		if err != nil {
-			return err
-		}
-		// Non-workspace documents cannot participate in service ownership validation.
-		if parsed.Kind != KindWorkspace {
-			return fmt.Errorf("expected workspace config or services type in %s", path)
-		}
-		configs = append(configs, parsed)
-	}
-	// An empty local workspace has no ownership conflicts to validate.
-	if len(configs) == 0 {
-		return nil
-	}
-	_, err := mergeWorkspaceConfigs(configs)
-	return err
 }
 
 // mergeWorkspaceConfigs composes aggregate and services documents into one Engine workspace request without exposing local paths.
@@ -190,7 +392,7 @@ func mergeWorkspaceConfigs(configs []*ParsedConfig) (*ParsedConfig, error) {
 	if len(configs) == 1 && configs[0].Workspace.Type != KindServices {
 		return configs[0], nil
 	}
-	mergedPath := filepath.Join(".fused", "workspace")
+	mergedPath := filepath.Join("fused", "services")
 	mergedHash := ""
 	// A directly selected services file keeps its source identity even though its wire document is normalized.
 	if len(configs) == 1 {
@@ -250,6 +452,20 @@ func mergeWorkspaceConfigs(configs []*ParsedConfig) (*ParsedConfig, error) {
 			deprecationOwners[identity] = config.Path
 			merged.Workspace.Deprecations = append(merged.Workspace.Deprecations, deprecation)
 		}
+		// Preserve spec-backed TypeScript service sources across merged configs so plan/apply imports them automatically.
+		if len(config.ServiceSources) > 0 {
+			merged.ServiceSources = append(merged.ServiceSources, config.ServiceSources...)
+		}
+	}
+	// Sort merged service sources deterministically by slug then source path so import planning order is stable.
+	if len(merged.ServiceSources) > 1 {
+		sort.Slice(merged.ServiceSources, func(i, j int) bool {
+			// Order primarily by service slug, breaking ties by source file path.
+			if merged.ServiceSources[i].Name != merged.ServiceSources[j].Name {
+				return merged.ServiceSources[i].Name < merged.ServiceSources[j].Name
+			}
+			return merged.ServiceSources[i].SourceFile < merged.ServiceSources[j].SourceFile
+		})
 	}
 	// Multi-document plans bind receipts to every local source; one-file plans retain the file's ordinary content hash.
 	if len(configs) > 1 {
@@ -259,51 +475,68 @@ func mergeWorkspaceConfigs(configs []*ParsedConfig) (*ParsedConfig, error) {
 	return merged, nil
 }
 
-// appendDesiredConfigs discovers one kind-specific directory without letting
-// a misplaced document silently run through a different command surface.
-func appendDesiredConfigs(run *Run, configDir string, expectedKind ConfigKind) error {
-	if _, err := os.Stat(configDir); err != nil {
-		return nil
-	}
-	return filepath.WalkDir(configDir, func(p string, d fs.DirEntry, err error) error {
-		return appendDesiredConfig(run, p, d, err, expectedKind)
-	})
-}
-
-// appendDesiredConfig admits only source-owned Unified Apps and preserves YAML discovery for other kinds.
-func appendDesiredConfig(run *Run, p string, d fs.DirEntry, walkErr error, expectedKind ConfigKind) error {
-	// Other resources still require YAML while Unified Apps require TypeScript.
-	if walkErr != nil || d.IsDir() || (!isYAMLFile(d.Name()) && !(expectedKind == KindUnifiedApp && isTypeScriptFile(d.Name()))) {
-		return walkErr
-	}
-	parsed, err := ParseFile(p)
+// appendCapabilityAppSources discovers standalone .ts Capability App files under fused/apps/.
+func appendCapabilityAppSources(run *Run, appsDir string) error {
+	paths, err := discoverTypeScriptSourcePaths(appsDir)
+	// Surface traversal errors before parsing any discovered app file.
 	if err != nil {
 		return err
 	}
-	if parsed.Kind != expectedKind {
-		return fmt.Errorf("expected %s kind in %s, got %s", expectedKind, p, parsed.Kind)
+	for _, p := range paths {
+		parsed, parseErr := ParseFile(p)
+		// Reject invalid or retired-syntax TypeScript apps before planning begins.
+		if parseErr != nil {
+			return parseErr
+		}
+		// Prevent misplaced service or grant modules from silently entering fused/apps/.
+		if parsed.Kind != KindUnifiedApp {
+			return fmt.Errorf("expected %s kind in %s, got %s", KindUnifiedApp, p, parsed.Kind)
+		}
+		run.Configs = append(run.Configs, parsed)
+		run.SourcePaths = append(run.SourcePaths, p)
 	}
-	run.Configs = append(run.Configs, parsed)
 	return nil
 }
 
-func isYAMLFile(name string) bool {
-	return strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml")
+// appendGrantSources discovers standalone .ts Execution Grant files under fused/grants/.
+func appendGrantSources(run *Run, grantsDir string) error {
+	paths, err := discoverTypeScriptSourcePaths(grantsDir)
+	// Surface traversal errors before parsing any discovered grant file.
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		parsed, parseErr := ParseFile(p)
+		// Reject invalid Grant syntax or unsafe trust predicates before planning begins.
+		if parseErr != nil {
+			return parseErr
+		}
+		// Prevent misplaced service or app modules from silently entering fused/grants/.
+		if parsed.Kind != KindGrant {
+			return fmt.Errorf("expected %s kind in %s, got %s", KindGrant, p, parsed.Kind)
+		}
+		run.Configs = append(run.Configs, parsed)
+		run.SourcePaths = append(run.SourcePaths, p)
+	}
+	return nil
 }
 
-// isTypeScriptFile limits source-owned declarations to the two hosted TypeScript extensions.
-func isTypeScriptFile(name string) bool {
-	return strings.HasSuffix(name, ".ts") || strings.HasSuffix(name, ".tsx")
+// IsYAMLConfigPath reports whether path carries a .yaml or .yml extension (case-insensitive).
+func IsYAMLConfigPath(path string) bool {
+	lower := strings.ToLower(strings.TrimSpace(path))
+	return strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml")
 }
 
-// rejectDuplicateConfigIdentities allows independently versioned apps while
-// ensuring one desired-state file owns each immutable app or webhook identity.
+// rejectDuplicateConfigIdentities allows independently versioned Capability Apps and named Grants while
+// ensuring one desired-state file owns each unique identity.
 func rejectDuplicateConfigIdentities(configs []*ParsedConfig) error {
 	seenKeys := make(map[string]string)
 	for _, cfg := range configs {
-		if cfg.Kind != KindSDK && cfg.Kind != KindMCP && cfg.Kind != KindUnifiedApp && cfg.Kind != KindWebhook {
+		// Workspace documents are already merged into one unique config key.
+		if cfg.Kind != KindUnifiedApp && cfg.Kind != KindGrant {
 			continue
 		}
+		// Reject duplicate immutable app or grant identities across files before contacting Engine.
 		if existingPath, ok := seenKeys[cfg.ConfigKey]; ok {
 			return fmt.Errorf("duplicate config identity %q found in %s and %s", cfg.ConfigKey, existingPath, cfg.Path)
 		}
@@ -312,451 +545,174 @@ func rejectDuplicateConfigIdentities(configs []*ParsedConfig) error {
 	return nil
 }
 
-// ParseFile reads a file and parses it into the appropriate config struct based on its kind.
+// ParseFile reads a TypeScript config module and parses it into the appropriate typed config struct.
 func ParseFile(path string) (*ParsedConfig, error) {
+	// Reject YAML config files fail-closed before reading disk so even missing or unreadable .yaml targets get the migration diagnostic.
+	if IsYAMLConfigPath(path) {
+		return nil, fmt.Errorf("%s (got %s)", YAMLNotSupportedMessage, path)
+	}
 	data, err := os.ReadFile(path)
+	// Surface unreadable config files without attempting empty parsing.
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file %q: %w", path, err)
 	}
-	// A source-owned app needs no sibling YAML; the static declaration is normalized into the usual Engine cart.
-	if isTypeScriptFile(path) {
-		return ParseUnifiedAppSource(data, path)
-	}
-
 	return Parse(data, path)
 }
 
-// Parse parses YAML data into the appropriate config struct.
+// Parse parses a standalone `.ts` Fused module (service, app, or grant) into its typed config struct and rejects YAML or non-TS inputs fail-closed.
 func Parse(data []byte, sourcePath string) (*ParsedConfig, error) {
-	var base BaseConfig
-	if err := yaml.Unmarshal(data, &base); err != nil {
-		return nil, fmt.Errorf("failed to parse base config: %w", err)
+	// Reject .yaml and .yml config files explicitly with actionable migration guidance.
+	if IsYAMLConfigPath(sourcePath) {
+		return nil, fmt.Errorf("%s (got %s)", YAMLNotSupportedMessage, sourcePath)
 	}
-
-	if base.APIVersion == "" {
-		return nil, fmt.Errorf("config apiVersion is required; use %q", APIVersionV1)
+	// Admit only standalone TypeScript source modules (.ts, excluding .d.ts).
+	if !IsCapabilityAppSourcePath(sourcePath) {
+		return nil, fmt.Errorf("unsupported config file %q: Fused v1 configs must be TypeScript modules (.ts) under fused/services/*.ts, fused/apps/*.ts, or fused/grants/*.ts", sourcePath)
 	}
-	if base.APIVersion != APIVersionV1 {
-		return nil, fmt.Errorf("unsupported config apiVersion %q; use %q", base.APIVersion, APIVersionV1)
-	}
-	kind, err := effectiveConfigKind(base)
-	// The two discriminators are mutually exclusive so file identity cannot depend on precedence.
-	if err != nil {
-		return nil, err
-	}
-	// Unified App metadata must live beside its executable source in one TypeScript file.
-	if kind == KindUnifiedApp {
-		return nil, fmt.Errorf("Unified App YAML is no longer supported; move its metadata into buildUnifiedApp({ config: { ... } }) in a .ts or .tsx file")
-	}
-
-	hash := sha256.Sum256(data)
-	parsed := &ParsedConfig{
-		Kind:       kind,
-		Path:       sourcePath,
-		SourceHash: fmt.Sprintf("sha256:%x", hash),
-	}
-
-	if err := parseTypedConfig(data, kind, parsed); err != nil {
-		return nil, err
-	}
-
-	if err := validateConfig(parsed); err != nil {
-		return nil, err
-	}
-
-	return parsed, nil
+	return parseTypeScriptConfig(data, sourcePath)
 }
 
-// effectiveConfigKind maps the local-only type: services discriminator onto the existing workspace execution path.
-func effectiveConfigKind(base BaseConfig) (ConfigKind, error) {
-	// A document cannot declare two competing top-level identities.
-	if base.Kind != "" && base.Type != "" {
-		return "", fmt.Errorf("config must set exactly one of kind or type")
+// parseTypeScriptConfig dispatches a standalone .ts file to the Capability App, Service, or Grant static parser.
+func parseTypeScriptConfig(data []byte, sourcePath string) (*ParsedConfig, error) {
+	// Scan non-empty bounded sources once to detect which `export default <builder>(` declaration is present.
+	if len(strings.TrimSpace(string(data))) > 0 && len(data) <= maxCapabilityAppSourceBytes {
+		if _, codeOnly, err := scanTypeScript(string(data)); err == nil {
+			hasApp := hasExportDefaultCall(codeOnly, "app")
+			hasService := hasExportDefaultCall(codeOnly, "service")
+			hasGrant := hasExportDefaultCall(codeOnly, "grant")
+			// Fail closed if a single file attempts to declare competing default export builders.
+			if boolCount(hasApp, hasService, hasGrant) > 1 {
+				return nil, fmt.Errorf("TypeScript config %s declares multiple export default builders", sourcePath)
+			}
+			// Dispatch directly based on the unambiguous export default builder found in real code.
+			switch {
+			case hasService:
+				return parseServiceSource(data, sourcePath)
+			case hasGrant:
+				return parseGrantSource(data, sourcePath)
+			case hasApp:
+				return parseCapabilityAppSource(data, sourcePath)
+			}
+		}
 	}
-	// Scoped service files are planned as sparse workspace intent after local composition.
-	if base.Kind == "" && base.Type == KindServices {
-		return KindWorkspace, nil
-	}
-	// Unknown type values are diagnosed separately from established kind values.
-	if base.Kind == "" && base.Type != "" {
-		return "", fmt.Errorf("unknown config type: %q", base.Type)
-	}
-	return base.Kind, nil
-}
-
-// parseTypedConfig keeps kind-specific decoding explicit so retired fields
-// cannot leak between workspace, SDK, and MCP documents.
-func parseTypedConfig(data []byte, kind ConfigKind, parsed *ParsedConfig) error {
-	switch kind {
-	case KindWorkspace:
-		var wsConfig WorkspaceConfig
-		if err := strictUnmarshal(data, &wsConfig); err != nil {
-			return fmt.Errorf("failed to parse workspace config: %w", err)
-		}
-		parsed.Workspace = &wsConfig
-		parsed.ConfigKey = "workspace"
-	case KindSDK:
-		// App config keys include version so plan/apply receipts cannot cross
-		// immutable releases that share a human-readable family name.
-		var sdkConfig SDKConfig
-		if err := strictUnmarshal(data, &sdkConfig); err != nil {
-			return fmt.Errorf("failed to parse sdk config: %w", err)
-		}
-		parsed.SDK = &sdkConfig
-		parsed.ConfigKey = appConfigKey(KindSDK, sdkConfig.Name, sdkConfig.Version)
-	case KindMCP:
-		// MCP and SDK share the app shape but keep distinct key prefixes so
-		// Engine can route each desired state to its own executor without legacy targets.
-		var mcpConfig MCPConfig
-		if err := strictUnmarshal(data, &mcpConfig); err != nil {
-			return fmt.Errorf("failed to parse mcp config: %w", err)
-		}
-		parsed.MCP = &mcpConfig
-		parsed.ConfigKey = appConfigKey(KindMCP, mcpConfig.Name, mcpConfig.Version)
-	case KindWebhook:
-		// kind: webhook has no version -- unlike SDK/MCP it's not an
-		// immutable release, it's a continuously-reconciled registration
-		// bundle (like kind: workspace), so its config key is just its name.
-		var webhookConfig WebhookConfig
-		if err := strictUnmarshal(data, &webhookConfig); err != nil {
-			return fmt.Errorf("failed to parse webhook config: %w", err)
-		}
-		parsed.Webhook = &webhookConfig
-		parsed.ConfigKey = fmt.Sprintf("webhook:%s", webhookConfig.Name)
+	// When no recognized builder matched (or on scan/size errors), pick the error domain from the conventional directory.
+	slashed := "/" + strings.TrimPrefix(filepath.ToSlash(sourcePath), "./")
+	switch {
+	case strings.Contains(slashed, "/fused/services/"):
+		return parseServiceSource(data, sourcePath)
+	case strings.Contains(slashed, "/fused/grants/"):
+		return parseGrantSource(data, sourcePath)
 	default:
-		return fmt.Errorf("unknown config kind: %q", kind)
+		return parseCapabilityAppSource(data, sourcePath)
 	}
-	return nil
 }
 
-// validateConfig performs basic semantic validation on the parsed config.
+// boolCount returns the number of true boolean flags passed by the caller.
+func boolCount(values ...bool) int {
+	n := 0
+	for _, v := range values {
+		// Increment count for each active flag.
+		if v {
+			n++
+		}
+	}
+	return n
+}
+
+// validateConfig performs semantic validation on the parsed config.
 func validateConfig(parsed *ParsedConfig) error {
+	// Dispatch to the exact validator for each supported v1 kind.
 	switch parsed.Kind {
-	case KindSDK:
-		return validateSDKConfig(parsed.SDK)
 	case KindUnifiedApp:
 		return validateAppConfig(parsed.UnifiedApp, KindUnifiedApp)
-	case KindMCP:
-		return validateMCPConfig(parsed.MCP)
 	case KindWorkspace:
 		return validateWorkspaceConfig(parsed.Workspace)
-	case KindWebhook:
-		return validateWebhookConfig(parsed.Webhook)
+	case KindGrant:
+		return validateGrantConfig(parsed.Grant)
 	}
 	return nil
 }
 
-// validateWebhookConfig validates kind: webhook structure, secret-ref grammar,
-// and managed lifecycle options before hashing or sending the config to Engine.
-func validateWebhookConfig(cfg *WebhookConfig) error {
-	// Every kind: webhook bundle needs a non-empty registration identity name.
-	if strings.TrimSpace(cfg.Name) == "" {
-		return fmt.Errorf("webhook config requires a name")
-	}
-	// Empty webhook bundles cannot produce any registrations.
-	if len(cfg.Services) == 0 {
-		return fmt.Errorf("webhook config %q requires at least one service", cfg.Name)
-	}
-	for svcName, svc := range cfg.Services {
-		// Validate managed lifecycle structure and mutual exclusion with relay before checking secrets.
-		if err := validateWebhookServiceManaged(cfg.Name, svcName, svc); err != nil {
-			return err
-		}
-		// Secret is optional for unsigned providers, relay sources, and managed webhooks.
-		if strings.TrimSpace(svc.Secret) == "" {
-			continue
-		}
-		if !isBucketSecretRef(svc.Secret) {
-			return fmt.Errorf(`webhook config %q service %q secret must be "${bucket.<name>.secret.<key>}" or "${bucket.secret.<key>}"`, cfg.Name, svcName)
-		}
-	}
-	return nil
-}
-
-// validateWebhookServiceManaged enforces structural invariants on services.<slug>.managed in CLI config files.
-func validateWebhookServiceManaged(configName, svcName string, svc WebhookService) error {
-	// Non-managed webhook services retain their existing manual or relay behavior.
-	if svc.Managed == nil {
-		return nil
-	}
-	// Relay sources already own remote registration through a broker, so managed and relay are mutually exclusive.
-	if svc.Relay != nil {
-		return fmt.Errorf("webhook config %q service %q cannot set both managed and relay", configName, svcName)
-	}
-	// Managed webhooks require an explicit bucket to source provider or OAuth credentials.
-	if strings.TrimSpace(svc.Managed.Bucket) == "" {
-		return fmt.Errorf("webhook config %q service %q managed.bucket is required", configName, svcName)
-	}
-	// An explicit managed.auth block must declare an auth type.
-	if svc.Managed.Auth != nil && strings.TrimSpace(svc.Managed.Auth.Type) == "" {
-		return fmt.Errorf("webhook config %q service %q managed.auth.type is required", configName, svcName)
-	}
-	// Reject blank event entries so provider subscription filters stay clean.
-	for _, event := range svc.Managed.Events {
-		if strings.TrimSpace(event) == "" {
-			return fmt.Errorf("webhook config %q service %q managed.events cannot contain empty values", configName, svcName)
-		}
-	}
-	// Reject blank parameter keys before Engine validates them against the service contract.
-	for key := range svc.Managed.Params {
-		if strings.TrimSpace(key) == "" {
-			return fmt.Errorf("webhook config %q service %q managed.params cannot contain an empty key", configName, svcName)
-		}
-	}
-	return nil
-}
-
-func validateSDKConfig(cfg *SDKConfig) error {
-	if cfg.Name == "" {
-		return fmt.Errorf("sdk config requires a name")
-	}
-	if err := validateAppConfig(cfg, KindSDK); err != nil {
-		return err
-	}
-	return nil
-}
-
-// validateMCPConfig reuses the app rules while preserving MCP-specific
-// language and webhook restrictions.
-func validateMCPConfig(cfg *MCPConfig) error { return validateAppConfig(cfg, KindMCP) }
-
-// validateAppConfig centralizes shared identity, selection, and auth
-// policy checks so SDK and MCP files cannot drift.
+// validateAppConfig centralizes Capability App identity, source, selection, and auth checks.
 func validateAppConfig(cfg *AppConfig, kind ConfigKind) error {
 	// Every app identity needs a stable human-readable name before deeper validation.
-	if cfg.Name == "" {
+	if strings.TrimSpace(cfg.Name) == "" {
 		return fmt.Errorf("%s config requires a name", kind)
 	}
 	// Immutable app versions must remain compatible with Registry SemVer identity.
 	if !appVersionPattern.MatchString(cfg.Version) {
 		return fmt.Errorf("%s config requires a SemVer-compatible version", kind)
 	}
-	// SDK and MCP kind-specific fields are checked separately to keep shared selection logic small.
-	if err := validateAppKindFields(cfg, kind); err != nil {
+	// Validate optional owning team slug so invalid team references fail before planning.
+	if cfg.OwnerTeam != "" && !ValidTeamSlug(cfg.OwnerTeam) {
+		return fmt.Errorf("%s config owner_team %q must match ^[a-z0-9]+(?:-[a-z0-9]+)*$ (max %d chars)", kind, cfg.OwnerTeam, maxTeamSlugLength)
+	}
+	// Validate hosted TypeScript source and description bounds for Capability Apps.
+	if err := validateUnifiedAppKindFields(cfg); err != nil {
 		return err
 	}
-	// Runtime bucket authority must be explicit before a config can be hashed or sent.
-	if err := validateRuntimeBucketConfig(cfg, kind); err != nil {
-		return err
-	}
-	// Hosted references grant only the explicitly named and versioned capabilities.
-	if err := validateUnifiedAppReferences(cfg, kind); err != nil {
-		return err
-	}
-	// Local capabilities must include immutable catalogue pins before planning.
-	if err := validateBridgeReferences(cfg); err != nil {
-		return err
-	}
-	// Empty consumers cannot publish a runtime with no selected capabilities.
-	// Whole-agent selections are validated independently from provider operations.
-	if err := validateAgentReferences(cfg, kind); err != nil {
-		return err
-	}
-	if len(cfg.Services) == 0 && len(cfg.UnifiedApps) == 0 && len(cfg.Bridges) == 0 && len(cfg.Agents) == 0 {
-		return fmt.Errorf("%s config requires at least one service", kind)
-	}
-	// Per-service validation owns webhook and selection invariants for both app kinds.
-	if err := validateAppServices(cfg.Services, kind, cfg.WebhookAttachment); err != nil {
+	// Per-service validation checks operation and auth invariants.
+	if err := validateAppServices(cfg.Services, kind); err != nil {
 		return err
 	}
 	return nil
 }
 
-// validateAppKindFields enforces the small set of SDK- and MCP-specific
-// package fields before shared service and Unified App attachment validation.
-func validateAppKindFields(cfg *AppConfig, kind ConfigKind) error {
-	// Kind-specific helpers keep this shared boundary below the complexity budget as the contracts diverge.
-	if kind == KindSDK {
-		return validateSDKKindFields(cfg)
-	}
-	// Authored code is admitted only for the distinct hosted Unified App kind.
-	if kind == KindUnifiedApp {
-		return validateUnifiedAppKindFields(cfg)
-	}
-	// MCP is the only remaining app kind with hosted-runtime-only fields.
-	if kind == KindMCP {
-		return validateMCPKindFields(cfg)
-	}
-	return nil
-}
-
-// validateSDKKindFields admits only fields that influence generated SDK output.
-func validateSDKKindFields(cfg *AppConfig) error {
-	// Remote discovery is meaningful only for hosted MCP versions.
-	if cfg.FusedIntelligentClassifier {
-		return fmt.Errorf("sdk config must not set fused-intelligent-classifier")
-	}
-	// SDK generation supports only Registry-owned emitters.
-	if !isSDKLanguage(cfg.Language) {
-		return fmt.Errorf("invalid language %q", cfg.Language)
-	}
-	// The compiler identity has its own admission rule so package validation remains bounded.
-	if err := validateSDKBundleDigest(cfg); err != nil {
-		return err
-	}
-	// Server identity prose belongs only to MCP; accepting it on SDK would mutate source state without changing output.
-	if strings.TrimSpace(cfg.Description) != "" {
-		return fmt.Errorf("sdk config must not set description")
-	}
-	// Hosted MCP delivery requires an authored server summary within the Engine's bounded initialize contract.
-	if cfg.MCP != nil {
-		if strings.TrimSpace(cfg.MCP.Description) == "" || len(cfg.MCP.Description) > maxMCPServerDescriptionLength {
-			return fmt.Errorf("sdk mcp description is required and must be at most %d bytes", maxMCPServerDescriptionLength)
-		}
-		for name, service := range cfg.Services {
-			// MCP event resources need an explicit finite set even when SDK generation can select all.
-			if service.WebhooksSelectAll {
-				return fmt.Errorf("sdk mcp service %q must select explicit webhook events instead of webhooks_select_all", name)
-			}
-		}
-	}
-	return nil
-}
-
-// validateSDKBundleDigest binds authored code only to the supported runtime and exact compiler bytes.
-func validateSDKBundleDigest(cfg *AppConfig) error {
-	// SDK package identity never owns a compiler bundle; that is a separate App family kind.
-	if cfg.BundleDigest != "" || cfg.Source != "" {
-		return fmt.Errorf("source and bundle_digest require kind: unified_app")
-	}
-	return nil
-}
-
-// validateUnifiedAppKindFields admits one immutable compiler bundle under its own hosted App kind.
+// validateUnifiedAppKindFields enforces TypeScript source-only admission and metadata bounds under kind: unified_app.
 func validateUnifiedAppKindFields(cfg *AppConfig) error {
-	// The Engine bundle route compares exact emitted bytes to this planned compiler identity.
-	// The runtime is TypeScript by kind, including normalized source-owned declarations.
+	// Fused Apps compile strictly from TypeScript source on Engine.
 	if cfg.Language != "" && cfg.Language != "typescript" {
-		return fmt.Errorf("Unified App config supports only TypeScript")
+		return fmt.Errorf("Fused App config supports only TypeScript")
 	}
-	// Unified Apps never emit SDK packages, so an explicit true would promise unsupported output.
-	if cfg.Generate != nil && *cfg.Generate {
-		return fmt.Errorf("Unified App config cannot generate an SDK package")
-	}
+	// Require inline TypeScript source unconditionally; external precompiled bundles are not supported.
 	if err := validateExecutionCodeSource(cfg); err != nil {
 		return err
 	}
-	// Classifier consent has no effect on authored execution and must not enter its immutable state.
-	if cfg.FusedIntelligentClassifier {
-		return fmt.Errorf("Unified App config must not set MCP-only discovery fields")
+	// Keep optional human-readable summaries bounded like other app metadata.
+	if len(cfg.Description) > maxAppDescriptionLength {
+		return fmt.Errorf("Fused App description must be at most %d bytes", maxAppDescriptionLength)
 	}
-	// The browser editor includes a human-readable summary; keep it bounded like other app metadata.
-	if len(cfg.Description) > maxMCPServerDescriptionLength {
-		return fmt.Errorf("Unified App description must be at most %d bytes", maxMCPServerDescriptionLength)
-	}
-	if err := validateExecutionDeliveryFields(cfg); err != nil {
-		return err
-	}
-	return validateExecutionOperationScope(cfg.Services, len(cfg.UnifiedApps)+len(cfg.Bridges)+len(cfg.Agents))
+	return validateExecutionOperationScope(cfg.Services, true)
 }
 
-// validateExecutionCodeSource admits either Engine-compiled source or a precompiled digest, never competing authorities.
+// validateExecutionCodeSource requires non-empty bounded TypeScript source for authoritative Engine compilation.
 func validateExecutionCodeSource(cfg *AppConfig) error {
-	// Inline source is bounded before any plan request allocates compiler resources.
-	if cfg.Source != "" {
-		if len(cfg.Source) > 256*1024 || strings.TrimSpace(cfg.Source) == "" || cfg.BundleDigest != "" {
-			return fmt.Errorf("execution source must be nonempty, at most 256 KiB, and must not set bundle_digest")
-		}
-		return nil
-	}
-	// Manual precompiled workflows retain immutable digest admission.
-	if !canonicalSHA256Pattern.MatchString(cfg.BundleDigest) {
-		return fmt.Errorf("Unified App config requires source or canonical bundle_digest")
+	// Inline source must be non-empty and bounded before any plan request allocates compiler resources.
+	if strings.TrimSpace(cfg.Source) == "" || len(cfg.Source) > 256*1024 {
+		return fmt.Errorf("Fused App config requires non-empty TypeScript source (at most 256 KiB)")
 	}
 	return nil
 }
 
-// validateExecutionDeliveryFields requires a bucket and bounded MCP metadata for optional transport.
-func validateExecutionDeliveryFields(cfg *AppConfig) error {
-	// Provider credentials remain scoped to one declared bucket.
-	if strings.TrimSpace(cfg.Bucket) == "" {
-		return fmt.Errorf("Unified App config requires a bucket")
-	}
-	// Optional MCP delivery reuses the existing server metadata contract.
-	if cfg.MCP != nil && (strings.TrimSpace(cfg.MCP.Description) == "" || len(cfg.MCP.Description) > maxMCPServerDescriptionLength) {
-		return fmt.Errorf("execution mcp description is required and must be at most %d bytes", maxMCPServerDescriptionLength)
-	}
-	return nil
-}
-
-// validateExecutionOperationScope mirrors Engine's finite manifest cap and event-only trigger rule.
-func validateExecutionOperationScope(services map[string]AppService, attachmentCount int) error {
+// validateExecutionOperationScope mirrors Engine's finite manifest cap while permitting AST-inferred source-only apps.
+func validateExecutionOperationScope(services map[string]AppService, hasSource bool) error {
 	operationCount := 0
-	eventCount := 0
 	for _, service := range services {
-		// The authored operation owns the public execute name across REST and MCP.
+		// Explicit operation lists prevent shadowing reserved entry names.
 		if service.SelectAll {
-			return fmt.Errorf("Unified App config requires explicit operations so execute cannot be selected as a raw operation")
+			return fmt.Errorf("Fused App config requires explicit operations instead of select_all")
 		}
 		for _, operation := range service.Operations {
-			// The entry point name cannot be shadowed by a provider operation.
+			// The execute name is reserved and cannot be selected as a raw provider operation.
 			if operation == "execute" {
-				return fmt.Errorf("Unified App config reserves raw operation execute")
+				return fmt.Errorf("Fused App config reserves raw operation execute")
 			}
 			operationCount++
 		}
-		eventCount += len(service.Webhooks)
-		// An explicit all-event selector is sufficient evidence for an event-only app.
-		if service.WebhooksSelectAll {
-			eventCount++
-		}
 	}
-	// Hosted dependencies and inbound events can supply the entire app capability surface.
-	if operationCount > 64 || (operationCount == 0 && eventCount == 0 && attachmentCount == 0) {
-		return fmt.Errorf("Unified App config requires an attached app, an event, or 1 to 64 selected operations")
+	// Bound explicit operation selections while allowing pure source-inferred apps.
+	if operationCount > 64 || (operationCount == 0 && !hasSource) {
+		return fmt.Errorf("Fused App config requires source or 1 to 64 selected operations")
 	}
 	return nil
 }
 
-// validateMCPKindFields admits only fields consumed by the hosted MCP runtime.
-func validateMCPKindFields(cfg *AppConfig) error {
-	// Authored execution code belongs to the separate hosted App family kind.
-	if cfg.Source != "" {
-		return fmt.Errorf("source requires kind: unified_app")
-	}
-	// A standalone MCP config cannot recursively request another hosted delivery.
-	if cfg.MCP != nil {
-		return fmt.Errorf("mcp config must not set nested mcp delivery")
-	}
-	// MCP apps are hosted by Engine and therefore do not choose a package language.
-	if strings.TrimSpace(cfg.Language) != "" {
-		return fmt.Errorf("mcp config must not set language")
-	}
-	// generate: only describes whether a downloadable package is built, which
-	// has no meaning for an Engine-hosted MCP server. AppConfig is shared
-	// between the two kinds, so reject it here rather than letting it decode
-	// silently into a field nothing reads.
-	if cfg.Generate != nil {
-		return fmt.Errorf("mcp config must not set generate")
-	}
-	// Standalone MCP declarations cannot attach hosted SDK compiler output.
-	if cfg.BundleDigest != "" {
-		return fmt.Errorf("mcp config must not set bundle_digest")
-	}
-	// MCP hosts need a useful server-level routing signal before clients decide which connector to invoke.
-	if strings.TrimSpace(cfg.Description) == "" {
-		return fmt.Errorf("mcp config requires a server description")
-	}
-	// The initialize response is model context, so bound authored prose independently from operation documentation.
-	if len(cfg.Description) > maxMCPServerDescriptionLength {
-		return fmt.Errorf("mcp config description must be at most %d bytes", maxMCPServerDescriptionLength)
-	}
-	return nil
-}
-
-// validateAppServices keeps shared operation and event selection rules at the app boundary.
-func validateAppServices(services map[string]SDKService, kind ConfigKind, webhookAttachment string) error {
+// validateAppServices checks every declared service entry on a Capability App config.
+func validateAppServices(services map[string]AppService, kind ConfigKind) error {
 	for svcName, svc := range services {
-		// Kind-specific diagnostics keep shared validation actionable for both app kinds.
+		// Enforce per-service operation and auth invariants before planning.
 		if err := validateAppService(svcName, svc, kind); err != nil {
 			return err
-		}
-		// The first MCP notification surface uses exact event resources; an unbounded selector cannot be represented safely yet.
-		if kind == KindMCP && svc.WebhooksSelectAll {
-			return fmt.Errorf("mcp service %q must select explicit webhook events instead of webhooks_select_all", svcName)
-		}
-		if (len(svc.Webhooks) > 0 || svc.WebhooksSelectAll) && strings.TrimSpace(webhookAttachment) == "" {
-			return fmt.Errorf("%s service %q selects webhook events but the app has no webhook_attachment", kind, svcName)
 		}
 	}
 	return nil
@@ -764,12 +720,7 @@ func validateAppServices(services map[string]SDKService, kind ConfigKind, webhoo
 
 var appVersionPattern = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 
-const maxMCPServerDescriptionLength = 1024
-
-// isSDKLanguage limits package generation to emitters the Registry owns.
-func isSDKLanguage(language string) bool {
-	return language == "typescript" || language == "go" || language == "python"
-}
+const maxAppDescriptionLength = 1024
 
 // appConfigKey includes version because app releases are immutable
 // desired-state identities rather than revisions of one mutable row.
@@ -777,28 +728,15 @@ func appConfigKey(kind ConfigKind, name, version string) string {
 	return fmt.Sprintf("%s:%s:%s", kind, name, version)
 }
 
-// strictUnmarshal makes misspelled config fields actionable instead of
-// silently dropping security or selection policy.
-func strictUnmarshal(data []byte, target any) error {
-	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
-	decoder.KnownFields(true)
-	return decoder.Decode(target)
-}
-
-// validateAppService checks capability selection and exact auth intent shared by SDK and MCP configs.
-func validateAppService(name string, svc SDKService, kind ConfigKind) error {
-	// An event-only service is a complete receive capability for both SDK and MCP apps.
-	if len(svc.Operations) == 0 && !svc.SelectAll && len(svc.Webhooks) == 0 && !svc.WebhooksSelectAll && svc.MCP == nil {
-		return fmt.Errorf("%s service %q requires at least one operation, webhook, or imported MCP capability", kind, name)
+// validateAppService checks capability selection and exact auth intent on a Capability App service entry.
+func validateAppService(name string, svc AppService, kind ConfigKind) error {
+	// Reject empty service blocks that declare neither operations nor select_all.
+	if len(svc.Operations) == 0 && !svc.SelectAll {
+		return fmt.Errorf("%s service %q requires at least one operation", kind, name)
 	}
-	// Explicit operation IDs and select-all are competing authorities, so accepting
-	// both would make the generated surface depend on downstream precedence.
+	// Explicit operation IDs and select-all are competing authorities.
 	if len(svc.Operations) > 0 && svc.SelectAll {
 		return fmt.Errorf("%s service %q must select exactly one of operations or select_all: true", kind, name)
-	}
-	// Imported selections must be useful, explicit, and limited to the MCP runtime.
-	if err := ValidateImportedMCP(svc.MCP, kind); err != nil {
-		return fmt.Errorf("service %q: %w", name, err)
 	}
 	return validateAppAuth(name, svc.Auth, kind)
 }
@@ -909,7 +847,12 @@ func validateWorkspaceBucketSecrets(bucketName string, secrets map[string]string
 	return nil
 }
 
+// validateWorkspaceService enforces owning-team slug syntax, execution policy bounds, and version uniqueness on one service entry.
 func validateWorkspaceService(name string, svc WorkspaceService) error {
+	// Validate optional owning team slug when non-empty; explicit empty string ("") clears an existing team lock on Engine.
+	if svc.OwnerTeam != nil && *svc.OwnerTeam != "" && !ValidTeamSlug(*svc.OwnerTeam) {
+		return fmt.Errorf("workspace service %q owner_team %q must match ^[a-z0-9]+(?:-[a-z0-9]+)*$ (max %d chars)", name, *svc.OwnerTeam, maxTeamSlugLength)
+	}
 	// Validate the service-level default policy first, independent of any
 	// per-version entries below -- it's legal for a service to set only this
 	// and have every version inherit it with no override of its own.
@@ -958,96 +901,277 @@ func workspaceVersionNames(versions []WorkspaceServiceVersion) []string {
 	return names
 }
 
-// isBucketSecretRef matches exactly the forms internal/shared/secretref
-// accepts on the Engine: an explicit "${bucket.<name>.secret.<key>}" or the
-// default-bucket shorthand "${bucket.secret.<key>}" (the CLI never needs to
-// author the "env" counterpart here -- a webhook secret ref is always meant
-// to be a secret -- but syntax validation still accepts it so a config that
-// is merely the wrong kind fails at apply time with Engine's clearer error
-// instead of a generic CLI parse rejection). This module can't import Engine
-// internals directly (separate Go module), so it's kept in sync by hand --
-// see secretref.Parse/SingleTag for the source of truth.
-func isBucketSecretRef(value string) bool {
-	inner, ok := bucketRefTagContents(value)
-	if !ok {
-		return false
-	}
-	return isBucketRefPath(inner)
-}
-
-// bucketRefTagContents accepts value only when it is exactly one ${...} tag,
-// matching secretref.SingleTag's whole-value-only rule.
-func bucketRefTagContents(value string) (string, bool) {
-	if !strings.HasPrefix(value, "${") || !strings.HasSuffix(value, "}") {
-		return "", false
-	}
-	inner := value[2 : len(value)-1]
-	return inner, inner != ""
-}
-
-// isBucketRefPath classifies the already-extracted tag contents.
-func isBucketRefPath(path string) bool {
-	parts := strings.Split(path, ".")
-	switch {
-	case len(parts) == 4 && parts[0] == "bucket" && isBucketRefKindWord(parts[2]):
-		return parts[1] != "" && parts[3] != ""
-	case len(parts) == 3 && parts[0] == "bucket" && isBucketRefKindWord(parts[1]):
-		return parts[2] != ""
-	default:
-		return false
-	}
-}
-
-// isBucketRefKindWord accepts the same two kind words secretref.Kind does.
-func isBucketRefKindWord(word string) bool {
-	return word == "env" || word == "secret"
-}
-
+// validateWorkspaceExecutionPolicy checks transport overrides, workspace-local after_hooks, and reset exclusivity.
 func validateWorkspaceExecutionPolicy(name, version string, policy *ExecutionPolicy) error {
+	// Absent policy blocks inherit defaults or remain untouched.
 	if policy == nil {
 		return nil
 	}
 	retry, err := workspaceExecutionPolicyRetry(policy)
+	// Reject conflicting retry aliases before inspecting remaining policy fields.
 	if err != nil {
 		return workspaceExecutionPolicyValidationError(name, version, err.Error())
 	}
+	// Enforce timeout bounds matching Engine runtime limits.
 	if err := validateWorkspaceExecutionPolicyTimeout(policy.TimeoutMs); err != nil {
 		return workspaceExecutionPolicyValidationError(name, version, err.Error())
 	}
+	// Validate OpenAPI server-template variable keys and values locally.
 	if err := validateWorkspaceServerVariables(policy.ServerVariables); err != nil {
 		return workspaceExecutionPolicyValidationError(name, version, err.Error())
 	}
+	// Reset must be exclusive so clearing overrides cannot silently apply new fields in the same step.
 	if policy.Reset {
+		// Reject reset combined with public visibility or any configured override field (including after_hooks).
 		if err := validateWorkspaceExecutionPolicyReset(policy, retry); err != nil {
 			return workspaceExecutionPolicyValidationError(name, version, err.Error())
 		}
 		return nil
 	}
+	// Validate workspace-local post-call hooks (for example PII tokenization) fail-closed before planning.
+	if err := validateWorkspaceAfterHooks(policy.AfterHooks); err != nil {
+		return workspaceExecutionPolicyValidationError(name, version, err.Error())
+	}
 	// rate_limit/retry are no longer individually mandatory -- base_url,
-	// pagination, event_extraction_path, and incoming_webhook_config are all
-	// legitimate to set on their own (workspaceExecutionPolicyFromRemote/
-	// workspaceVersionExecutionPolicyFromRemote in cmd/workspace_sync.go
-	// already round-trip pagination-only or base_url-only policies from the
-	// Registry, so requiring rate_limit/retry here rejected the CLI's own
-	// sync output). Still reject a genuinely empty block -- one with none of
-	// the configurable fields set -- since that's never a meaningful policy.
+	// pagination, event_extraction_path, incoming_webhook_config, and
+	// after_hooks are all legitimate to set on their own. Still reject a
+	// genuinely empty block -- one with none of the configurable fields set --
+	// since that's never a meaningful policy.
 	if workspaceExecutionPolicyEmpty(policy, retry) {
 		return workspaceExecutionPolicyValidationError(name, version,
-			"requires at least one of rate_limit, retry, timeout_ms, pagination, base_url, server_variables, event_extraction_path, or incoming_webhook_config")
+			"requires at least one of rate_limit, retry, timeout_ms, pagination, base_url, server_variables, event_extraction_path, incoming_webhook_config, or after_hooks")
 	}
 	return nil
 }
 
+// workspaceExecutionPolicyEmpty reports whether policy configures no override fields.
 func workspaceExecutionPolicyEmpty(policy *ExecutionPolicy, retry *RetryConfig) bool {
 	// A small presence scan keeps validation maintainable as independent policy
 	// fields are added without turning the caller into a high-complexity guard.
 	present := []bool{
 		policy.RateLimit != nil, retry != nil, policy.TimeoutMs != nil, policy.Pagination != nil,
 		policy.BaseURL != nil, len(policy.ServerVariables) > 0, policy.EventExtractionPath != nil,
-		policy.IncomingWebhookConfig != nil,
+		policy.IncomingWebhookConfig != nil, len(policy.AfterHooks) > 0,
 	}
 	for _, configured := range present {
+		// Any configured override field means the execution_policy block carries concrete intent.
 		if configured {
+			return false
+		}
+	}
+	return true
+}
+
+const (
+	maxWorkspaceAfterHooks     = 16
+	maxAfterHookFields         = 128
+	maxAfterHookJSONPathLength = 256
+)
+
+// validateWorkspaceAfterHooks validates workspace-local post-call hooks fail-closed before Engine plan.
+func validateWorkspaceAfterHooks(hooks []AfterHookPolicy) error {
+	// Omitting after_hooks leaves post-call response processing disabled.
+	if len(hooks) == 0 {
+		return nil
+	}
+	// Cap stacked hook depth so per-call response evaluation remains bounded.
+	if len(hooks) > maxWorkspaceAfterHooks {
+		return fmt.Errorf("after_hooks may contain at most %d entries", maxWorkspaceAfterHooks)
+	}
+	for i, hook := range hooks {
+		// Validate each ordered hook independently and surface its exact slot index on failure.
+		if err := validateWorkspaceAfterHook(i, hook); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateWorkspaceAfterHook enforces kind, selector/service presence, JSONPath syntax, catalog reference grammar, and failure mode on one hook.
+func validateWorkspaceAfterHook(index int, hook AfterHookPolicy) error {
+	// Currently only PII tokenization hooks are admitted in workspace execution_policy.after_hooks.
+	if hook.Kind != "pii" {
+		return fmt.Errorf("after_hooks[%d].kind must be \"pii\"", index)
+	}
+	// Require at least one field selector or an Engine-registered PII service so no-op hooks fail closed.
+	if len(hook.Fields) == 0 && hook.Service == "" {
+		return fmt.Errorf("after_hooks[%d] requires non-empty fields or service", index)
+	}
+	// Validate manual JSONPath field marks when declared.
+	if len(hook.Fields) > 0 {
+		// Bound field map cardinality per hook to prevent oversized runtime selector tables.
+		if len(hook.Fields) > maxAfterHookFields {
+			return fmt.Errorf("after_hooks[%d].fields may contain at most %d entries", index, maxAfterHookFields)
+		}
+		paths := make([]string, 0, len(hook.Fields))
+		for path := range hook.Fields {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		for _, path := range paths {
+			// Every field selector must match Fused's bounded JSONPath subset supported by Engine.
+			if !isValidAfterHookJSONPath(path) {
+				return fmt.Errorf("after_hooks[%d].fields path %q is not a valid JSONPath", index, path)
+			}
+		}
+	}
+	// Validate custom PII plugin service references strictly as Engine-registered Fused flat-catalog operations.
+	if hook.Service != "" {
+		// Reject external URLs, wildcards, whitespace, or malformed service/version/operation syntax.
+		if err := validateAfterHookServiceRef(hook.Service); err != nil {
+			return fmt.Errorf("after_hooks[%d].service: %w", index, err)
+		}
+	}
+	// Admit only omitted (Engine defaults to block), "block", or "passthrough" failure policies.
+	if hook.OnFailure != "" && hook.OnFailure != "block" && hook.OnFailure != "passthrough" {
+		return fmt.Errorf("after_hooks[%d].on_failure must be \"block\" or \"passthrough\"", index)
+	}
+	return nil
+}
+
+// isValidAfterHookJSONPath reports whether path is a bounded JSONPath supporting $, .prop, ..prop, [*], and [<index>].
+func isValidAfterHookJSONPath(path string) bool {
+	// Require non-empty bounded length rooted at '$' before scanning segments.
+	if len(path) == 0 || len(path) > maxAfterHookJSONPathLength || path[0] != '$' {
+		return false
+	}
+	for _, r := range path {
+		// Reject spaces and control runes that could split or corrupt selector expressions.
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	for pos := 1; pos < len(path); {
+		// Dispatch strictly to dot/recursive-descent segments or bracket index/wildcard segments.
+		switch path[pos] {
+		case '.':
+			next, ok := consumeJSONPathDotSegment(path, pos)
+			// Fail closed on trailing dots, triple dots, or invalid property characters.
+			if !ok {
+				return false
+			}
+			pos = next
+		case '[':
+			next, ok := consumeJSONPathBracketSegment(path, pos)
+			// Fail closed on unclosed brackets, negative indices, filters, or unknown selectors.
+			if !ok {
+				return false
+			}
+			pos = next
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// consumeJSONPathDotSegment consumes `.prop` or `..prop` starting at start and returns the next index.
+func consumeJSONPathDotSegment(path string, start int) (int, bool) {
+	pos := start + 1
+	// Permit one optional second dot for recursive-descent `..prop` selectors.
+	if pos < len(path) && path[pos] == '.' {
+		pos++
+	}
+	propStart := pos
+	for pos < len(path) && isJSONPathPropByte(path[pos]) {
+		pos++
+	}
+	// Require at least one valid property byte so `$.`, `$..`, and `$...a` fail closed.
+	if pos == propStart {
+		return 0, false
+	}
+	return pos, true
+}
+
+// consumeJSONPathBracketSegment consumes `[*]` or `[<index>]` starting at start and returns the next index.
+func consumeJSONPathBracketSegment(path string, start int) (int, bool) {
+	pos := start + 1
+	// Admit wildcard array traversal `[*]`.
+	if pos+1 < len(path) && path[pos] == '*' && path[pos+1] == ']' {
+		return pos + 2, true
+	}
+	digitStart := pos
+	for pos < len(path) && path[pos] >= '0' && path[pos] <= '9' {
+		pos++
+	}
+	// Require 1..9 ASCII digits (bounded non-negative index) immediately closed by `]`.
+	if pos == digitStart || pos-digitStart > 9 || pos >= len(path) || path[pos] != ']' {
+		return 0, false
+	}
+	return pos + 1, true
+}
+
+// isJSONPathPropByte reports whether b is allowed in an unquoted dot property name.
+func isJSONPathPropByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '$'
+}
+
+// validateAfterHookServiceRef enforces Fused's flat-catalog reference grammar `<service-slug>[@<version>]:<operation>`.
+func validateAfterHookServiceRef(ref string) error {
+	// Reject empty service references before syntax checks.
+	if ref == "" {
+		return fmt.Errorf("service reference must not be empty")
+	}
+	for _, r := range ref {
+		// Reject whitespace and control characters anywhere in the catalog reference.
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("service reference %q must not contain whitespace or control characters", ref)
+		}
+	}
+	lower := strings.ToLower(ref)
+	// Reject external URLs fail-closed; custom PII hooks must target an Engine-registered Fused service.
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.Contains(ref, "://") {
+		return fmt.Errorf("service reference %q must be an Engine-registered Fused service (<service-slug>[@<version>]:<operation>), not a URL", ref)
+	}
+	// Reject wildcards because post-call hooks must invoke one concrete operation.
+	if strings.Contains(ref, "*") {
+		return fmt.Errorf("service reference %q must not contain wildcards", ref)
+	}
+	servicePart, operation, hasColon := strings.Cut(ref, ":")
+	// Require the `<service>[@<version>]:<operation>` separator and a valid concrete operation name.
+	if !hasColon || !isValidAfterHookOperation(operation) {
+		return fmt.Errorf("service reference %q must match <service-slug>[@<version>]:<operation>", ref)
+	}
+	slug, version, hasVersion := splitAfterHookServiceVersion(servicePart)
+	// Enforce Fused's canonical lowercase service slug syntax (plain or @scope/name).
+	if !ValidServiceSlug(slug) {
+		return fmt.Errorf("service reference %q has invalid service slug %q", ref, slug)
+	}
+	// When `@<version>` is specified, require a non-empty bounded version without extra `@` delimiters.
+	if hasVersion && (!isValidServiceVersion(version) || strings.Contains(version, "@")) {
+		return fmt.Errorf("service reference %q has invalid version %q", ref, version)
+	}
+	return nil
+}
+
+// splitAfterHookServiceVersion splits `<service-slug>[@<version>]` while preserving a leading `@scope/` prefix.
+func splitAfterHookServiceVersion(servicePart string) (slug string, version string, hasVersion bool) {
+	// Scoped service slugs start with `@scope/name`, so any `@<version>` suffix begins after index 0.
+	if strings.HasPrefix(servicePart, "@") {
+		atIdx := strings.IndexByte(servicePart[1:], '@')
+		// Absence of a second `@` means the scoped slug has no version pin.
+		if atIdx < 0 {
+			return servicePart, "", false
+		}
+		return servicePart[:atIdx+1], servicePart[atIdx+2:], true
+	}
+	return strings.Cut(servicePart, "@")
+}
+
+// isValidAfterHookOperation reports whether op is a concrete catalog operation name on the right side of `:`.
+func isValidAfterHookOperation(op string) bool {
+	// Bound operation length to match Engine's flat-catalog activity rules.
+	if len(op) == 0 || len(op) > maxServiceVersionLength {
+		return false
+	}
+	// Require an alphanumeric leading character so colons, slashes, or punctuation fail closed.
+	if !((op[0] >= 'a' && op[0] <= 'z') || (op[0] >= 'A' && op[0] <= 'Z') || (op[0] >= '0' && op[0] <= '9')) {
+		return false
+	}
+	for i := 1; i < len(op); i++ {
+		c := op[i]
+		// Restrict remaining operation bytes to catalog-safe ASCII tokens without colons or wildcards.
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/') {
 			return false
 		}
 	}
@@ -1292,13 +1416,20 @@ func IsEnvironmentReference(value string) bool {
 	return envRefName(value) != ""
 }
 
-// envRefName accepts only whole-value env refs, not interpolation, so plan
-// documents keep a clear "this value comes from local env" shape.
+// envRefName accepts whole-value $VAR, ${VAR}, or ${env.VAR} references so plan
+// documents keep a clear "this value comes from local env" shape without shell expansion.
 func envRefName(value string) string {
 	value = strings.TrimSpace(value)
+	// Support braced ${VAR} and ${env.VAR} references alongside unbraced $VAR.
 	if strings.HasPrefix(value, "${") && strings.HasSuffix(value, "}") {
-		return validEnvName(strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}")))
+		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}"))
+		// Allow explicit ${env.VAR} namespace used in TypeScript connection profile bindings.
+		if strings.HasPrefix(inner, "env.") {
+			inner = strings.TrimPrefix(inner, "env.")
+		}
+		return validEnvName(inner)
 	}
+	// Support unbraced $VAR environment references.
 	if strings.HasPrefix(value, "$") {
 		return validEnvName(strings.TrimPrefix(value, "$"))
 	}
