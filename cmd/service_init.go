@@ -486,13 +486,15 @@ func renderServiceModule(name, version, ownerTeam, auth string, surfaces []servi
 	var b strings.Builder
 	// Import the declarative `auth` builders only when scaffolding a non-empty starter auth scheme.
 	if auth != "none" {
-		b.WriteString("import { auth, service } from \"@fused/services\";\n\n")
+		b.WriteString("import { auth, service } from \"@fused/services\";\n")
 	} else {
-		b.WriteString("import { service } from \"@fused/services\";\n\n")
+		b.WriteString("import { service } from \"@fused/services\";\n")
 	}
+	// Keep optional policy/PII builder imports commented so fresh scaffolds stay free of unused-import warnings until enabled.
+	b.WriteString("// import { paginate, rateLimit, retry, usePii } from \"@fused/services\";\n\n")
 	// Tailor the header comment to distinguish Engine service extensions from spec-backed contract onboarding.
 	if isEngine {
-		fmt.Fprintf(&b, "// Extend the existing Engine service %s with workspace ownership and post-call hooks.\n", surfaces[0].location)
+		fmt.Fprintf(&b, "// Extend the existing Engine service %s with workspace ownership and execution policies.\n", surfaces[0].location)
 	} else {
 		fmt.Fprintf(&b, "// Onboard %s; `fused-cli service plan %s` and `fused-cli service apply %s` import the contract and configure workspace policy.\n", name, name, name)
 		// Multi-surface sources get an explicit note so authors know attachments share one service version.
@@ -519,8 +521,36 @@ func renderServiceModule(name, version, ownerTeam, auth string, surfaces []servi
 	}
 	b.WriteString(" },\n")
 	b.WriteString(renderServiceInitAuth(auth, schemePrefix))
+	b.WriteString(renderServiceInitCommentedPolicies())
 	b.WriteString("});\n")
 	return b.String()
+}
+
+// renderServiceInitCommentedPolicies returns a commented-out starter block demonstrating cache, executionPolicy builders, and after() PII hooks.
+func renderServiceInitCommentedPolicies() string {
+	return `  // Uncomment (along with the builder import above) to configure caching, timeouts, rate limits, retries, pagination, or PII rules:
+  // cache: { ttl: "5m", stale: "10m" },
+  // executionPolicy: {
+  //   timeout: "30s",
+  //   rateLimit: rateLimit.fixedWindow({ limit: 300, window: "1m", per: "account" }),
+  //   retry: [
+  //     retry.on([429, "5xx"], {
+  //       methods: ["GET", "HEAD"],
+  //       maxAttempts: 3,
+  //       backoff: { strategy: "exponential", base: "250ms", max: "5s", jitter: "100ms" },
+  //     }),
+  //   ],
+  //   pagination: paginate.cursor({
+  //     param: "query.cursor",
+  //     items: "$.items",
+  //     next: "$.next_cursor",
+  //     limits: { maxPages: 100, maxItems: 10_000, maxBytes: "16mb", maxDuration: "2m" },
+  //   }),
+  // },
+  // after() {
+  //   usePii({ fields: { "$.customerEmail": true } });
+  // },
+`
 }
 
 // renderServiceInitAuth returns the starter `auth.*(...)` block for service(...) (empty for --auth none).
