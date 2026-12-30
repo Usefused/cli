@@ -36,15 +36,60 @@ func setTestExecutablePath(t *testing.T, executable string) {
 
 // --- skillSpec / manifest ---------------------------------------------------
 
-// TestSkillSpecByName keeps every installable skill reachable by its public name.
+// TestFusedGrantSkillFrontmatterAndGuidance confirms fused-grant ships valid single-line frontmatter, grant export and reuse guidance, and zero legacy references.
+func TestFusedGrantSkillFrontmatterAndGuidance(t *testing.T) {
+	path := filepath.Join("..", "skills", "dev", "fused-grant", "SKILL.md")
+	data, err := os.ReadFile(path)
+	// The embedded fused-grant SKILL.md must exist on disk in skills/dev.
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	content := string(data)
+	desc, body := splitSkillFrontmatter(content)
+	// Cursor/Windsurf flattening depends on a single-line quoted YAML description.
+	if !strings.HasPrefix(desc, `"`) || !strings.HasSuffix(desc, `"`) || body == content {
+		t.Fatalf("unexpected fused-grant frontmatter description=%q", desc)
+	}
+	// Core Execution Grant workflows and SDK guidance must stay present in the skill body.
+	for _, want := range []string{
+		"fused-cli grant init",
+		"fused-cli grant export",
+		"fused-cli grant tokens",
+		"fused-cli grant mint",
+		"trust.github",
+		"trust.k8s",
+		"trust.gcp",
+		"trust.oidc",
+		"createFused({",
+		"fused.auth.mint({",
+		"fused.tokens.createSubstitute({",
+		"Reuse command:",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("fused-grant skill missing %q", want)
+		}
+	}
+	// Removed CLI commands must never appear in the skill.
+	for _, forbidden := range []string{"reissue-token", "grant substitute"} {
+		if strings.Contains(content, forbidden) {
+			t.Errorf("fused-grant skill must not mention removed %q command", forbidden)
+		}
+	}
+}
+
+// TestSkillSpecByName keeps every clean v1 installable skill reachable by its public name and rejects retired draft skills.
 func TestSkillSpecByName(t *testing.T) {
-	for _, name := range []string{"fused-cli", "fused-workspace", "fused-sdk", "fused-unified-app", "fused-mcp", "fused-bucket", "fused-config", "fused-webhook", "fused-notifications"} {
+	for _, name := range []string{"fused-cli", "fused-workspace", "fused-unified-app", "fused-grant", "fused-bucket", "fused-config", "fused-notifications"} {
+		// Every active v1 skill must resolve through skillSpecByName.
 		if _, ok := skillSpecByName(name); !ok {
 			t.Errorf("expected a spec for %q", name)
 		}
 	}
-	if _, ok := skillSpecByName("does-not-exist"); ok {
-		t.Errorf("expected no spec for an unknown name")
+	for _, retired := range []string{"fused-sdk", "fused-mcp", "fused-webhook", "does-not-exist"} {
+		// Retired draft skills and unknown names must not be installable.
+		if _, ok := skillSpecByName(retired); ok {
+			t.Errorf("expected no spec for %q", retired)
+		}
 	}
 }
 
@@ -86,55 +131,6 @@ func TestFusedCLISkillShipsAccessManagementReference(t *testing.T) {
 		}
 	}
 	t.Fatalf("fused-cli manifest does not include access management reference: %v", spec.manifest)
-}
-
-func TestFusedCLISkillShipsBuildWorkflowReference(t *testing.T) {
-	spec, ok := skillSpecByName("fused-cli")
-	if !ok {
-		t.Fatal("fused-cli skill spec not found")
-	}
-	for _, path := range spec.manifest {
-		if path == "reference/build-sdk-or-mcp.md" {
-			return
-		}
-	}
-	t.Fatalf("fused-cli manifest does not include build workflow reference: %v", spec.manifest)
-}
-
-// TestFusedSDKSkillShipsEngineExecutionAPIReference keeps direct Engine calls
-// available after skill installation instead of only in the source checkout.
-func TestFusedSDKSkillShipsEngineExecutionAPIReference(t *testing.T) {
-	spec, ok := skillSpecByName("fused-sdk")
-	if !ok {
-		t.Fatal("fused-sdk skill is missing")
-	}
-	wantPath := "reference/engine-execution-api.md"
-	found := false
-	for _, path := range spec.manifest {
-		if path == wantPath {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("fused-sdk manifest does not include Engine execution reference: %v", spec.manifest)
-	}
-	data, err := os.ReadFile(filepath.Join("..", "skills", "dev", "fused-sdk", wantPath))
-	if err != nil {
-		t.Fatalf("read Engine execution reference: %v", err)
-	}
-	for _, contract := range []string{
-		"POST {ENGINE_URL}/v1/apps/{APP_ID}/executions",
-		"Authorization: Bearer {SDK_EXECUTION_TOKEN}",
-		"Physical operation request",
-		"Attached Unified App request",
-		"unified_app:customer_lookup",
-		"Idempotency-Key",
-	} {
-		if !strings.Contains(string(data), contract) {
-			t.Errorf("Engine execution reference is missing %q", contract)
-		}
-	}
 }
 
 func TestFusedCLISkillDocumentsImportTargetScope(t *testing.T) {
@@ -212,18 +208,18 @@ func TestDevSkillsIncludePermissionAndDenialGuidance(t *testing.T) {
 	}{
 		{name: "fused-cli", required: []string{"catalogue.read", "catalogue.import", "access.read", "access.manage", "team access service", "team access workspace"}},
 		{name: "fused-workspace", required: []string{"service.read", "service.manage", "workspace.update", "team access service", "team access bucket", "team access workspace"}},
-		{name: "fused-sdk", required: []string{"app.sdk.create", "app.sdk.manage", "app.sdk.read", "app.sdk.tokens.manage", "service.consume", "bucket.use", "team eligible-owners", "team build-access", "team access app"}},
-		{name: "fused-unified-app", required: []string{"app.unified_app.create", "app.unified_app.manage", "app.unified_app.read", "app.unified_app.tokens.manage", "service.consume", "bucket.use", "team eligible-owners", "team build-access", "team access app"}},
-		{name: "fused-mcp", required: []string{"app.mcp.create", "app.mcp.manage", "app.mcp.read", "app.mcp.tokens.manage", "service.consume", "bucket.use", "team eligible-owners", "team build-access", "team access app"}},
+		{name: "fused-unified-app", required: []string{"app.unified_app.create", "app.unified_app.manage", "app.unified_app.read", "service.consume", "team eligible-owners", "team build-access", "team access app"}},
+		{name: "fused-grant", required: []string{"token.manage", "token.read", "bucket.use", "bucket.webhooks.subscribe", "access.manage", "access.read"}},
 		{name: "fused-bucket", required: []string{"bucket.read", "bucket.manage", "credentials.manage", "connection.manage", "service.consume", "team access bucket", "team access service"}},
-		{name: "fused-webhook", required: []string{"app.webhook.create", "app.webhook.manage", "service.consume", "bucket.use", "team eligible-owners", "team build-access", "team access service", "team access bucket"}},
 		{name: "fused-config", required: []string{"service.manage", "credentials.manage", "catalogue.import", "connection.manage", "team access service", "team access bucket", "team access workspace"}},
 		{name: "fused-notifications", required: []string{"workspace.read", "notification.update", "team access workspace"}},
 	}
 
 	for _, test := range tests {
+		// Verify every bundled v1 skill retains accurate RBAC guidance and denial rules.
 		t.Run(test.name, func(t *testing.T) {
 			spec, ok := skillSpecByName(test.name)
+			// Missing skill specs fail the suite before file reads run.
 			if !ok {
 				t.Fatalf("skill spec %q not found", test.name)
 			}
@@ -232,6 +228,7 @@ func TestDevSkillsIncludePermissionAndDenialGuidance(t *testing.T) {
 			for _, manifestPath := range spec.manifest {
 				path := filepath.Join("..", "skills", "dev", test.name, filepath.FromSlash(manifestPath))
 				data, err := os.ReadFile(path)
+				// Every manifested file must exist on disk in skills/dev.
 				if err != nil {
 					t.Fatalf("read %s: %v", path, err)
 				}
@@ -239,6 +236,7 @@ func TestDevSkillsIncludePermissionAndDenialGuidance(t *testing.T) {
 				combined.WriteByte('\n')
 			}
 			content := combined.String()
+			// Domain skills must carry an explicit permissions section.
 			if !strings.Contains(content, "## Permissions and team access") && test.name != "fused-cli" {
 				t.Error("missing a Permissions and team access section")
 			}
@@ -248,215 +246,12 @@ func TestDevSkillsIncludePermissionAndDenialGuidance(t *testing.T) {
 				"resource",
 				"Never self-grant",
 			) {
+				// Each required permission and denial guideline must stay present.
 				if !strings.Contains(content, required) {
 					t.Errorf("missing permission-guidance token %q", required)
 				}
 			}
 		})
-	}
-}
-
-// TestFusedSDKSkillKeepsIDEAgentWorkflowLocalAndCompact ensures coding agents receive a direct, bounded workflow.
-func TestFusedSDKSkillKeepsIDEAgentWorkflowLocalAndCompact(t *testing.T) {
-	path := filepath.Join("..", "skills", "dev", "fused-sdk", "SKILL.md")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	content := string(data)
-	required := []string{
-		"Run the deterministic CLI workflow directly",
-		"Do not delegate the work to another agent",
-		"working-facts",
-		"load every sibling skill up front",
-		"reference/build-sdk-or-mcp.md",
-		"fused-workspace",
-		"fused-bucket",
-		"fused-config",
-		"--expires-in <duration>",
-		"limits time, not SDK operations",
-		"Do not invent or suggest SDK `--allow` or fixed-binding flags",
-	}
-	for _, token := range required {
-		if !strings.Contains(content, token) {
-			t.Errorf("missing local SDK workflow token %q", token)
-		}
-	}
-	if lines := strings.Count(content, "\n") + 1; lines > 320 {
-		t.Errorf("fused-sdk is too large for progressive loading: %d lines (limit 320)", lines)
-	}
-}
-
-// TestSDKSkillsDocumentInteractivePlanCredentialBoundary keeps remediation on the shared secret path.
-func TestSDKSkillsDocumentInteractivePlanCredentialBoundary(t *testing.T) {
-	paths := []string{
-		filepath.Join("..", "skills", "dev", "fused-sdk", "SKILL.md"),
-		filepath.Join("..", "skills", "dev", "fused-bucket", "SKILL.md"),
-	}
-	var combined strings.Builder
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		combined.Write(data)
-		combined.WriteByte('\n')
-	}
-	// Installed guidance must preserve the same secret and bucket boundary as the interactive command.
-	for _, token := range []string{
-		"terminal, `app plan`",
-		"exact YAML-resolved bucket",
-		"retry once",
-		"--no-input",
-		"never creates a bucket",
-		"OAuth/OIDC application credential fields",
-		"Never collect an end-user provider token",
-	} {
-		if !strings.Contains(combined.String(), token) {
-			t.Errorf("interactive SDK plan guidance is missing %q", token)
-		}
-	}
-}
-
-// TestAppOpenAPIExportIsDiscoverableAcrossCLIReferenceAndSkills keeps the
-// exact-version, control-authenticated export distinct from runtime execution.
-func TestAppOpenAPIExportIsDiscoverableAcrossCLIReferenceAndSkills(t *testing.T) {
-	tests := []struct {
-		path     string
-		required []string
-	}{
-		{path: filepath.Join("..", "docs", "COMMANDS.md"), required: []string{
-			"## `app openapi <app-name@version-or-version-id>`", "GET /apps/{app_id}/openapi", "`app.sdk.read`",
-			"POST /v1/apps/{app_id}/executions", "execution token", "atomically writes", "16 MiB", "`--operation`", "`--format`", "`--out`", "metadata only", "`operation_count`", "`sha256:<64 lowercase hex>`",
-		}},
-		{path: filepath.Join("..", "skills", "dev", "fused-sdk", "SKILL.md"), required: []string{
-			"app openapi <sdk-name@version-or-version-id>", "GETs `/apps/{app_id}/openapi`", "`app.sdk.read`",
-			"POST /v1/apps/{app_id}/executions", "metadata only", "execution-token Bearer", "`operation_count`", "`sha256:<64 lowercase hex>`",
-		}},
-		{path: filepath.Join("..", "skills", "dev", "fused-cli", "SKILL.md"), required: []string{
-			"app openapi <app-name@version-or-version-id>", "GETs `/apps/{app_id}/openapi`",
-			"POST /v1/apps/{app_id}/executions", "metadata rather than the document", "app-wide execution token", "`operation_count`", "`sha256:<64 lowercase hex>`",
-		}},
-	}
-	for _, test := range tests {
-		data, err := os.ReadFile(test.path)
-		if err != nil {
-			t.Fatalf("read %s: %v", test.path, err)
-		}
-		for _, token := range test.required {
-			if !strings.Contains(string(data), token) {
-				t.Errorf("%s is missing OpenAPI export contract %q", test.path, token)
-			}
-		}
-	}
-}
-
-// TestDevAppSkillsDocumentVersionedLifecycle verifies that dev app skills document versioned lifecycle.
-func TestDevAppSkillsDocumentVersionedLifecycle(t *testing.T) {
-	tests := []struct {
-		name     string
-		required []string
-	}{
-		{name: "fused-sdk", required: []string{
-			"SDK ID", "Version ID", "immutable", "app_version_immutable",
-			"FUSED_APP_TOKEN", "cache miss", "database reset", "app deactivate <sdk-name@version-or-version-id>",
-		}},
-		{name: "fused-mcp", required: []string{
-			"MCP ID", "Version ID", "immutable", "app_version_immutable",
-			"hard deactivation", "tombstone", "Engine database", "reapply", "no MCP deprecate",
-		}},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			path := filepath.Join("..", "skills", "dev", test.name, "SKILL.md")
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatalf("read %s: %v", path, err)
-			}
-			content := string(data)
-			for _, required := range test.required {
-				if !strings.Contains(content, required) {
-					t.Errorf("missing app-lifecycle guidance %q", required)
-				}
-			}
-			if test.name == "fused-sdk" && strings.Contains(content, "FUSED_LICENSE_KEY") {
-				t.Error("SDK runtime guidance must not use the Engine-to-Registry License Key")
-			}
-		})
-	}
-}
-
-// TestMCPDevSkillDocumentsInitializedLifecycle keeps installed agents on the protocol-required handshake order.
-func TestMCPDevSkillDocumentsInitializedLifecycle(t *testing.T) {
-	path := filepath.Join("..", "skills", "dev", "fused-mcp", "SKILL.md")
-	data, err := os.ReadFile(path)
-	// A missing bundled skill would make the installed guidance unverifiable.
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	content := string(data)
-	for _, required := range []string{"notifications/initialized", "Before `tools/list`", "HTTP 202", "MCP-Protocol-Version"} {
-		// Every lifecycle marker is needed so an agent cannot skip the notification or its negotiated headers.
-		if !strings.Contains(content, required) {
-			t.Errorf("MCP skill is missing initialized lifecycle guidance %q", required)
-		}
-	}
-}
-
-// TestMCPDevSkillDocumentsPhysicalPaginationDiscovery prevents installed agents from guessing GET traversal.
-func TestMCPDevSkillDocumentsPhysicalPaginationDiscovery(t *testing.T) {
-	path := filepath.Join("..", "skills", "dev", "fused-mcp", "SKILL.md")
-	data, err := os.ReadFile(path)
-	// Missing skill content cannot satisfy the distributed pagination contract.
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	content := strings.Join(strings.Fields(string(data)), " ")
-	for _, required := range []string{
-		"`supported: true` and `exact_lookup_required: true`", "`usage` offers only an exact `operationId` lookup for full guidance or the safe two-argument `call(operationId, params)`",
-		"does not mention or authorize a numeric bound or third argument", "omits `caller_bound_supported` and `engine_max_pages`",
-		"Resolve exact detail before adding a physical pagination option, but not solely to make the safe two-argument call", "ranked query result may instead establish `supported: false`",
-		"still omits `caller_bound_supported`", "Exact mode alone exposes `caller_bound_supported` and `engine_max_pages`",
-		"Exact operation detail exposes `supported`, `caller_bound_supported`, optional `engine_max_pages`", "positive N strictly lower",
-		"Evaluate pagination separately for every physical call", "Never reuse pagination support or a page bound from another operation",
-		"guidance for `gmail.users.messages.list` cannot authorize a third argument for `gmail.users.messages.get`",
-		"Only when exact detail for that same `operationId` reports `caller_bound_supported: true`", "Never derive a numeric bound or third argument from a ranked query result",
-		"reports `caller_bound_supported: false`, must use the two-argument form `call(operationId, params)`",
-		"pre-provider argument correction only when no earlier or concurrent call", "`execute_request: correct_arguments` with `provider_execution: not_started`",
-		"`execute_request: do_not_replay` with `provider_execution: unknown`",
-		"Engine makes one provider request", "Never infer page, cursor, offset",
-	} {
-		// Every marker changes how a fresh agent formats physical call pagination.
-		if !strings.Contains(content, required) {
-			t.Errorf("MCP skill is missing physical pagination guidance %q", required)
-		}
-	}
-}
-
-func TestDevAppSkillsDocumentExactSelectionSchemaVersion(t *testing.T) {
-	tests := []struct {
-		name     string
-		required []string
-	}{
-		{name: "fused-sdk", required: []string{"`schema_version: 3`", "accepts only that current value", "unknown value requires a newer CLI"}},
-		{name: "fused-mcp", required: []string{"`schema_version: 3`", "not an `mcp.yaml` field", "substitute another field name"}},
-	}
-	for _, test := range tests {
-		path := filepath.Join("..", "skills", "dev", test.name, "SKILL.md")
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		content := strings.Join(strings.Fields(string(data)), " ")
-		for _, required := range test.required {
-			if !strings.Contains(content, required) {
-				t.Errorf("%s is missing exact app-selection guidance %q", test.name, required)
-			}
-		}
-		if strings.Contains(string(data), "definition_schema_version") {
-			t.Errorf("%s documents a removed app-selection field", test.name)
-		}
 	}
 }
 
@@ -636,7 +431,8 @@ func TestSkillTargetsPaths(t *testing.T) {
 	if !cursor.isFlat() {
 		t.Errorf("cursor target should be flat")
 	}
-	if got := cursor.flatPath("fused-mcp"); got != filepath.Join(".cursor", "rules", "fused-mcp.mdc") {
+	// Cursor flattens each installed skill into one .cursor/rules/<skill>.mdc file.
+	if got := cursor.flatPath("fused-unified-app"); got != filepath.Join(".cursor", "rules", "fused-unified-app.mdc") {
 		t.Errorf("cursor flatPath = %q", got)
 	}
 	if cursor.userRoot != nil {
@@ -906,8 +702,8 @@ func TestSkillListCommand(t *testing.T) {
 	}
 }
 
-// TestSkillInstallCommand_InstallsFusedSDKForCodingAgent verifies offline installs retain the direct workflow guidance.
-func TestSkillInstallCommand_InstallsFusedSDKForCodingAgent(t *testing.T) {
+// TestSkillInstallCommand_InstallsFusedUnifiedAppForCodingAgent verifies offline installs retain Fused App guidance.
+func TestSkillInstallCommand_InstallsFusedUnifiedAppForCodingAgent(t *testing.T) {
 	oldFor, oldName, oldScope, oldPath := skillInstallFor, skillInstallName, skillInstallScope, skillInstallPath
 	skillInstallFor, skillInstallName, skillInstallScope, skillInstallPath = "", "", "", ""
 	t.Cleanup(func() {
@@ -922,18 +718,16 @@ func TestSkillInstallCommand_InstallsFusedSDKForCodingAgent(t *testing.T) {
 	setTestRawContentBaseURL(t, srv.URL)
 
 	oldFS := EmbeddedSkillFS
-	// Offline installation is intentionally all-or-nothing, so the fixture must
-	// contain every manifested file rather than silently mixing skill versions.
+	// Offline installation is intentionally all-or-nothing, so the fixture supplies the complete skill manifest.
 	EmbeddedSkillFS = fstest.MapFS{
-		"skills/dev/fused-sdk/SKILL.md":                          &fstest.MapFile{Data: []byte("---\nname: fused-sdk\ndescription: SDK workflow\n---\n\nRun the deterministic CLI workflow directly.\n")},
-		"skills/dev/fused-sdk/reference/engine-execution-api.md": &fstest.MapFile{Data: []byte("Use the Engine execution token in the Authorization header.")},
+		"skills/dev/fused-unified-app/SKILL.md": &fstest.MapFile{Data: []byte("---\nname: fused-unified-app\ndescription: Fused App workflow\n---\n\nBuild Fused Apps with useFunction and fused.call.\n")},
 	}
 	t.Cleanup(func() { EmbeddedSkillFS = oldFS })
 
-	destination := filepath.Join(t.TempDir(), "fused-sdk")
+	destination := filepath.Join(t.TempDir(), "fused-unified-app")
 	var output bytes.Buffer
 	RootCmd.SetOut(&output)
-	RootCmd.SetArgs([]string{"skill", "install", "--for", "codex", "--skill", "fused-sdk", "--path", destination})
+	RootCmd.SetArgs([]string{"skill", "install", "--for", "codex", "--skill", "fused-unified-app", "--path", destination})
 	oldSilenceErrors, oldSilenceUsage := RootCmd.SilenceErrors, RootCmd.SilenceUsage
 	RootCmd.SilenceErrors, RootCmd.SilenceUsage = true, true
 	t.Cleanup(func() {
@@ -942,25 +736,21 @@ func TestSkillInstallCommand_InstallsFusedSDKForCodingAgent(t *testing.T) {
 		RootCmd.SilenceErrors, RootCmd.SilenceUsage = oldSilenceErrors, oldSilenceUsage
 	})
 
+	// Offline skill install must succeed cleanly from the embedded fallback filesystem.
 	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("install fused-sdk skill: %v", err)
+		t.Fatalf("install fused-unified-app skill: %v", err)
 	}
 	installed, err := os.ReadFile(filepath.Join(destination, "SKILL.md"))
+	// Verify installed SKILL.md was written to the requested destination directory.
 	if err != nil {
-		t.Fatalf("read installed fused-sdk skill: %v", err)
+		t.Fatalf("read installed fused-unified-app skill: %v", err)
 	}
-	// The installed skill must preserve direct execution rather than suggesting a separate workflow.
-	if !strings.Contains(string(installed), "Run the deterministic CLI workflow directly") {
-		t.Errorf("installed skill lost the coding-agent routing boundary: %q", installed)
+	// Installed guidance must retain the Fused App authoring workflow.
+	if !strings.Contains(string(installed), "Build Fused Apps") {
+		t.Errorf("installed skill lost Fused App guidance: %q", installed)
 	}
-	reference, err := os.ReadFile(filepath.Join(destination, "reference", "engine-execution-api.md"))
-	if err != nil {
-		t.Fatalf("read installed execution reference: %v", err)
-	}
-	if !strings.Contains(string(reference), "Authorization header") {
-		t.Errorf("installed skill lost its execution reference: %q", reference)
-	}
-	if !strings.Contains(output.String(), "Installed fused-sdk skill for OpenAI Codex") {
+	// Confirm human install summary mentions the installed skill and target IDE.
+	if !strings.Contains(output.String(), "Installed fused-unified-app skill for OpenAI Codex") {
 		t.Errorf("unexpected install output: %q", output.String())
 	}
 }

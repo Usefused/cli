@@ -66,10 +66,27 @@ func TestEmbeddedRuntimePackage(t *testing.T) {
 		}
 		files[entry.Name] = true
 	}
-	for _, name := range []string{"package/package.json", "package/README.md", "package/dist/src/index.js", "package/dist/src/index.d.ts", "package/dist/src/client.js", "package/dist/src/engine.proto"} {
-		// Consumers need executable code, TypeScript declarations and the schema without compiling source.
+	for _, name := range []string{
+		"package/package.json",
+		"package/dist/src/grant.js",
+		"package/dist/src/grant.d.ts",
+		"package/dist/src/index.js",
+		"package/dist/src/index.d.ts",
+		"package/dist/src/oidc.js",
+		"package/dist/src/oidc.d.ts",
+		"package/dist/src/runtime.js",
+		"package/dist/src/runtime.d.ts",
+		"package/dist/src/runtime-types.d.ts",
+	} {
+		// Consumers need executable zero-dep HTTP runtime, OIDC auto-minting, and grant/trust helpers with TypeScript declarations without compiling source.
 		if !files[name] {
 			t.Errorf("missing runtime payload: %s", name)
+		}
+	}
+	for _, forbidden := range []string{"package/dist/src/engine.proto", "package/dist/src/client.js"} {
+		// Legacy gRPC runtime artifacts must never reappear in the zero-dependency HTTP distribution.
+		if files[forbidden] {
+			t.Errorf("unexpected legacy runtime payload: %s", forbidden)
 		}
 	}
 }

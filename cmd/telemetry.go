@@ -81,11 +81,6 @@ func recordTelemetryError(span trace.Span, err error) {
 	if errors.As(err, &unknownImportApply) {
 		code, retryable = "import_apply_outcome_unknown", false
 	}
-	var unknownSDKApply *sdkApplyOutcomeUnknownError
-	// SDK ambiguity likewise overrides the wrapped timeout or 5xx classifier so automation never infers safe replay from telemetry.
-	if errors.As(err, &unknownSDKApply) {
-		code, retryable = "sdk_apply_outcome_unknown", false
-	}
 	var workspaceApply *workspaceServiceApplyOutcomeError
 	// Composite activation owns the top-level failure classification because an
 	// underlying per-service API code omits already-committed sibling mutations.

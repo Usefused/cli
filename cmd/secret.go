@@ -12,41 +12,7 @@ import (
 
 	"github.com/Usefused/cli/internal/api"
 	"github.com/charmbracelet/huh"
-	"github.com/spf13/cobra"
 )
-
-var secretCmd = &cobra.Command{
-	Use:   "secret",
-	Short: "Manage workspace secrets",
-	Args:  cobra.NoArgs,
-	RunE:  requireSubcommand,
-}
-
-var secretListBucketID string
-var secretRemoveBucketID string
-var secretListFlags listFlags
-
-var secretListCmd = &cobra.Command{
-	Use:   "list",
-	Short: "List secret metadata in a bucket",
-	Args:  cobra.NoArgs,
-	RunE: WithTelemetry("cli.secret.list", func(cmd *cobra.Command, _ []string) error {
-		return runSecretList(cmd)
-	}),
-}
-
-var secretDeleteCmd = &cobra.Command{
-	Use:   "delete <service-slug> <key-name>",
-	Short: "Delete a service secret",
-	Args:  cobra.ExactArgs(2),
-	RunE: WithTelemetry("cli.secret.delete", func(cmd *cobra.Command, args []string) error {
-		if err := runSecretDelete(cmd, args[0], args[1]); err != nil {
-			return err
-		}
-		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "secret")
-		return nil
-	}),
-}
 
 type secretCredentialInput struct {
 	exportable   bool
@@ -344,80 +310,4 @@ func secretAuthCredentialName(auth *api.AuthConfig) string {
 		return "Authorization"
 	}
 	return ""
-}
-
-// runSecretList projects identity and export policy while keeping credential values private.
-func runSecretList(cmd *cobra.Command) error {
-	client, err := getAPIClient()
-	if err != nil {
-		return err
-	}
-	if secretListBucketID == "" {
-		return fmt.Errorf("flag --bucket is required")
-	}
-	resolvedBucketID, err := resolveExplicitBucketID(secretListBucketID)
-	if err != nil {
-		return err
-	}
-	page, err := client.ListSecretMetaPage(resolvedBucketID, secretListFlags.pageOptions())
-	if err != nil {
-		return err
-	}
-	if wantsJSON(cmd) {
-		return writeJSONPage(cmd, page.Items, page.Total, secretListFlags)
-	}
-	for _, s := range page.Items {
-		bucket := s.BucketID
-		expiry := "never"
-		if s.ExpiresAt != nil {
-			expiry = s.ExpiresAt.Format("2006-01-02 15:04:05")
-			if s.ExpiresAt.Before(time.Now()) {
-				expiry += " (EXPIRED)"
-			}
-		}
-		fmt.Fprintf(cmd.OutOrStdout(), "ID: %s, Exportable: %t, Service: %s, Key: %s, Bucket: %s, Type: %s, Expires: %s, Updated: %s\n", s.ID, s.Exportable, s.ServiceID, s.KeyName, bucket, s.CredentialType, expiry, s.UpdatedAt.Format("2006-01-02 15:04:05"))
-	}
-	printPageSummary(cmd.OutOrStdout(), page.Total, secretListFlags)
-	return nil
-}
-
-func runSecretDelete(cmd *cobra.Command, serviceSlug, keyName string) error {
-	client, err := getAPIClient()
-	if err != nil {
-		return err
-	}
-	bucketID := secretRemoveBucketID
-
-	resolvedBucketID, err := resolveOptionalBucketID(bucketID)
-	if err != nil {
-		return err
-	}
-
-	serviceID, err := resolveServiceIDFromSlug(client, serviceSlug)
-	if err != nil {
-		return err
-	}
-
-	err = client.DeleteSecret(serviceID, keyName, resolvedBucketID)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Secret %q deleted.\n", keyName)
-	return nil
-}
-
-func resolveOptionalBucketID(value string) (string, error) {
-	if strings.TrimSpace(value) == "" {
-		return "", nil
-	}
-	return resolveExplicitBucketID(value)
-}
-
-// init registers resource-specific flags before the public command tree is assembled.
-func init() {
-	RootCmd.AddCommand(secretCmd)
-	secretCmd.AddCommand(secretListCmd, secretDeleteCmd)
-	addJSONOutputFlag(secretListCmd)
-	addListFlags(secretListCmd, &secretListFlags)
-	secretDeleteCmd.Flags().StringVar(&secretRemoveBucketID, "bucket", "", "Bucket name or UUID; omit to use the default bucket")
 }

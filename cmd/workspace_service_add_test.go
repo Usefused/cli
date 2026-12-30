@@ -108,25 +108,26 @@ func useNonInteractiveWorkspaceAdd(t *testing.T) {
 }
 
 // TestWorkspaceAddMultipleServicesAndApplyUsesOnlyScopedActivations verifies the
-// composite batches reads, writes config once, and never full-mirrors removals.
+// composite batches reads, writes fused/services/<slug>.ts once, and never full-mirrors removals.
 func TestWorkspaceAddMultipleServicesAndApplyUsesOnlyScopedActivations(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	useNonInteractiveWorkspaceAdd(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", `apiVersion: fused/v1
-kind: workspace
-services:
-  existing:
-    service_id: "00000000-0000-4000-8000-000000000099"
+	servicesDir := filepath.Join(dir, "fused", "services")
+	writeSprintConfig(t, dir, "fused/services/existing.ts", `import { service } from "@fused/services";
+export default service("existing", {
+  serviceId: "00000000-0000-4000-8000-000000000099",
+});
 `)
 	server, engineReads, registryReads, activations := newCompositeWorkspaceServiceServer(t)
 	defer server.Close()
 
-	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "add", "linear", "square", "--apply", "-f", path})
-	parsed, err := configfile.ParseFile(path)
+	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "add", "linear", "square", "--apply", "-f", servicesDir})
+	parsed, err := configfile.LoadWorkspaceFromServiceDir(servicesDir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Existing unrelated service module must remain intact alongside the two new modules.
 	if len(parsed.Workspace.Services) != 3 || parsed.Workspace.Services["existing"].ServiceID == "" {
 		t.Fatalf("composite did not preserve unrelated local intent: %#v", parsed.Workspace.Services)
 	}
@@ -201,14 +202,15 @@ func newCompositeWorkspaceServiceServer(t *testing.T) (*httptest.Server, *int, *
 func TestWorkspaceAddMultipleServicesRejectsSingularServiceID(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	errText := runCommandInDirExpectError(t, dir, "http://127.0.0.1:1", []string{
-		"service", "add", "linear", "square", "--service-id", "00000000-0000-4000-8000-000000000001", "-f", path,
+		"service", "add", "linear", "square", "--service-id", "00000000-0000-4000-8000-000000000001", "-f", servicesDir,
 	})
+	// Singular --service-id must fail before creating any service module.
 	if !strings.Contains(errText, "--service-id can only be used with one service reference") {
 		t.Fatalf("unexpected multi-ID error: %q", errText)
 	}
-	assertWorkspaceConfigContainsNoServices(t, path)
+	assertWorkspaceConfigContainsNoServices(t, servicesDir)
 }
 
 // TestWorkspaceAddMultipleExactIDsWithoutApplyIsConfigOnly protects the default
@@ -216,15 +218,16 @@ func TestWorkspaceAddMultipleServicesRejectsSingularServiceID(t *testing.T) {
 func TestWorkspaceAddMultipleExactIDsWithoutApplyIsConfigOnly(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	first := "00000000-0000-4000-8000-000000000011"
 	second := "00000000-0000-4000-8000-000000000012"
-	runCommandInDir(t, dir, "http://127.0.0.1:1", []string{"service", "add", first, second, "-f", path})
+	runCommandInDir(t, dir, "http://127.0.0.1:1", []string{"service", "add", first, second, "-f", servicesDir})
 
-	parsed, err := configfile.ParseFile(path)
+	parsed, err := configfile.LoadWorkspaceFromServiceDir(servicesDir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Both UUID service modules must persist their immutable serviceId without calling Engine.
 	if len(parsed.Workspace.Services) != 2 || parsed.Workspace.Services[first].ServiceID != first || parsed.Workspace.Services[second].ServiceID != second {
 		t.Fatalf("config-only multi-add lost exact identities: %#v", parsed.Workspace.Services)
 	}
@@ -259,27 +262,29 @@ func TestWorkspaceAddRejectsResolvedIdentityConflictBeforeWriteOrApply(t *testin
 			resetWorkspaceServiceAddState(t)
 			useNonInteractiveWorkspaceAdd(t)
 			dir := t.TempDir()
-			path := writeSprintConfig(t, dir, "workspace.yaml", `apiVersion: fused/v1
-kind: workspace
-services:
-  billing:
-    service_id: "00000000-0000-4000-8000-000000000099"
+			servicesDir := filepath.Join(dir, "fused", "services")
+			billingPath := writeSprintConfig(t, dir, "fused/services/billing.ts", `import { service } from "@fused/services";
+export default service("billing", {
+  serviceId: "00000000-0000-4000-8000-000000000099",
+});
 `)
-			before, err := os.ReadFile(path)
+			before, err := os.ReadFile(billingPath)
 			if err != nil {
 				t.Fatal(err)
 			}
 			server, _ := newWorkspaceServiceDiscoveryServer(t, testCase.workspaceJSON, testCase.registryJSON)
 			defer server.Close()
 
-			errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "billing", "--apply", "-f", path})
+			errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "billing", "--apply", "-f", servicesDir})
+			// Existing persisted serviceId must block conflicting discovery resolution.
 			if !strings.Contains(errText, "already has service_id") || !strings.Contains(errText, "refusing to resolve or activate") {
 				t.Fatalf("missing identity conflict: %q", errText)
 			}
-			after, err := os.ReadFile(path)
+			after, err := os.ReadFile(billingPath)
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Rejected identity conflict must leave the existing TypeScript module untouched.
 			if string(after) != string(before) {
 				t.Fatalf("identity conflict changed config:\n%s", after)
 			}
@@ -293,12 +298,12 @@ func TestWorkspaceAddApplyReportsPartialOutcomeAndExactRecovery(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	useNonInteractiveWorkspaceAdd(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, activationCalls := newPartialWorkspaceServiceApplyServer(t)
 	defer server.Close()
 
 	errText := runCommandInDirExpectError(t, dir, server.URL, []string{
-		"service", "add", "linear", "square", "guard", "--apply", "-f", path,
+		"service", "add", "linear", "square", "guard", "--apply", "-f", servicesDir,
 		"--request-id", "composite-review-42",
 	})
 	for _, expected := range []string{
@@ -320,10 +325,11 @@ func TestWorkspaceAddApplyReportsPartialOutcomeAndExactRecovery(t *testing.T) {
 	if requestIDText != "composite-review-42" {
 		t.Fatalf("partial outcome request ID %q did not preserve the audit identity: %s", requestIDText, errText)
 	}
-	parsed, err := configfile.ParseFile(path)
+	parsed, err := configfile.LoadWorkspaceFromServiceDir(servicesDir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// All three TypeScript service modules must remain written for exact retry recovery.
 	if len(parsed.Workspace.Services) != 3 {
 		t.Fatalf("partial apply did not preserve full retry intent: %#v", parsed.Workspace.Services)
 	}
@@ -586,7 +592,7 @@ func writeWorkspaceServiceRegistryFixture(t *testing.T, w http.ResponseWriter, q
 func TestWorkspaceAddServiceDefaultsToRegistryConfirmation(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, registryCalls := newWorkspaceServiceDiscoveryServer(t, `[]`, `[
 		{"id":"00000000-0000-4000-8000-000000000002","name":"Acme Billing","slug":"billing","provider":{"handle":"acme"},"is_owner":false,"is_public":true}
 	]`)
@@ -603,14 +609,14 @@ func TestWorkspaceAddServiceDefaultsToRegistryConfirmation(t *testing.T) {
 	}
 	t.Cleanup(func() { confirmWorkspaceRegistryService = oldConfirm })
 
-	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "add", "billing", "-f", path})
+	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "add", "billing", "-f", servicesDir})
 	if !confirmed {
 		t.Fatal("default workspace add did not request Registry confirmation")
 	}
 	if *registryCalls != 1 {
 		t.Fatalf("Registry search calls = %d, want 1", *registryCalls)
 	}
-	assertWorkspaceConfigContains(t, path, "@acme/billing:", false)
+	assertWorkspaceConfigContains(t, servicesDir, "@acme/billing", false)
 	if !strings.Contains(out, "planning will resolve its latest public version") {
 		t.Fatalf("expected latest-version guidance, got %q", out)
 	}
@@ -625,7 +631,7 @@ func TestWorkspaceAddServiceDefaultsToRegistryConfirmation(t *testing.T) {
 func TestWorkspaceAddServiceCompatibilityFlagConfirmsRegistryMatch(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, _ := newWorkspaceServiceDiscoveryServer(t, `[]`, `[
 		{"id":"00000000-0000-4000-8000-000000000003","name":"Drive","slug":"drive","provider":{"handle":"google"},"is_owner":false,"is_public":true}
 	]`)
@@ -640,20 +646,16 @@ func TestWorkspaceAddServiceCompatibilityFlagConfirmsRegistryMatch(t *testing.T)
 	}
 	t.Cleanup(func() { confirmWorkspaceRegistryService = oldConfirm })
 
-	runCommandInDir(t, dir, server.URL, []string{"service", "add", "drive", "--interactive", "-f", path})
-	assertWorkspaceConfigContains(t, path, "@google/drive:", false)
+	runCommandInDir(t, dir, server.URL, []string{"service", "add", "drive", "--interactive", "-f", servicesDir})
+	assertWorkspaceConfigContains(t, servicesDir, "@google/drive", false)
 }
 
 // TestWorkspaceAddServiceDefaultCancellationDoesNotWrite verifies a declined
-// default confirmation preserves the workspace file byte-for-byte.
+// default confirmation writes no TypeScript service module.
 func TestWorkspaceAddServiceDefaultCancellationDoesNotWrite(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
-	before, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, _ := newWorkspaceServiceDiscoveryServer(t, `[]`, `[
 		{"id":"00000000-0000-4000-8000-000000000004","name":"Drive","slug":"drive","provider":{"handle":"google"},"is_owner":false,"is_public":true}
 	]`)
@@ -662,17 +664,11 @@ func TestWorkspaceAddServiceDefaultCancellationDoesNotWrite(t *testing.T) {
 	oldConfirm := confirmWorkspaceRegistryService
 	confirmWorkspaceRegistryService = func(service serviceSearchResult) (bool, error) { return false, nil }
 	t.Cleanup(func() { confirmWorkspaceRegistryService = oldConfirm })
-	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "drive", "-f", path})
+	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "drive", "-f", servicesDir})
 	if !strings.Contains(errText, "service addition cancelled") {
 		t.Fatalf("expected cancellation error, got %q", errText)
 	}
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(after) != string(before) {
-		t.Fatalf("cancelled add changed config:\n%s", after)
-	}
+	assertWorkspaceConfigContainsNoServices(t, servicesDir)
 }
 
 // TestWorkspaceAddServiceNonInteractiveRejectsAmbiguousRegistryQuery ensures
@@ -681,14 +677,14 @@ func TestWorkspaceAddServiceNonInteractiveRejectsAmbiguousRegistryQuery(t *testi
 	resetWorkspaceServiceAddState(t)
 	useNonInteractiveWorkspaceAdd(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, _ := newWorkspaceServiceDiscoveryServer(t, `[]`, `[
 		{"id":"00000000-0000-4000-8000-000000000005","name":"Acme Billing","slug":"billing","provider":{"handle":"acme"},"is_owner":false,"is_public":true},
 		{"id":"00000000-0000-4000-8000-000000000006","name":"Other Billing","slug":"billing","provider":{"handle":"other"},"is_owner":false,"is_public":true}
 	]`)
 	defer server.Close()
 
-	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "bill", "-f", path})
+	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "bill", "-f", servicesDir})
 	if !strings.Contains(errText, "matched 2 Registry services") || !strings.Contains(errText, "--no-input") {
 		t.Fatalf("expected actionable ambiguity error, got %q", errText)
 	}
@@ -700,21 +696,21 @@ func TestWorkspaceAddServiceStopsOnAmbiguousWorkspaceMatch(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	useNonInteractiveWorkspaceAdd(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, registryCalls := newWorkspaceServiceDiscoveryServer(t, `[
 		{"service_id":"00000000-0000-4000-8000-000000000021","service_name":"Acme Billing","service_slug":"@acme/billing"},
 		{"service_id":"00000000-0000-4000-8000-000000000022","service_name":"Other Billing","service_slug":"@other/billing"}
 	]`, `[]`)
 	defer server.Close()
 
-	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "billing", "-f", path})
+	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "billing", "-f", servicesDir})
 	if !strings.Contains(errText, "matches multiple workspace services") || !strings.Contains(errText, "--service-id") {
 		t.Fatalf("expected actionable workspace ambiguity error, got %q", errText)
 	}
 	if *registryCalls != 0 {
 		t.Fatalf("ambiguous workspace match must not fall through to Registry, got %d calls", *registryCalls)
 	}
-	assertWorkspaceConfigContainsNoServices(t, path)
+	assertWorkspaceConfigContainsNoServices(t, servicesDir)
 }
 
 // TestWorkspaceAddServiceQualifiedQueryIgnoresDifferentWorkspaceProvider
@@ -723,7 +719,7 @@ func TestWorkspaceAddServiceQualifiedQueryIgnoresDifferentWorkspaceProvider(t *t
 	resetWorkspaceServiceAddState(t)
 	useNonInteractiveWorkspaceAdd(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, registryCalls := newWorkspaceServiceDiscoveryServer(t, `[
 		{"service_id":"00000000-0000-4000-8000-000000000025","service_name":"Acme Billing","service_slug":"@acme/billing"}
 	]`, `[
@@ -731,11 +727,11 @@ func TestWorkspaceAddServiceQualifiedQueryIgnoresDifferentWorkspaceProvider(t *t
 	]`)
 	defer server.Close()
 
-	runCommandInDir(t, dir, server.URL, []string{"service", "add", "@other/billing", "-f", path})
+	runCommandInDir(t, dir, server.URL, []string{"service", "add", "@other/billing", "-f", servicesDir})
 	if *registryCalls != 1 {
 		t.Fatalf("different provider workspace result must fall through to Registry, got %d calls", *registryCalls)
 	}
-	assertWorkspaceConfigContains(t, path, "@other/billing:", false)
+	assertWorkspaceConfigContains(t, servicesDir, "@other/billing", false)
 }
 
 // TestWorkspaceAddServiceDefaultsToSelectingAmbiguousWorkspaceMatch verifies
@@ -743,7 +739,7 @@ func TestWorkspaceAddServiceQualifiedQueryIgnoresDifferentWorkspaceProvider(t *t
 func TestWorkspaceAddServiceDefaultsToSelectingAmbiguousWorkspaceMatch(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, registryCalls := newWorkspaceServiceDiscoveryServer(t, `[
 		{"service_id":"00000000-0000-4000-8000-000000000031","service_name":"Acme Billing","service_slug":"@acme/billing"},
 		{"service_id":"00000000-0000-4000-8000-000000000032","service_name":"Other Billing","service_slug":"@other/billing"}
@@ -755,11 +751,11 @@ func TestWorkspaceAddServiceDefaultsToSelectingAmbiguousWorkspaceMatch(t *testin
 		return services[1], nil
 	}
 	t.Cleanup(func() { selectExistingWorkspaceService = oldSelect })
-	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "add", "billing", "-f", path})
+	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "add", "billing", "-f", servicesDir})
 	if *registryCalls != 0 {
 		t.Fatalf("selected workspace match must not search Registry, got %d calls", *registryCalls)
 	}
-	assertWorkspaceConfigContains(t, path, "@other/billing:", false)
+	assertWorkspaceConfigContains(t, servicesDir, "@other/billing", false)
 	if !strings.Contains(out, "View @other/billing: "+server.URL+"/integrations/00000000-0000-4000-8000-000000000032") {
 		t.Fatalf("expected selected workspace service link, got %q", out)
 	}
@@ -818,7 +814,7 @@ func TestChooseRegistryServiceInteractiveUsesSharedSelector(t *testing.T) {
 func TestWorkspaceAddServiceStopsOnRegistryPermissionFailure(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	// Serve the bounded membership response while preserving this fixture's command-specific checks.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/engine/graphql" {
@@ -830,18 +826,18 @@ func TestWorkspaceAddServiceStopsOnRegistryPermissionFailure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "billing", "-f", path})
+	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "billing", "-f", servicesDir})
 	if !strings.Contains(strings.ToLower(errText), "forbidden") && !strings.Contains(errText, "403") {
 		t.Fatalf("expected Registry permission failure, got %q", errText)
 	}
-	assertWorkspaceConfigContainsNoServices(t, path)
+	assertWorkspaceConfigContainsNoServices(t, servicesDir)
 }
 
 // TestWorkspaceAddServiceStopsOnWorkspacePermissionFailure verifies that workspace add service stops on workspace permission failure.
 func TestWorkspaceAddServiceStopsOnWorkspacePermissionFailure(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	registryCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -856,14 +852,14 @@ func TestWorkspaceAddServiceStopsOnWorkspacePermissionFailure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "billing", "-f", path})
+	errText := runCommandInDirExpectError(t, dir, server.URL, []string{"service", "add", "billing", "-f", servicesDir})
 	if !strings.Contains(strings.ToLower(errText), "forbidden") && !strings.Contains(errText, "403") {
 		t.Fatalf("expected workspace permission failure, got %q", errText)
 	}
 	if registryCalls != 0 {
 		t.Fatalf("workspace permission failure must not fall through to Registry, got %d calls", registryCalls)
 	}
-	assertWorkspaceConfigContainsNoServices(t, path)
+	assertWorkspaceConfigContainsNoServices(t, servicesDir)
 }
 
 // TestWorkspaceAddServiceNoInputAutoAddsUniqueRegistryMatch verifies exact
@@ -872,21 +868,21 @@ func TestWorkspaceAddServiceNoInputAutoAddsUniqueRegistryMatch(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	useNonInteractiveWorkspaceAdd(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, _ := newWorkspaceServiceDiscoveryServer(t, `[]`, `[
 		{"id":"00000000-0000-4000-8000-000000000023","name":"Drive","slug":"drive","provider":{"handle":"google"},"is_owner":false,"is_public":true}
 	]`)
 	defer server.Close()
 
-	runCommandInDir(t, dir, server.URL, []string{"service", "add", "drive", "-f", path})
-	assertWorkspaceConfigContains(t, path, "@google/drive:", false)
+	runCommandInDir(t, dir, server.URL, []string{"service", "add", "drive", "-f", servicesDir})
+	assertWorkspaceConfigContains(t, servicesDir, "@google/drive", false)
 }
 
-// TestWorkspaceAddServiceExplicitServiceIDSkipsDiscoveryAndPreservesYAML verifies that workspace add service explicit service ID skips discovery and preserves YAML.
-func TestWorkspaceAddServiceExplicitServiceIDSkipsDiscoveryAndPreservesYAML(t *testing.T) {
+// TestWorkspaceAddServiceExplicitServiceIDSkipsDiscoveryAndPreservesTS verifies explicit --service-id skips discovery and writes TypeScript.
+func TestWorkspaceAddServiceExplicitServiceIDSkipsDiscoveryAndPreservesTS(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	path := filepath.Join(dir, "fused", "services", "private-service.ts")
 	serviceID := "00000000-0000-4000-8000-000000000024"
 
 	out := runCommandInDirOutput(t, dir, "http://127.0.0.1:1", []string{
@@ -919,17 +915,17 @@ func TestWorkspaceServiceViewURLNormalizesBaseAndEscapesID(t *testing.T) {
 	}
 }
 
-// TestWorkspaceAddServiceUUIDReferenceSkipsDiscovery verifies that workspace add service UUID reference skips discovery.
+// TestWorkspaceAddServiceUUIDReferenceSkipsDiscovery verifies UUID references skip discovery and write TypeScript modules.
 func TestWorkspaceAddServiceUUIDReferenceSkipsDiscovery(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	serviceID := "00000000-0000-4000-8000-000000000043"
 
 	runCommandInDir(t, dir, "http://127.0.0.1:1", []string{
-		"service", "add", serviceID, "-f", path,
+		"service", "add", serviceID, "-f", servicesDir,
 	})
-	parsed, err := configfile.ParseFile(path)
+	parsed, err := configfile.LoadWorkspaceFromServiceDir(servicesDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -939,20 +935,19 @@ func TestWorkspaceAddServiceUUIDReferenceSkipsDiscovery(t *testing.T) {
 	}
 }
 
-// TestWorkspaceAddServicePreservesExistingLocalServiceMetadata verifies that workspace add service preserves existing local service metadata.
+// TestWorkspaceAddServicePreservesExistingLocalServiceMetadata verifies additive version merging preserves existing TS metadata.
 func TestWorkspaceAddServicePreservesExistingLocalServiceMetadata(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
 	serviceID := "00000000-0000-4000-8000-000000000041"
-	path := writeSprintConfig(t, dir, "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  billing:
-    service_id: "00000000-0000-4000-8000-000000000041"
-    public: true
-    versions:
-      - version: "1.0.0"
+	path := writeSprintConfig(t, dir, "fused/services/billing.ts", `
+import { service } from "@fused/services";
+
+export default service("billing", {
+  serviceId: "00000000-0000-4000-8000-000000000041",
+  public: true,
+  version: "1.0.0",
+});
 `)
 	runCommandInDir(t, dir, "http://127.0.0.1:1", []string{
 		"service", "add", "billing", "--service-id", serviceID, "--version", "2.0.0", "-f", path,
@@ -970,11 +965,11 @@ services:
 	}
 }
 
-// TestWorkspaceAddServiceTrimsWhitespaceVersion verifies that workspace add service trims whitespace version.
+// TestWorkspaceAddServiceTrimsWhitespaceVersion verifies whitespace-only versions are not persisted into TS modules.
 func TestWorkspaceAddServiceTrimsWhitespaceVersion(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	path := filepath.Join(dir, "fused", "services", "billing.ts")
 	out := runCommandInDirOutput(t, dir, "http://127.0.0.1:1", []string{
 		"service", "add", "billing", "--service-id", "00000000-0000-4000-8000-000000000042", "--version", "   ", "-f", path,
 	})
@@ -990,68 +985,70 @@ func TestWorkspaceAddServiceTrimsWhitespaceVersion(t *testing.T) {
 	}
 }
 
-// TestWorkspaceAddServiceRejectsInvalidExplicitServiceID verifies that workspace add service rejects invalid explicit service ID.
+// TestWorkspaceAddServiceRejectsInvalidExplicitServiceID verifies invalid explicit UUIDs fail without creating files.
 func TestWorkspaceAddServiceRejectsInvalidExplicitServiceID(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", "apiVersion: fused/v1\nkind: workspace\nservices: {}\n")
+	servicesDir := filepath.Join(dir, "fused", "services")
 	errText := runCommandInDirExpectError(t, dir, "http://127.0.0.1:1", []string{
-		"service", "add", "billing", "--service-id", "not-a-uuid", "-f", path,
+		"service", "add", "billing", "--service-id", "not-a-uuid", "-f", servicesDir,
 	})
 	if !strings.Contains(errText, "--service-id must be a valid Registry service UUID") {
 		t.Fatalf("expected UUID validation error, got %q", errText)
 	}
-	assertWorkspaceConfigContainsNoServices(t, path)
+	assertWorkspaceConfigContainsNoServices(t, servicesDir)
 }
 
-// TestWorkspaceAddServiceInteractiveIsRejectedInCI verifies that workspace add service interactive is rejected in CI.
+// TestWorkspaceAddServiceInteractiveIsRejectedInCI verifies interactive prompts stay disabled in CI.
 func TestWorkspaceAddServiceInteractiveIsRejectedInCI(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	t.Setenv("CI", "true")
-	errText := runCommandInDirExpectError(t, t.TempDir(), "http://127.0.0.1:1", []string{"service", "add", "drive", "--interactive", "-f", "workspace.yaml"})
+	errText := runCommandInDirExpectError(t, t.TempDir(), "http://127.0.0.1:1", []string{"service", "add", "drive", "--interactive", "-f", "fused/services"})
 	if !strings.Contains(errText, "interactive input is disabled") {
 		t.Fatalf("expected CI gating error, got %q", errText)
 	}
 }
 
-// TestWorkspaceAddServiceInteractiveIsRejectedWithNoInput verifies that workspace add service interactive is rejected with no input.
+// TestWorkspaceAddServiceInteractiveIsRejectedWithNoInput verifies --interactive fails closed with --no-input.
 func TestWorkspaceAddServiceInteractiveIsRejectedWithNoInput(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	oldNoInput := NoInput
 	NoInput = true
 	t.Cleanup(func() { NoInput = oldNoInput })
-	errText := runCommandInDirExpectError(t, t.TempDir(), "http://127.0.0.1:1", []string{"service", "add", "drive", "--interactive", "-f", "workspace.yaml"})
+	errText := runCommandInDirExpectError(t, t.TempDir(), "http://127.0.0.1:1", []string{"service", "add", "drive", "--interactive", "-f", "fused/services"})
 	if !strings.Contains(errText, "interactive input is disabled") {
 		t.Fatalf("expected --no-input gating error, got %q", errText)
 	}
 }
 
-func assertWorkspaceConfigContains(t *testing.T, path, serviceKey string, expectServiceID bool) {
+// assertWorkspaceConfigContains verifies one service slug exists under servicesDir with expected serviceId presence.
+func assertWorkspaceConfigContains(t *testing.T, servicesDir, serviceKey string, expectServiceID bool) {
 	t.Helper()
-	parsed, err := configfile.ParseFile(path)
+	parsed, err := configfile.LoadWorkspaceFromServiceDir(servicesDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, ok := parsed.Workspace.Services[strings.TrimSuffix(serviceKey, ":")]
+	cleanKey := strings.TrimSuffix(serviceKey, ":")
+	service, ok := parsed.Workspace.Services[cleanKey]
+	// The expected service slug must be present in the parsed TypeScript workspace.
 	if !ok {
-		t.Fatalf("workspace config does not contain %q", serviceKey)
+		t.Fatalf("workspace config in %s does not contain %q (got %#v)", servicesDir, cleanKey, parsed.Workspace.Services)
 	}
-	body, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hasServiceID := service.ServiceID != "" || strings.Contains(string(body), "service_id:")
+	hasServiceID := service.ServiceID != ""
+	// Confirm whether an immutable serviceId was persisted.
 	if hasServiceID != expectServiceID {
-		t.Fatalf("service_id presence = %t, want %t:\n%s", hasServiceID, expectServiceID, body)
+		t.Fatalf("serviceId presence = %t, want %t (%#v)", hasServiceID, expectServiceID, service)
 	}
 }
 
-func assertWorkspaceConfigContainsNoServices(t *testing.T, path string) {
+// assertWorkspaceConfigContainsNoServices verifies no TypeScript service modules were written under servicesDir.
+func assertWorkspaceConfigContainsNoServices(t *testing.T, servicesDir string) {
 	t.Helper()
-	parsed, err := configfile.ParseFile(path)
+	parsed, err := configfile.LoadWorkspaceFromServiceDir(servicesDir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Reject any unexpected persisted services when a command should have been a no-op or failed closed.
 	if len(parsed.Workspace.Services) != 0 {
 		t.Fatalf("workspace config changed unexpectedly: %#v", parsed.Workspace.Services)
 	}

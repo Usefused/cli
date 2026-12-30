@@ -27,17 +27,22 @@ func configureBucketSecretTestGlobals(engineURL string) func() {
 	return func() { EngineURL, APIKey, NoInput = oldURL, oldKey, oldNoInput }
 }
 
-// executeBucketEntryTest runs fresh commands so flags cannot leak between test invocations.
+// executeBucketEntryTest runs fresh `bucket set/get/remove` commands so flags cannot leak between test invocations.
 func executeBucketEntryTest(t *testing.T, kind string, args []string, input string) (string, error) {
 	t.Helper()
-	root := commandGroup(kind, "test bucket entries")
-	addBucketEntryCommands(root, kind)
+	root := commandGroup("bucket", "test bucket entries")
+	root.AddCommand(newBucketSetCommand(), newBucketGetCommand(), newBucketRemoveCommand())
+	fullArgs := append([]string{}, args...)
+	// Pass --type explicitly when testing non-default namespaces (secret is the default).
+	if kind != "" && kind != "secret" {
+		fullArgs = append(fullArgs, "--type", kind)
+	}
 	output := &bytes.Buffer{}
 	root.SetOut(output)
 	root.SetErr(output)
 	root.SetIn(strings.NewReader(input))
 	root.SilenceErrors, root.SilenceUsage = true, true
-	root.SetArgs(args)
+	root.SetArgs(fullArgs)
 	err := root.Execute()
 	return output.String(), err
 }

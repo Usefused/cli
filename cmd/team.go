@@ -261,6 +261,136 @@ var teamAppAccessCmd = commandGroup("app", "Share SDKs and MCP servers with a te
 var teamAppGrantCmd = appAccessCommand("grant <team-slug-or-id> <app-id> <read|use|manage>", "Grant app access", "cli.team.access.app.grant", grantTeamAppAccess)
 var teamAppRevokeCmd = appAccessCommand("revoke <team-slug-or-id> <app-id> <read|use|manage>", "Revoke app access", "cli.team.access.app.revoke", revokeTeamAppAccess)
 
+var teamOperationAccessCmd = commandGroup("operation", "Manage narrow per-operation access grants")
+var teamOperationGrantVersionID string
+var teamOperationGrantCmd = &cobra.Command{
+	Use:   "grant <team-slug-or-id> <service-slug-or-id> <stable-operation-key>",
+	Short: "Grant one provider operation to a team",
+	Args:  cobra.ExactArgs(3),
+	RunE: WithTelemetry("cli.team.access.operation.grant", func(cmd *cobra.Command, args []string) error {
+		defer resetLocalCommandFlags(cmd)
+		client, err := getAPIClient()
+		// Abort before issuing the mutation when Engine credentials or URL are unavailable.
+		if err != nil {
+			return err
+		}
+		payload, err := client.GrantOperationAccess(cmd.Context(), cliapi.GrantOperationAccessInput{
+			TeamID:             strings.TrimSpace(args[0]),
+			ServiceID:          strings.TrimSpace(args[1]),
+			StableOperationKey: strings.TrimSpace(args[2]),
+			ServiceVersionID:   strings.TrimSpace(teamOperationGrantVersionID),
+		})
+		// Surface Engine validation, authorization, or entitlement errors without recording applied change.
+		if err != nil {
+			return err
+		}
+		recordAppliedChangeIf(cmd.Context(), "team.access.operation.grant", "operation_grant", payload.Changed)
+		// Emit structured JSON when scripted callers request machine-readable output.
+		if wantsJSON(cmd) {
+			return writeJSON(cmd, payload)
+		}
+		printMutationOutcome(cmd, payload.Changed, fmt.Sprintf("Operation grant created (%s).", payload.Grant.GrantID), fmt.Sprintf("Operation grant already active (%s).", payload.Grant.GrantID))
+		return nil
+	}),
+}
+
+var teamOperationRevokeCmd = &cobra.Command{
+	Use:   "revoke <grant-id>",
+	Short: "Revoke an operation grant",
+	Args:  cobra.ExactArgs(1),
+	RunE: WithTelemetry("cli.team.access.operation.revoke", func(cmd *cobra.Command, args []string) error {
+		defer resetLocalCommandFlags(cmd)
+		client, err := getAPIClient()
+		// Abort before calling Engine when the CLI client cannot be initialized.
+		if err != nil {
+			return err
+		}
+		payload, err := client.RevokeOperationAccess(cmd.Context(), strings.TrimSpace(args[0]))
+		// Abort before printing or recording telemetry when revocation fails.
+		if err != nil {
+			return err
+		}
+		recordAppliedChangeIf(cmd.Context(), "team.access.operation.revoke", "operation_grant", payload.Changed)
+		// Emit structured JSON when scripted callers request machine-readable output.
+		if wantsJSON(cmd) {
+			return writeJSON(cmd, payload)
+		}
+		printMutationOutcome(cmd, payload.Changed, fmt.Sprintf("Operation grant revoked (%s). Future plan/apply runs are blocked; revoke affected Execution Grants or tokens, or deactivate affected Fused App versions for immediate traffic cutoff.", payload.Grant.GrantID), fmt.Sprintf("Operation grant is already revoked (%s).", payload.Grant.GrantID))
+		return nil
+	}),
+}
+
+var teamOperationListTeam string
+var teamOperationListSubject string
+var teamOperationListService string
+var teamOperationListKey string
+var teamOperationListIncludeRevoked bool
+var teamOperationListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List per-operation grants",
+	Args:  cobra.NoArgs,
+	RunE: WithTelemetry("cli.team.access.operation.list", func(cmd *cobra.Command, _ []string) error {
+		defer resetLocalCommandFlags(cmd)
+		client, err := getAPIClient()
+		// Abort before issuing list queries when Engine credentials or URL are missing.
+		if err != nil {
+			return err
+		}
+		grants, err := client.ListOperationGrants(cmd.Context(), cliapi.OperationGrantListFilter{
+			TeamID:             strings.TrimSpace(teamOperationListTeam),
+			SubjectID:          strings.TrimSpace(teamOperationListSubject),
+			ServiceID:          strings.TrimSpace(teamOperationListService),
+			StableOperationKey: strings.TrimSpace(teamOperationListKey),
+			IncludeRevoked:     teamOperationListIncludeRevoked,
+		})
+		// Propagate API failures instead of rendering an empty grant table.
+		if err != nil {
+			return err
+		}
+		// Emit structured JSON when callers pass --json for automation.
+		if wantsJSON(cmd) {
+			return writeJSON(cmd, grants)
+		}
+		// Render a friendly empty state instead of header-only tables.
+		if len(grants) == 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "No operation grants found.")
+			return nil
+		}
+		printOperationGrants(cmd, grants)
+		return nil
+	}),
+}
+
+var teamOperationImpactCmd = &cobra.Command{
+	Use:   "impact <grant-id>",
+	Short: "Preview Execution Grants and deployed Fused App versions impacted by an operation grant",
+	Args:  cobra.ExactArgs(1),
+	RunE: WithTelemetry("cli.team.access.operation.impact", func(cmd *cobra.Command, args []string) error {
+		defer resetLocalCommandFlags(cmd)
+		client, err := getAPIClient()
+		// Abort before querying impact previews when Engine configuration is unavailable.
+		if err != nil {
+			return err
+		}
+		impacts, err := client.PreviewOperationGrantImpact(cmd.Context(), strings.TrimSpace(args[0]))
+		// Fail loudly rather than implying zero Execution Grants or deployed apps depend on the grant.
+		if err != nil {
+			return err
+		}
+		// Emit structured JSON when callers pass --json for automation.
+		if wantsJSON(cmd) {
+			return writeJSON(cmd, impacts)
+		}
+		// Communicate zero Execution Grant or Fused App dependencies clearly before revocation.
+		if len(impacts) == 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "No Execution Grants or deployed Fused App versions depend on this operation grant.")
+			return nil
+		}
+		printOperationGrantImpacts(cmd, impacts)
+		return nil
+	}),
+}
+
 type resourceAccessMutation func(*cliapi.Client, string, string, string) (*cliapi.TeamBindingMutationPayload, error)
 
 func resourceAccessCommand(use, short, spanName string, mutate resourceAccessMutation) *cobra.Command {
@@ -432,6 +562,53 @@ func printTeam(cmd *cobra.Command, team cliapi.Team) {
 	_ = w.Flush()
 }
 
+// printOperationGrants renders operation grants with principal type and status.
+func printOperationGrants(cmd *cobra.Command, grants []cliapi.OperationGrant) {
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 8, 2, ' ', 0)
+	fmt.Fprintln(w, "GRANT_ID\tPRINCIPAL\tSERVICE_ID\tOPERATION_KEY\tSTATUS")
+	for _, grant := range grants {
+		principal := ""
+		// Distinguish team vs. personal subject grants in CLI output.
+		if grant.TeamID != nil {
+			principal = "team:" + *grant.TeamID
+		} else if grant.SubjectID != nil {
+			principal = "subject:" + *grant.SubjectID
+		}
+		status := "active"
+		// Surface revoked rows explicitly when --include-revoked is supplied.
+		if grant.RevokedAt != nil {
+			status = "revoked"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", grant.GrantID, principal, grant.ServiceID, grant.StableOperationKey, status)
+	}
+	_ = w.Flush()
+}
+
+// printOperationGrantImpacts renders impacted Execution Grants and deployed Fused App entries cleanly.
+func printOperationGrantImpacts(cmd *cobra.Command, impacts []cliapi.OperationGrantImpact) {
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 8, 2, ' ', 0)
+	fmt.Fprintln(w, "TARGET_KIND\tTARGET\tTARGET_ID\tVERSION\tSTATUS\tENTRY\tOPERATION_KEY")
+	for _, impact := range impacts {
+		targetName := strings.TrimSpace(impact.DisplayName)
+		// Fall back to canonical name when display name is unset so every row stays identifiable.
+		if targetName == "" {
+			targetName = impact.CanonicalName
+		}
+		version := strings.TrimSpace(impact.Version)
+		// Execution Grants have no SemVer version column, so show a clean placeholder.
+		if version == "" {
+			version = "-"
+		}
+		entry := strings.TrimSpace(impact.EntryID)
+		// Execution Grants authorize operations directly without a Fused App entry ID.
+		if entry == "" {
+			entry = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", impact.TargetKind, targetName, impact.TargetID, version, impact.Status, entry, impact.StableOperationKey)
+	}
+	_ = w.Flush()
+}
+
 // init places workspace-owned teams alongside workspace policy and access commands.
 func init() {
 	workspaceCmd.AddCommand(teamCmd)
@@ -450,9 +627,17 @@ func init() {
 	addListFlags(teamBuildAccessCmd, &teamBuildAccessFlags)
 	teamBuildAccessCmd.Flags().StringVar(&teamBuildAccessResource, "resource", "service", "Resource to list: service or bucket")
 	teamBuildAccessCmd.Flags().StringVar(&teamBuildAccessSearch, "search", "", "Search available resource names")
-	teamAccessCmd.AddCommand(teamWorkspaceAccessCmd, teamServiceAccessCmd, teamBucketAccessCmd, teamAppAccessCmd)
+	teamAccessCmd.AddCommand(teamWorkspaceAccessCmd, teamServiceAccessCmd, teamBucketAccessCmd, teamAppAccessCmd, teamOperationAccessCmd)
 	teamWorkspaceAccessCmd.AddCommand(teamWorkspaceSetCmd, teamWorkspaceClearCmd)
 	teamServiceAccessCmd.AddCommand(teamServiceGrantCmd, teamServiceRevokeCmd)
 	teamBucketAccessCmd.AddCommand(teamBucketGrantCmd, teamBucketRevokeCmd)
 	teamAppAccessCmd.AddCommand(teamAppGrantCmd, teamAppRevokeCmd)
+	teamOperationAccessCmd.AddCommand(teamOperationGrantCmd, teamOperationRevokeCmd, teamOperationListCmd, teamOperationImpactCmd)
+	addJSONOutputFlag(teamOperationGrantCmd, teamOperationRevokeCmd, teamOperationListCmd, teamOperationImpactCmd)
+	teamOperationGrantCmd.Flags().StringVar(&teamOperationGrantVersionID, "service-version-id", "", "Optional service version UUID pin")
+	teamOperationListCmd.Flags().StringVar(&teamOperationListTeam, "team", "", "Filter by team slug or ID")
+	teamOperationListCmd.Flags().StringVar(&teamOperationListSubject, "subject", "", "Filter by subject ID")
+	teamOperationListCmd.Flags().StringVar(&teamOperationListService, "service", "", "Filter by service slug or UUID")
+	teamOperationListCmd.Flags().StringVar(&teamOperationListKey, "operation-key", "", "Filter by canonical stable operation key")
+	teamOperationListCmd.Flags().BoolVar(&teamOperationListIncludeRevoked, "include-revoked", false, "Include revoked grants")
 }

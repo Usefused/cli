@@ -50,14 +50,22 @@ var RootCmd = &cobra.Command{
 
 Manage API integrations in your Fused workspace.
 
-Connect to your Fused Engine to manage services, deploy apps, configure
-credentials and access, and inspect execution activity. Services can be
-internal APIs or third-party APIs.
+Connect to your Fused Engine to manage services, buckets, Fused Apps,
+Execution Grants (OIDC trust bindings, ephemeral JWTs, static tokens, and team
+approvals), and local runtime catalog types. Services can be internal APIs or
+third-party APIs.
 
 Get started:
   fused-cli --engine-url <your-engine-url> login
   fused-cli service list --registry --search <service-name>
-  fused-cli describe "<the integration you want to build>"
+  fused-cli grant create <grant-name> --bucket default --allow <service>:<operation>
+  fused-cli grant mint <grant-name>
+  fused-cli grant sync <grant-name>
+
+Scaffold declarative TypeScript configs:
+  fused-cli service init <service-name> --openapi fused/specs/<name>.yaml
+  fused-cli app init <app-name>
+  fused-cli grant init <grant-name> --bucket default --allow <service>:<operation>
 
 Run fused-cli --readme for the getting started guide.`,
 	Run: func(cmd *cobra.Command, args []string) {
@@ -105,9 +113,11 @@ func Execute() {
 
 // init registers global execution options while long-running commands retain their own reviewed defaults.
 func init() {
+	// Keep Cobra's auto-generated shell completion command available when invoked explicitly without cluttering top-level help.
+	RootCmd.CompletionOptions.HiddenDefaultCmd = true
 	RootCmd.PersistentFlags().StringVar(&APIKey, "key", "", "Fused credential (overrides saved login, FUSED_API_KEY & FUSED_LICENSE_KEY)")
 	RootCmd.PersistentFlags().StringVar(&EngineURL, "engine-url", "", "Fused URL (overrides config & FUSED_ENGINE_URL)")
-	RootCmd.PersistentFlags().StringVarP(&ConfigFile, "file", "f", "", "Path to a Fused config file, or init/extend target (disables .fused/ discovery)")
+	RootCmd.PersistentFlags().StringVarP(&ConfigFile, "file", "f", "", "Path to a Fused config file or init target (overrides default discovery)")
 	RootCmd.PersistentFlags().BoolVar(&NoInput, "no-input", false, "Fail instead of prompting for input (also enabled by CI=true)")
 	// The root default remains responsive while long-running commands select larger budgets when this flag is absent.
 	RootCmd.PersistentFlags().DurationVar(&RequestTimeout, "timeout", api.DefaultTimeout, "Maximum duration for a Fused request (spec imports default to 20m and contract refresh defaults to 10m unless set)")

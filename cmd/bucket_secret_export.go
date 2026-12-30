@@ -7,6 +7,26 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var bucketSecretRevealCmd = &cobra.Command{
+	Use:   "reveal <bucket-name-or-id> <secret-id>",
+	Short: "Retrieve an exportable API key or generic secret (prints plaintext)",
+	Args:  validateSecretExportArgs,
+	RunE: WithTelemetry("cli.bucket.secret.reveal", func(cmd *cobra.Command, args []string) error {
+		defer resetLocalCommandFlags(cmd)
+		return runBucketSecretReveal(cmd, args)
+	}),
+}
+
+var bucketSecretExportableCmd = &cobra.Command{
+	Use:   "exportable <bucket-name-or-id> <secret-id>",
+	Short: "Allow or disable secret retrieval without replacing its value",
+	Args:  validateSecretExportArgs,
+	RunE: WithTelemetry("cli.bucket.secret.exportable", func(cmd *cobra.Command, args []string) error {
+		defer resetLocalCommandFlags(cmd)
+		return runBucketSecretExportable(cmd, args)
+	}),
+}
+
 // validateSecretExportArgs requires an opaque metadata ID so generic and provider secrets cannot collide by name.
 func validateSecretExportArgs(cmd *cobra.Command, args []string) error {
 	// Both bucket and exact secret are mandatory; neither is inferred.
@@ -15,7 +35,7 @@ func validateSecretExportArgs(cmd *cobra.Command, args []string) error {
 	}
 	// Invalid IDs fail locally before bucket resolution or network calls.
 	if _, err := uuid.Parse(args[1]); err != nil {
-		return fmt.Errorf("secret ID must be a UUID from bucket secret list --json")
+		return fmt.Errorf("secret ID must be a UUID from bucket show <bucket> --secrets --json")
 	}
 	return nil
 }
@@ -62,9 +82,7 @@ func runBucketSecretExportable(cmd *cobra.Command, args []string) error {
 
 // init keeps retrieval explicit and separate from metadata listing and ordinary credential use.
 func init() {
-	reveal := &cobra.Command{Use: "reveal <bucket-name-or-id> <secret-id>", Short: "Retrieve an exportable API key or generic secret (prints plaintext)", Args: validateSecretExportArgs, RunE: runBucketSecretReveal}
-	policy := &cobra.Command{Use: "exportable <bucket-name-or-id> <secret-id>", Short: "Allow or disable secret retrieval without replacing its value", Args: validateSecretExportArgs, RunE: runBucketSecretExportable}
-	policy.Flags().Bool("enabled", false, "Whether callers with credentials.reveal may retrieve this secret")
-	addJSONOutputFlag(reveal)
-	bucketSecretCmd.AddCommand(reveal, policy)
+	bucketSecretExportableCmd.Flags().Bool("enabled", false, "Whether callers with credentials.reveal may retrieve this secret")
+	addJSONOutputFlag(bucketSecretRevealCmd)
+	bucketSecretCmd.AddCommand(bucketSecretRevealCmd, bucketSecretExportableCmd)
 }

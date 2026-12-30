@@ -12,7 +12,7 @@ import (
 
 var bucketSecretCmd = &cobra.Command{
 	Use:   "secret",
-	Short: "Manage service-independent bucket secrets",
+	Short: "Reveal exportable bucket secrets or update their export policy",
 	Args:  cobra.NoArgs,
 	RunE:  requireSubcommand,
 }
@@ -49,8 +49,7 @@ func parseBucketSecretExpiresAt(value string) (*time.Time, error) {
 	return &parsed, nil
 }
 
-// init registers named secret operations under their owning bucket.
+// init registers the opt-in secret reveal and exportability group under bucketCmd.
 func init() {
 	bucketCmd.AddCommand(bucketSecretCmd)
-	addBucketEntryCommands(bucketSecretCmd, "secret")
 }

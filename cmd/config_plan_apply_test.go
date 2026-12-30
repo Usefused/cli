@@ -16,15 +16,16 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// TestWorkspacePlanWritesReceiptAndPostsToEngine verifies TypeScript service modules plan via Engine and persist a receipt.
 func TestWorkspacePlanWritesReceiptAndPostsToEngine(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  okta:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions: [{version: "2026-07-01"}]
+	path := writeSprintConfig(t, dir, "fused/services/okta.ts", `
+import { service } from "@fused/services";
+
+export default service("okta", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  version: "2026-07-01",
+});
 `)
 	var sawPlan bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -43,10 +44,10 @@ services:
 	}))
 	defer server.Close()
 
-	runCommandInDir(t, dir, server.URL, []string{"workspace", "plan", "-f", path})
+	runCommandInDir(t, dir, server.URL, []string{"service", "plan", "-f", path})
 
 	if !sawPlan {
-		t.Fatal("expected workspace plan request")
+		t.Fatal("expected service plan request")
 	}
 	receipt := readReceipt(t, filepath.Join(dir, ".fused/.state/workspace.plan.json"))
 	if receipt.PlanID != "plan-workspace" || receipt.ConfigKey != "workspace" {
@@ -54,21 +55,27 @@ services:
 	}
 }
 
-// TestWorkspacePlanPreservesConnectionProfileAuthName pins the raw YAML-to-Engine selector transport used for named Registry streams.
+// TestWorkspacePlanPreservesConnectionProfileAuthName pins the TypeScript-to-Engine selector transport used for named Registry streams.
 func TestWorkspacePlanPreservesConnectionProfileAuthName(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  jira:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions:
-      - version: "2026-08-01"
-        connection_profiles:
-          - auth_type: oauth
-            auth_name: jiraOAuth
-            profile_id: "00000000-0000-0000-0000-000000000002"
+	path := writeSprintConfig(t, dir, "fused/services/jira.ts", `
+import { service } from "@fused/services";
+
+export default service("jira", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  versions: [
+    {
+      version: "2026-08-01",
+      connectionProfiles: [
+        {
+          authType: "oauth",
+          authName: "jiraOAuth",
+          profileId: "00000000-0000-0000-0000-000000000002",
+        },
+      ],
+    },
+  ],
+});
 `)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -88,51 +95,34 @@ services:
 	}))
 	defer server.Close()
 
-	runCommandInDir(t, dir, server.URL, []string{"workspace", "plan", "-f", path})
+	runCommandInDir(t, dir, server.URL, []string{"service", "plan", "-f", path})
 }
 
-// TestMCPPlanAndApplyUseDedicatedEngineRoutes verifies hosted app routing and auth-ref plan transport.
-func TestMCPPlanAndApplyUseDedicatedEngineRoutes(t *testing.T) {
+// TestCapabilityAppPlanAndApplyHumanOutput verifies Capability App human apply output uses Engine's unified-app routes.
+func TestCapabilityAppPlanAndApplyHumanOutput(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "mcp.yaml", `
-apiVersion: fused/v1
-kind: mcp
-name: github-agent
-version: 1.0.0
-description: Review repositories and help manage GitHub work.
-bucket: default
-services:
-  github:
-    version: "2026-07-01"
-    operations: [reposList]
-    auth:
-      type: oauth
-      name: githubOAuth
-      ref: "${bucket.auth.github-app.sharedOAuth}"
-    connect:
-      scopes: [read:user]
+	path := writeSprintConfig(t, dir, "fused/apps/github-agent.ts", `
+import { app } from "@fused/unified-app";
+export default app("github-agent", { version: "1.0.0" }, () => ({}));
 `)
-	var sourceHash string
+	var sawPlan bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Admit only unified-app plan and apply endpoints in clean v1.
 		switch r.URL.Path {
-		case "/health":
-			_, _ = w.Write([]byte(`{"status":"ok","plane":"engine","environment":"staging"}`))
-		case "/mcp-config/plan":
+		case "/unified-app-config/plan":
+			sawPlan = true
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			sourceHash = body["source_hash"].(string)
-			config := body["config"].(map[string]any)
-			auth := config["services"].(map[string]any)["github"].(map[string]any)["auth"].(map[string]any)
-			// The plan request must preserve the reference once without resolving source credential material.
-			if auth["ref"] != "${bucket.auth.github-app.sharedOAuth}" {
-				t.Fatalf("MCP plan auth ref = %#v", auth)
-			}
-			if body["config_key"] != "mcp:github-agent:1.0.0" {
+			// Config key must follow the canonical unified_app:<name>:<version> identity without top-level source_hash.
+			if body["config_key"] != "unified_app:github-agent:1.0.0" {
 				t.Fatalf("unexpected config key: %#v", body)
 			}
-			_, _ = w.Write([]byte(`{"plan_id":"plan-mcp","config_key":"mcp:github-agent:1.0.0","source_hash":"` + sourceHash + `","summary":{}}`))
-		case "/mcp-config/apply":
-			_, _ = w.Write([]byte(`{"status":"applied","plan_id":"plan-mcp","config_key":"mcp:github-agent:1.0.0","app_family_id":"family-1","app_id":"runtime-1","default_transport":"streamable_http","stable":true,"stable_version_id":"runtime-1","transport_urls":{"streamable_http":"https://public.engine.test/mcp/family-1","sse":"https://public.engine.test/mcp/family-1/sse","versioned_streamable_http":"https://public.engine.test/mcp/runtime-1","versioned_sse":"https://public.engine.test/mcp/runtime-1/sse"},"execution_token":"shown-once"}`))
+			if _, hasTopHash := body["source_hash"]; hasTopHash {
+				t.Fatalf("plan envelope must not include top-level source_hash: %#v", body)
+			}
+			_, _ = w.Write([]byte(`{"plan_id":"plan-app","plan_revision":1,"config_key":"unified_app:github-agent:1.0.0","source_hash":"sha256:canonical","summary":{}}`))
+		case "/unified-app-config/apply":
+			_, _ = w.Write([]byte(`{"status":"applied","plan_id":"plan-app","config_key":"unified_app:github-agent:1.0.0","app_family_id":"family-1","app_id":"runtime-1"}`))
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
@@ -141,78 +131,55 @@ services:
 
 	runCommandInDir(t, dir, server.URL, []string{"app", "plan", "-f", path})
 	applyOutput := runCommandInDirOutput(t, dir, server.URL, []string{"app", "apply", "-f", path})
-	if sourceHash == "" {
-		t.Fatal("MCP plan did not include a source hash")
+	// Plan must execute against /unified-app-config/plan before apply.
+	if !sawPlan {
+		t.Fatal("Capability App plan did not execute")
 	}
 	for _, expected := range []string{
-		"Default transport: streamable_http",
-		"Streamable HTTP (stable, recommended): https://public.engine.test/mcp/family-1",
-		"Streamable HTTP (version-pinned): https://public.engine.test/mcp/runtime-1",
-		"SSE (stable, legacy): https://public.engine.test/mcp/family-1/sse",
-		"SSE (version-pinned, legacy): https://public.engine.test/mcp/runtime-1/sse",
+		"Applied Fused App github-agent",
+		"App ID: family-1",
+		"Version ID: runtime-1",
+		"Execution URL: " + server.URL + "/v1/execute",
+		"fused-cli grant create",
 	} {
+		// Human apply output must advertise immutable IDs, /v1/execute, and grant creation guidance.
 		if !strings.Contains(applyOutput, expected) {
 			t.Fatalf("apply output %q is missing %q", applyOutput, expected)
 		}
 	}
 }
 
-// TestSDKPlanPreservesAppAuthReference proves generated apps use the same exact JSON reference transport as MCP.
-// A service-bearing plan must retain its explicit auth reference within the selected bucket.
-func TestSDKPlanPreservesAppAuthReference(t *testing.T) {
-	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "sdk.yaml", `
-apiVersion: fused/v1
-kind: sdk
-bucket: default
-name: github-client
-version: 1.0.0
-language: typescript
-services:
-  github:
-    version: "2026-07-01"
-    operations: [reposList]
-    auth:
-      type: oidc
-      name: githubOIDC
-      ref: "${bucket.auth.github-app.sharedOIDC}"
-`)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sdk-config/plan" {
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		config := body["config"].(map[string]any)
-		auth := config["services"].(map[string]any)["github"].(map[string]any)["auth"].(map[string]any)
-		// Plan must carry only the opaque reference, never a locally resolved credential value.
-		if auth["ref"] != "${bucket.auth.github-app.sharedOIDC}" {
-			t.Fatalf("SDK plan auth ref = %#v", auth)
-		}
-		_, _ = w.Write([]byte(`{"plan_id":"plan-sdk","config_key":"sdk:github-client:1.0.0","source_hash":"` + body["source_hash"].(string) + `","summary":{}}`))
-	}))
-	defer server.Close()
-
-	runCommandInDir(t, dir, server.URL, []string{"app", "plan", "-f", path})
-}
-
-// TestWorkspaceApplyUsesReceiptWithoutReplanning verifies receipts and generic secret material share one apply request.
+// TestWorkspaceApplyUsesReceiptWithoutReplanning verifies receipts and out-of-band profile env materials share one apply request.
 func TestWorkspaceApplyUsesReceiptWithoutReplanning(t *testing.T) {
-	t.Setenv("FUSED_TEST_WEBHOOK_SECRET", "resolved-webhook-secret")
+	t.Setenv("SHOPIFY_API_VERSION", "2026-07")
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  okta:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions: [{version: "2026-07-01"}]
-buckets:
-  default:
-    secrets:
-      webhook_signing: $FUSED_TEST_WEBHOOK_SECRET
+	path := writeSprintConfig(t, dir, "fused/services/shopify.ts", `
+import { service } from "@fused/services";
+
+export default service("shopify", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  versions: [
+    {
+      version: "2026-07-01",
+      connectionProfiles: [
+        {
+          authType: "oauth",
+          profile: {
+            authType: "oauth",
+            bindings: [
+              {
+                value: "${env.SHOPIFY_API_VERSION}",
+                location: "header",
+                name: "X-Shopify-API-Version",
+                mode: "force",
+              },
+            ],
+          },
+        },
+      ],
+    },
+  ],
+});
 `)
 	parsed, err := configfile.ParseFile(path)
 	if err != nil {
@@ -221,10 +188,8 @@ buckets:
 	var sawApply bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
-			// workspace apply checks the Engine's environment label (Task 8)
-			// before applying; "staging" here keeps this test's assertions
-			// scoped to the receipt/apply behavior it's actually testing.
-			w.Write([]byte(`{"status":"ok","plane":"engine","environment":"staging"}`))
+			// service apply checks the Engine's environment label before applying.
+			_, _ = w.Write([]byte(`{"status":"ok","plane":"engine","environment":"staging"}`))
 			return
 		}
 		if r.URL.Path == "/workspace/config/plan" {
@@ -245,89 +210,76 @@ buckets:
 		if _, present := body["auth_materials"]; present {
 			t.Fatalf("workspace apply retained auth_materials: %#v", body)
 		}
-		// Generic named secrets remain supported for webhook and similar consumers.
-		bucketSecrets, ok := body["bucket_secret_materials"].(map[string]any)
-		if !ok || bucketSecrets["default\x00webhook_signing"] != "resolved-webhook-secret" {
-			t.Fatalf("workspace apply generic secrets = %#v", body)
+		// Out-of-band connection profile env bindings must be handed off at apply time.
+		profileMaterials, ok := body["profile_materials"].(map[string]any)
+		shopifyMat, _ := profileMaterials["shopify"].(map[string]any)
+		bindingVals, _ := shopifyMat["binding_values"].(map[string]any)
+		if !ok || bindingVals["SHOPIFY_API_VERSION"] != "2026-07" {
+			t.Fatalf("workspace apply profile materials = %#v", body)
 		}
 		_, _ = w.Write([]byte(`{"status":"applied","plan_id":"plan-workspace"}`))
 	}))
 	defer server.Close()
 	writeReceipt(t, dir, planReceipt{ConfigKey: "workspace", PlanID: "plan-workspace", SourceHash: parsed.SourceHash, EngineURL: server.URL})
 
-	runCommandInDir(t, dir, server.URL, []string{"workspace", "apply", "-f", path})
+	runCommandInDir(t, dir, server.URL, []string{"service", "apply", "-f", path})
 	if !sawApply {
-		t.Fatal("expected workspace apply request")
+		t.Fatal("expected service apply request")
 	}
 }
 
-// TestAggregatePlanOrdersWorkspaceBeforeSDK verifies that aggregate plan orders workspace before SDK.
-// A valid service plan lets the test isolate planning order.
-func TestAggregatePlanOrdersWorkspaceBeforeSDK(t *testing.T) {
+// TestScopedPlanIsolatesWorkspaceAndCapabilityApp verifies service plan and app plan target only their own endpoints.
+func TestScopedPlanIsolatesWorkspaceAndCapabilityApp(t *testing.T) {
 	dir := t.TempDir()
-	writeSprintConfig(t, dir, ".fused/workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  okta:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions: [{version: "2026-07-01"}]
+	writeSprintConfig(t, dir, "fused/services/okta.ts", `
+import { service } from "@fused/services";
+export default service("okta", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  version: "2026-07-01",
+});
 `)
-	writeSprintConfig(t, dir, ".fused/sdks/security.yaml", `
-apiVersion: fused/v1
-kind: sdk
-bucket: default
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
+	writeSprintConfig(t, dir, "fused/apps/security.ts", `
+import { app } from "@fused/unified-app";
+export default app("security", { version: "1.0.0" }, () => ({}));
 `)
 	var paths []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
+		// Admit only workspace and unified-app plan routes.
 		switch r.URL.Path {
 		case "/workspace/config/plan":
 			_, _ = w.Write([]byte(`{"plan_id":"plan-workspace","config_key":"workspace","source_hash":"hash","base_generation":0,"summary":{}}`))
-		case "/sdk-config/plan":
-			_, _ = w.Write([]byte(`{"plan_id":"plan-sdk","config_key":"sdk:security:1.0.0","source_hash":"hash","base_generation":0,"summary":{}}`))
+		case "/unified-app-config/plan":
+			_, _ = w.Write([]byte(`{"plan_id":"plan-app","config_key":"unified_app:security:1.0.0","source_hash":"hash","base_generation":0,"summary":{}}`))
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 	}))
 	defer server.Close()
 
-	runCommandInDir(t, dir, server.URL, []string{"plan"})
-	if got := strings.Join(paths, ","); got != "/workspace/config/plan,/sdk-config/plan" {
+	runCommandInDir(t, dir, server.URL, []string{"service", "plan"})
+	runCommandInDir(t, dir, server.URL, []string{"app", "plan"})
+	// Each scoped plan command must call strictly its own Engine endpoint in sequence.
+	if got := strings.Join(paths, ","); got != "/workspace/config/plan,/unified-app-config/plan" {
 		t.Fatalf("expected workspace then app plan, got %s", got)
 	}
 }
 
-// TestSDKPlanPrintsNotificationsFromPlanResponse verifies that SDK plan prints notifications from plan response.
-// Exercise notifications after the service draft passes credential routing validation.
-func TestSDKPlanPrintsNotificationsFromPlanResponse(t *testing.T) {
+// TestCapabilityAppPlanPrintsNotificationsFromPlanResponse verifies notifications render cleanly during Capability App planning.
+func TestCapabilityAppPlanPrintsNotificationsFromPlanResponse(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "security.yaml", `
-apiVersion: fused/v1
-kind: sdk
-bucket: default
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
+	path := writeSprintConfig(t, dir, "fused/apps/security.ts", `
+import { app } from "@fused/unified-app";
+export default app("security", { version: "1.0.0" }, () => ({}));
 `)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sdk-config/plan" {
+		// Capability App plan must post strictly to Engine's unified-app plan endpoint.
+		if r.URL.Path != "/unified-app-config/plan" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		_, _ = w.Write([]byte(`{
-			"plan_id":"plan-sdk",
-				"config_key":"sdk:security:1.0.0",
+			"plan_id":"plan-app",
+			"config_key":"unified_app:security:1.0.0",
 			"source_hash":"hash",
 			"base_generation":0,
 			"summary":{},
@@ -354,12 +306,15 @@ services:
 	defer server.Close()
 
 	out := runCommandInDirOutput(t, dir, server.URL, []string{"app", "plan", "-f", path})
-	if !strings.Contains(out, "Workspace notifications for sdk:security:1.0.0") {
+	// Notification heading must use the Capability App config key.
+	if !strings.Contains(out, "Workspace notifications for unified_app:security:1.0.0") {
 		t.Fatalf("expected notification heading, got %q", out)
 	}
+	// Notification item message must surface to the operator.
 	if !strings.Contains(out, "Endpoint drift detected for listLogEvents") {
 		t.Fatalf("expected drift notification, got %q", out)
 	}
+	// Inbox warnings must surface alongside notification items.
 	if !strings.Contains(out, "registry_notifications_unavailable") {
 		t.Fatalf("expected notification warning, got %q", out)
 	}
@@ -374,13 +329,12 @@ services:
 // do, so printNotificationInbox needs no changes of its own to pick it up.
 func TestWorkspacePlanPrintsNotificationsFromPlanResponse(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  okta:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions: [{version: "2026-07-01"}]
+	path := writeSprintConfig(t, dir, "fused/services/okta.ts", `
+import { service } from "@fused/services";
+export default service("okta", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  version: "2026-07-01",
+});
 `)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/workspace/config/plan" {
@@ -414,7 +368,7 @@ services:
 	}))
 	defer server.Close()
 
-	out := runCommandInDirOutput(t, dir, server.URL, []string{"workspace", "plan", "-f", path})
+	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "plan", "-f", path})
 	if !strings.Contains(out, "Workspace notifications for workspace") {
 		t.Fatalf("expected notification heading, got %q", out)
 	}
@@ -426,155 +380,63 @@ services:
 	}
 }
 
-// TestSDKPlanResolvesFusedSDKShortcutAndPrintsConfigPath verifies that SDK plan resolves fused SDK shortcut and prints config path.
-// Both candidate files are service-bearing drafts so only path selection distinguishes them.
-func TestSDKPlanResolvesFusedSDKShortcutAndPrintsConfigPath(t *testing.T) {
+// TestCapabilityAppPlanResolvesFusedShortcutAndPrintsConfigPath verifies `-f <name>.ts` resolves `fused/apps/<name>.ts`.
+func TestCapabilityAppPlanResolvesFusedShortcutAndPrintsConfigPath(t *testing.T) {
 	dir := t.TempDir()
-	writeSprintConfig(t, dir, ".fused/sdks/security.yaml", `
-apiVersion: fused/v1
-kind: sdk
-bucket: default
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    operations: ["listLogEvents"]
+	writeSprintConfig(t, dir, "fused/apps/security.ts", `
+import { app } from "@fused/unified-app";
+export default app("security", { version: "1.0.0" }, () => ({}));
 `)
-	writeSprintConfig(t, dir, ".fused/sdks/other.yaml", `
-apiVersion: fused/v1
-kind: sdk
-bucket: default
-name: other
-version: "1.0.0"
-language: typescript
-services:
-  github:
-    operations: ["listRepos"]
+	writeSprintConfig(t, dir, "fused/apps/other.ts", `
+import { app } from "@fused/unified-app";
+export default app("other", { version: "1.0.0" }, () => ({}));
 `)
 	var planCount int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		planCount++
-		if r.URL.Path != "/sdk-config/plan" {
+		// Shortcut resolution must post strictly to unified-app plan.
+		if r.URL.Path != "/unified-app-config/plan" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		var body map[string]any
+		// Reject invalid request payloads immediately.
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode body: %v", err)
 		}
-		if body["config_key"] != "sdk:security:1.0.0" {
+		// Shortcut selection must target only security.ts, never other.ts.
+		if body["config_key"] != "unified_app:security:1.0.0" {
 			t.Fatalf("expected shortcut to select security only, got %#v", body["config_key"])
 		}
-		_, _ = w.Write([]byte(`{"plan_id":"plan-sdk","config_key":"sdk:security:1.0.0","source_hash":"` + body["source_hash"].(string) + `","base_generation":0,"summary":{}}`))
+		// Engine /unified-app-config/plan rejects top-level source_hash under DisallowUnknownFields.
+		if _, hasSourceHash := body["source_hash"]; hasSourceHash {
+			t.Fatalf("unexpected top-level source_hash in unified-app plan payload: %#v", body)
+		}
+		_, _ = w.Write([]byte(`{"plan_id":"plan-app","plan_revision":1,"config_key":"unified_app:security:1.0.0","source_hash":"engine-canonical-hash","base_generation":0,"summary":{}}`))
 	}))
 	defer server.Close()
 
-	out := runCommandInDirOutput(t, dir, server.URL, []string{"app", "plan", "-f", "security.yaml"})
-
+	out := runCommandInDirOutput(t, dir, server.URL, []string{"app", "plan", "-f", "security.ts"})
+	// Exactly one Capability App plan request should run.
 	if planCount != 1 {
-		t.Fatalf("expected one SDK plan request, got %d", planCount)
+		t.Fatalf("expected one app plan request, got %d", planCount)
 	}
-	if !strings.Contains(out, "Using config: .fused/sdks/security.yaml") {
+	// Resolved conventional path must print before planning.
+	if !strings.Contains(out, "Using config: fused/apps/security.ts") {
 		t.Fatalf("expected resolved config path in output, got %q", out)
 	}
 }
 
-// TestSDKAddAndRemoveOperationWriteYaml verifies that SDK add and remove operation write yaml.
-func TestSDKAddAndRemoveOperationWriteYaml(t *testing.T) {
+// TestCapabilityAppValidateLoadsOnlyUnifiedAppConfigs verifies `app validate` counts TypeScript app modules cleanly.
+func TestCapabilityAppValidateLoadsOnlyUnifiedAppConfigs(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "fused.yaml", `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
-`)
-	runCommandInDir(t, dir, "", []string{"app", "operation", "add", "okta", "getUser", "listGroups", "-f", path})
-	afterAdd, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(afterAdd, []byte("getUser")) || !bytes.Contains(afterAdd, []byte("listGroups")) {
-		t.Fatalf("expected getUser and listGroups in YAML:\n%s", string(afterAdd))
-	}
-
-	runCommandInDir(t, dir, "", []string{"app", "operation", "remove", "okta", "listLogEvents", "getUser", "-f", path})
-	afterRemove, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(afterRemove, []byte("listLogEvents")) || bytes.Contains(afterRemove, []byte("getUser")) {
-		t.Fatalf("expected listLogEvents and getUser removed from YAML:\n%s", string(afterRemove))
-	}
-	if !bytes.Contains(afterRemove, []byte("listGroups")) {
-		t.Fatalf("expected listGroups to remain in YAML:\n%s", string(afterRemove))
-	}
-}
-
-// TestSDKAddServiceWritesYaml verifies that SDK add service writes yaml.
-func TestSDKAddServiceWritesYaml(t *testing.T) {
-	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "fused.yaml", `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
-`)
-	runCommandInDir(t, dir, "", []string{"app", "service", "add", "github", "-f", path, "--version", "2026-06-15"})
-
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(after, []byte("github:")) || !bytes.Contains(after, []byte("2026-06-15")) {
-		t.Fatalf("expected github service in YAML:\n%s", string(after))
-	}
-
-	runCommandInDir(t, dir, "", []string{"app", "service", "remove", "github", "-f", path})
-	afterRemove, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(afterRemove, []byte("github:")) {
-		t.Fatalf("expected github service removed from YAML:\n%s", string(afterRemove))
-	}
-}
-
-// TestSDKServiceHelpShowsExplicitActions verifies that SDK service help shows explicit actions.
-func TestSDKServiceHelpShowsExplicitActions(t *testing.T) {
-	dir := t.TempDir()
-	out := runCommandInDirOutput(t, dir, "", []string{"app", "service", "--help"})
-	if !strings.Contains(out, "add") || !strings.Contains(out, "remove") {
-		t.Fatalf("expected explicit app service subcommands in help, got %q", out)
-	}
-}
-
-// TestSDKValidateLoadsOnlySDKConfigs verifies that SDK validate loads only SDK configs.
-func TestSDKValidateLoadsOnlySDKConfigs(t *testing.T) {
-	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "fused.yaml", `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
+	path := writeSprintConfig(t, dir, "fused/apps/security.ts", `
+import { app } from "@fused/unified-app";
+export default app("security", { version: "1.0.0" }, () => ({}));
 `)
 	out := runCommandInDirOutput(t, dir, "", []string{"app", "validate", "-f", path})
-	if !strings.Contains(out, "validated 1 sdk app config") {
-		t.Fatalf("expected sdk validation summary, got %q", out)
+	// Summary must report the clean v1 unified_app config count.
+	if !strings.Contains(out, "validated 1 unified_app config") {
+		t.Fatalf("expected unified_app validation summary, got %q", out)
 	}
 }
 
@@ -952,13 +814,13 @@ func writeWorkspaceServiceLookupResponse(t *testing.T, w http.ResponseWriter, se
 // TestWorkspaceVersionRemoveForceUpdatesPlanActionBeforeApply verifies one exact removal decision precedes apply.
 func TestWorkspaceVersionRemoveForceUpdatesPlanActionBeforeApply(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  okta:
-    service_id: "00000000-0000-0000-0000-000000000001"
-    versions: [{version: "2026-07-01"}, {version: "2026-08-01"}]
+	path := writeSprintConfig(t, dir, "fused/services/okta.ts", `
+import { service } from "@fused/services";
+
+export default service("okta", {
+  serviceId: "00000000-0000-0000-0000-000000000001",
+  versions: ["2026-07-01", "2026-08-01"],
+});
 `)
 	var paths []string
 	var patchedActions []map[string]any
@@ -1018,13 +880,13 @@ services:
 // TestWorkspaceFinalVersionForceStaysWorkspaceLocal verifies final-version removal never claims Registry lifecycle effects.
 func TestWorkspaceFinalVersionForceStaysWorkspaceLocal(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, ".fused/workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  gmail:
-    service_id: "00000000-0000-4000-8000-000000000001"
-    versions: [{version: "v1"}]
+	path := writeSprintConfig(t, dir, "fused/services/gmail.ts", `
+import { service } from "@fused/services";
+
+export default service("gmail", {
+  serviceId: "00000000-0000-4000-8000-000000000001",
+  version: "v1",
+});
 `)
 	var paths []string
 	var plannedTargets []api.WorkspaceRemovalTarget
@@ -1085,14 +947,9 @@ services:
 	if !strings.Contains(out, versionEffect) || !strings.Contains(out, serviceEffect) || strings.Index(out, serviceEffect) > strings.Index(out, completion) || strings.Contains(out, "archive") {
 		t.Fatalf("force removal output did not stay workspace-local before completion: %q", out)
 	}
-	after, err := os.ReadFile(path)
-	// The successful remote apply must leave the corresponding local desired state readable.
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Removing the final version must leave a valid empty services map on disk.
-	if bytes.Contains(after, []byte("gmail:")) {
-		t.Fatalf("owned final-version removal left gmail in config:\n%s", after)
+	// Removing the final version must delete fused/services/gmail.ts cleanly.
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("owned final-version removal left %s on disk: err=%v", path, err)
 	}
 }
 
@@ -1109,13 +966,13 @@ func TestPrintForceRemoveWorkspacePlanEffectsRejectsRegistryArchive(t *testing.T
 // TestWorkspaceFinalVersionForceRejectsLiveSibling fails before editing when local state would hide a live version.
 func TestWorkspaceFinalVersionForceRejectsLiveSibling(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, ".fused/workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  gmail:
-    service_id: "00000000-0000-4000-8000-000000000001"
-    versions: [{version: "v1"}]
+	path := writeSprintConfig(t, dir, "fused/services/gmail.ts", `
+import { service } from "@fused/services";
+
+export default service("gmail", {
+  serviceId: "00000000-0000-4000-8000-000000000001",
+  version: "v1",
+});
 `)
 	before, err := os.ReadFile(path)
 	// Exact rollback comparison needs the accepted bytes, not a reparsed approximation.
@@ -1157,13 +1014,13 @@ services:
 // TestWorkspaceForceRemovalRejectsUnrelatedPlanWithoutPatch prevents partial approval of a broadened plan.
 func TestWorkspaceForceRemovalRejectsUnrelatedPlanWithoutPatch(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  okta:
-    service_id: "00000000-0000-4000-8000-000000000001"
-    versions: [{version: "v1"}, {version: "v2"}]
+	path := writeSprintConfig(t, dir, "fused/services/okta.ts", `
+import { service } from "@fused/services";
+
+export default service("okta", {
+  serviceId: "00000000-0000-4000-8000-000000000001",
+  versions: ["v1", "v2"],
+});
 `)
 	before, err := os.ReadFile(path)
 	// Exact rollback comparison needs the accepted bytes, not a reparsed approximation.
@@ -1205,13 +1062,13 @@ services:
 // TestWorkspaceForceRemovalRestoresConfigWhenPlanOmitsTarget verifies old Engines fail closed without speculative local drift.
 func TestWorkspaceForceRemovalRestoresConfigWhenPlanOmitsTarget(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, ".fused/workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  gmail:
-    service_id: "00000000-0000-4000-8000-000000000001"
-    versions: [{version: "v1"}]
+	path := writeSprintConfig(t, dir, "fused/services/gmail.ts", `
+import { service } from "@fused/services";
+
+export default service("gmail", {
+  serviceId: "00000000-0000-4000-8000-000000000001",
+  version: "v1",
+});
 `)
 	before, err := os.ReadFile(path)
 	if err != nil {
@@ -1244,13 +1101,13 @@ services:
 // TestWorkspaceForceRemovalRejectsMissingPlanHash verifies removal never infers receipt identity from local state.
 func TestWorkspaceForceRemovalRejectsMissingPlanHash(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, ".fused/workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  gmail:
-    service_id: "00000000-0000-4000-8000-000000000001"
-    versions: [{version: "v1"}]
+	path := writeSprintConfig(t, dir, "fused/services/gmail.ts", `
+import { service } from "@fused/services";
+
+export default service("gmail", {
+  serviceId: "00000000-0000-4000-8000-000000000001",
+  version: "v1",
+});
 `)
 	before, err := os.ReadFile(path)
 	if err != nil {
@@ -1282,13 +1139,13 @@ services:
 // TestWorkspaceForceRemovalRestoresConfigOnAuthoritativeApplyRejection verifies negative commit proof permits rollback.
 func TestWorkspaceForceRemovalRestoresConfigOnAuthoritativeApplyRejection(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, ".fused/workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services:
-  gmail:
-    service_id: "00000000-0000-4000-8000-000000000001"
-    versions: [{version: "v1"}]
+	path := writeSprintConfig(t, dir, "fused/services/gmail.ts", `
+import { service } from "@fused/services";
+
+export default service("gmail", {
+  serviceId: "00000000-0000-4000-8000-000000000001",
+  version: "v1",
+});
 `)
 	before, _ := os.ReadFile(path)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1313,145 +1170,397 @@ services:
 	}
 }
 
-// TestWorkspaceAddServiceWritesSlugOnlyYaml verifies that workspace add service writes slug only yaml.
-func TestWorkspaceAddServiceWritesSlugOnlyYaml(t *testing.T) {
+// TestWorkspaceAddServiceWritesSlugOnlyTS verifies `service add -f` writes a concise slug-only TypeScript module without serviceId.
+func TestWorkspaceAddServiceWritesSlugOnlyTS(t *testing.T) {
 	resetWorkspaceServiceAddState(t)
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "workspace.yaml", `
-apiVersion: fused/v1
-kind: workspace
-services: {}
-`)
+	servicesDir := filepath.Join(dir, "fused", "services")
 	server, registryCalls := newWorkspaceServiceDiscoveryServer(t,
 		`[{"service_id":"00000000-0000-4000-8000-000000000001","service_name":"Okta","service_slug":"okta","version":"2026-07-01","enabled_versions":[]}]`,
 		`[]`,
 	)
 	defer server.Close()
-	runCommandInDir(t, dir, server.URL, []string{"service", "add", "okta", "-f", path, "--version", "2026-07-01"})
+	runCommandInDir(t, dir, server.URL, []string{"service", "add", "okta", "-f", servicesDir, "--version", "2026-07-01"})
 	if *registryCalls != 0 {
 		t.Fatalf("workspace hit should not search Registry, got %d calls", *registryCalls)
 	}
 
-	after, err := os.ReadFile(path)
+	servicePath := filepath.Join(servicesDir, "okta.ts")
+	after, err := os.ReadFile(servicePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(after, []byte("okta:")) || !bytes.Contains(after, []byte("2026-07-01")) {
-		t.Fatalf("expected okta service in YAML:\n%s", string(after))
+	if !bytes.Contains(after, []byte(`service("okta"`)) || !bytes.Contains(after, []byte("2026-07-01")) {
+		t.Fatalf("expected okta service in TypeScript:\n%s", string(after))
 	}
-	if bytes.Contains(after, []byte("service_id:")) {
-		t.Fatalf("expected slug-only YAML without service_id:\n%s", string(after))
+	if bytes.Contains(after, []byte("serviceId:")) {
+		t.Fatalf("expected slug-only TypeScript without serviceId:\n%s", string(after))
 	}
 }
 
-// TestSDKInteractiveAddOperationUsesWorkspaceAndVersion keeps complete operation discovery pinned to the configured service version.
-func TestSDKInteractiveAddOperationUsesWorkspaceAndVersion(t *testing.T) {
+// TestPlanWorkspaceCreateVersionCleansNilSummaryAndReportsPendingActivation verifies that a create_version
+// plan strips Engine's nil-only placeholder keys without mutating Engine's map and advertises pending activation.
+func TestPlanWorkspaceCreateVersionCleansNilSummaryAndReportsPendingActivation(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "fused.yaml", `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
+	writeSprintConfig(t, dir, "fused/specs/stripe.yaml", "openapi: 3.1.0\ninfo: { title: Stripe, version: 2026-09-30.endive }\npaths: {}\n")
+	writeSprintConfig(t, dir, "fused/services/stripe.ts", `
+import { service } from "@fused/services";
+export default service("stripe", {
+  from: { openapi: "../specs/stripe.yaml" },
+});
 `)
-	var sawVersion string
+
+	sawWorkspacePlan := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Serve Registry spec import plan alongside Engine's nil-placeholder workspace plan summary.
 		switch r.URL.Path {
-		case "/engine/graphql":
-			if !writeEngineWorkspaceServices(t, w, r, `[{"service_id":"00000000-0000-0000-0000-000000000001","service_name":"okta","version":"2026-07-01"}]`) {
-				t.Fatalf("unexpected engine graphql query")
-			}
-		case "/graphql":
-			var body struct {
-				Variables map[string]any `json:"variables"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Fatalf("decode graphql body: %v", err)
-			}
-			if body.Variables["serviceId"] != "00000000-0000-0000-0000-000000000001" {
-				t.Fatalf("unexpected serviceId variable %#v", body.Variables)
-			}
-			sawVersion, _ = body.Variables["version"].(string)
-			_, _ = w.Write([]byte(`{"data":{"serviceOperations":[{"id":"ep1","name":"getUser","method":"GET","path":"/users/{id}","description":"","service_id":"00000000-0000-0000-0000-000000000001"},{"id":"ep2","name":"listGroups","method":"GET","path":"/groups","description":"","service_id":"00000000-0000-0000-0000-000000000001"}]}}`))
+		case "/integrations/import/plan":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id":        "11111111-1111-4111-8111-111111111111",
+				"review_hash":    "rh-stripe",
+				"action":         "create_version",
+				"is_new_service": false,
+				"slug":           "stripe",
+				"target_version": "2026-09-30.endive",
+			})
+		case "/workspace/config/plan":
+			sawWorkspacePlan = true
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id":     "plan-ws-stripe",
+				"config_key":  "workspace",
+				"source_hash": body["source_hash"],
+				"summary": map[string]any{
+					"actions":            nil,
+					"unmanaged_services": nil,
+				},
+			})
 		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
+			t.Errorf("unexpected HTTP path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer server.Close()
 
-	oldInput := sdkInput
-	sdkInput = strings.NewReader("")
-	t.Cleanup(func() { sdkInput = oldInput })
-	restoreSelector := stubSDKOperationSelectionRunner(t, func(_ io.Reader, _ io.Writer, _ string, _ string, endpoints []api.Integration) (sdkOperationSelection, error) {
-		// Operation add expands the visible All operations choice into today's concrete Registry IDs.
-		return sdkOperationSelection{operations: operationNames(endpoints), selectAll: true}, nil
-	})
-	t.Cleanup(restoreSelector)
+	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "plan", "stripe"})
+	// Unpinned existing services still execute /workspace/config/plan to surface workspace-wide checks.
+	if !sawWorkspacePlan {
+		t.Fatal("expected /workspace/config/plan to run for unpinned create_version service")
+	}
+	// Confusing nil-only placeholder keys must never appear when service_imports is attached.
+	if strings.Contains(out, `"actions": null`) || strings.Contains(out, `"unmanaged_services": null`) {
+		t.Fatalf("plan output retained misleading null placeholders:\n%s", out)
+	}
+	// Plan output must advertise the spec import, post-import replan, and pending activation target clearly.
+	for _, want := range []string{
+		`"service_imports"`,
+		`"action": "create_version"`,
+		`"workspace_replan_after_import": true`,
+		`"pending_workspace_activation"`,
+		`"stripe@2026-09-30.endive"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("plan output missing %s:\n%s", want, out)
+		}
+	}
+	receipt := readReceipt(t, filepath.Join(dir, ".fused/.state/workspace.plan.json"))
+	// Unpinned create_version plans keep DeferredWorkspacePlan false while recording the spec import receipt.
+	if receipt.DeferredWorkspacePlan || len(receipt.ServiceImports) != 1 {
+		t.Fatalf("unexpected receipt: %+v", receipt)
+	}
 
-	runCommandInDir(t, dir, server.URL, []string{"app", "operation", "add", "", "--interactive", "-f", path})
-	if sawVersion != "2026-07-01" {
-		t.Fatalf("expected versioned operation lookup, got %q", sawVersion)
+	// Verify workspacePlanSummaryWithImports copies Engine's map cleanly and retains non-nil action lists.
+	orig := map[string]interface{}{
+		"actions":            []interface{}{map[string]interface{}{"type": "update_policy"}},
+		"unmanaged_services": nil,
 	}
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	cleaned := workspacePlanSummaryWithImports(orig, receipt.ServiceImports)
+	// Non-nil actions must be preserved while nil unmanaged_services is dropped without mutating orig.
+	if _, hasActions := cleaned["actions"]; !hasActions {
+		t.Fatalf("expected non-nil actions to be preserved: %#v", cleaned)
 	}
-	if !bytes.Contains(after, []byte("getUser")) || !bytes.Contains(after, []byte("listGroups")) {
-		t.Fatalf("expected selected operations in YAML:\n%s", string(after))
+	if _, hasUnmanaged := cleaned["unmanaged_services"]; hasUnmanaged {
+		t.Fatalf("expected nil unmanaged_services to be omitted: %#v", cleaned)
+	}
+	if _, mutated := orig["service_imports"]; mutated {
+		t.Fatalf("workspacePlanSummaryWithImports mutated caller's original summary map: %#v", orig)
 	}
 }
 
-// TestSDKInteractiveAddOperationPromptsForService proves service choice precedes complete operation discovery for multi-service configs.
-func TestSDKInteractiveAddOperationPromptsForService(t *testing.T) {
+// TestPlanWorkspaceCreateVersionWithPinnedVersionDefersUntilApply verifies that explicitly pinning a
+// not-yet-created version defers /workspace/config/plan until apply commits the spec import.
+func TestPlanWorkspaceCreateVersionWithPinnedVersionDefersUntilApply(t *testing.T) {
 	dir := t.TempDir()
-	path := writeSprintConfig(t, dir, "fused.yaml", `
-apiVersion: fused/v1
-kind: sdk
-name: security
-version: "1.0.0"
-language: typescript
-services:
-  github:
-    version: "2026-06-15"
-    operations: ["listRepositories"]
-  okta:
-    version: "2026-07-01"
-    operations: ["listLogEvents"]
+	writeSprintConfig(t, dir, "fused/specs/stripe.yaml", "openapi: 3.1.0\ninfo: { title: Stripe, version: 2026-09-30.endive }\npaths: {}\n")
+	writeSprintConfig(t, dir, "fused/services/stripe.ts", `
+import { service } from "@fused/services";
+export default service("stripe", {
+  version: "2026-09-30.endive",
+  from: { openapi: "../specs/stripe.yaml" },
+});
 `)
+
+	allowWorkspacePlan := false
+	var requests []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Allow best-effort production environment health checks during service apply without distorting mutation order assertions.
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"status":"ok","plane":"engine","environment":"staging"}`))
+			return
+		}
+		requests = append(requests, r.URL.Path)
+		// Route Registry import and Engine workspace endpoints while forbidding premature workspace plan during plan.
 		switch r.URL.Path {
-		case "/engine/graphql":
-			if !writeEngineWorkspaceServices(t, w, r, `[{"service_id":"00000000-0000-0000-0000-000000000001","service_name":"okta","version":"2026-07-01"}]`) {
-				t.Fatalf("unexpected engine graphql query")
+		case "/integrations/import/plan":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id":        "22222222-2222-4222-8222-222222222222",
+				"review_hash":    "rh-pinned",
+				"action":         "create_version",
+				"is_new_service": false,
+				"slug":           "stripe",
+				"target_version": "2026-09-30.endive",
+			})
+		case "/integrations/import/apply":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id":            "22222222-2222-4222-8222-222222222222",
+				"operation_id":       "22222222-2222-4222-8222-222222222222",
+				"status":             "applied",
+				"phase":              "complete",
+				"commit_state":       "committed",
+				"service_id":         "33333333-3333-4333-8333-333333333333",
+				"service_version_id": "44444444-4444-4444-8444-444444444444",
+				"slug":               "stripe",
+				"version":            "2026-09-30.endive",
+				"revision":           1,
+			})
+		case "/workspace/config/plan":
+			// Premature workspace planning before apply would fail version-not-found on the pinned version.
+			if !allowWorkspacePlan {
+				t.Errorf("unexpected premature /workspace/config/plan before apply")
+				w.WriteHeader(http.StatusNotFound)
+				return
 			}
-		case "/graphql":
-			_, _ = w.Write([]byte(`{"data":{"serviceOperations":[{"id":"ep1","name":"getUser","method":"GET","path":"/users/{id}","description":"","service_id":"00000000-0000-0000-0000-000000000001"},{"id":"ep2","name":"listGroups","method":"GET","path":"/groups","description":"","service_id":"00000000-0000-0000-0000-000000000001"}]}}`))
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id":     "plan-ws-after-import",
+				"config_key":  "workspace",
+				"source_hash": body["source_hash"],
+				"summary":     map[string]any{},
+			})
+		case "/workspace/config/apply":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "applied", "plan_id": "plan-ws-after-import"})
 		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
+			t.Errorf("unexpected HTTP path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer server.Close()
 
-	oldInput := sdkInput
-	sdkInput = strings.NewReader("2\n")
-	t.Cleanup(func() { sdkInput = oldInput })
-	restoreSelector := stubSDKOperationSelectionRunner(t, func(_ io.Reader, _ io.Writer, _ string, _ string, endpoints []api.Integration) (sdkOperationSelection, error) {
-		// The explicit Choose operations path returns only the selected operation IDs.
-		return sdkOperationSelection{operations: operationNames(endpoints)}, nil
-	})
-	t.Cleanup(restoreSelector)
-
-	runCommandInDir(t, dir, server.URL, []string{"app", "operation", "add", "", "--interactive", "-f", path})
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	planOut := runCommandInDirOutput(t, dir, server.URL, []string{"service", "plan", "stripe"})
+	// Plan must stay read-only and defer workspace planning when the pinned version has not been imported yet.
+	if got := strings.Join(requests, ","); got != "/integrations/import/plan" {
+		t.Fatalf("expected only /integrations/import/plan during plan, got %s", got)
 	}
-	if !bytes.Contains(after, []byte("getUser")) || !bytes.Contains(after, []byte("listGroups")) {
-		t.Fatalf("expected selected okta operations in YAML:\n%s", string(after))
+	if !strings.Contains(planOut, `"deferred_workspace_services"`) || !strings.Contains(planOut, `"create_version"`) {
+		t.Fatalf("expected deferred summary for pinned create_version, got:\n%s", planOut)
+	}
+	receipt := readReceipt(t, filepath.Join(dir, ".fused/.state/workspace.plan.json"))
+	// Saved receipt must mark DeferredWorkspacePlan true so apply runs post-import workspace planning.
+	if !receipt.DeferredWorkspacePlan || !strings.HasPrefix(receipt.PlanID, "deferred:") {
+		t.Fatalf("expected deferred receipt, got %+v", receipt)
+	}
+
+	// Now allow workspace planning during apply and verify end-to-end phase order and progress output.
+	allowWorkspacePlan = true
+	requests = nil
+	applyOut := runCommandInDirOutput(t, dir, server.URL, []string{"service", "apply", "stripe"})
+	wantRequests := "/integrations/import/apply,/workspace/config/plan,/workspace/config/apply"
+	// Apply must commit the new version first, then re-plan and apply workspace activation.
+	if got := strings.Join(requests, ","); got != wantRequests {
+		t.Fatalf("apply request order = %s, want %s", got, wantRequests)
+	}
+	assertOrderedSubstrings(t, applyOut, []string{
+		"Importing service spec stripe (2026-09-30.endive)...",
+		"Imported service stripe@2026-09-30.endive.",
+		"Planning workspace changes after service import...",
+		"Applying workspace configuration...",
+		"Successfully applied workspace config",
+	})
+}
+
+// TestApplyWorkspaceConfigPrintsSpecImportProgressLines verifies every step-by-step progress line,
+// empty-version formatting, attachment announcements, and identifier sanitization in applyWorkspaceConfig.
+func TestApplyWorkspaceConfigPrintsSpecImportProgressLines(t *testing.T) {
+	dir := t.TempDir()
+	writeSprintConfig(t, dir, "fused/specs/billing.yaml", "openapi: 3.1.0\ninfo: { title: Billing, version: 1.0.0 }\npaths: {}\n")
+	writeSprintConfig(t, dir, "fused/specs/billing-agent.json", `{"name":"Billing Agent","skills":[]}`)
+	svcPath := writeSprintConfig(t, dir, "fused/services/billing.ts", `
+import { service } from "@fused/services";
+export default service("acme-billing", {
+  from: { openapi: "../specs/billing.yaml", a2a: "../specs/billing-agent.json" },
+});
+`)
+
+	parsed, err := configfile.ParseFile(svcPath)
+	// Fail immediately if the multi-surface service fixture fails to parse.
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	prepared, hashes, err := prepareWorkspaceServiceSourceImports(parsed.ServiceSources)
+	// Fail immediately if local spec preparation fails.
+	if err != nil {
+		t.Fatalf("prepareWorkspaceServiceSourceImports: %v", err)
+	}
+
+	primaryPlanID := "11111111-1111-4111-8111-111111111111"
+	attachPlanID := "22222222-2222-4222-8222-222222222222"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Serve primary import apply, A2A attachment plan/apply, post-import workspace plan, and workspace apply.
+		switch r.URL.Path {
+		case "/integrations/import/apply":
+			var req api.SpecImportApplyRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id":            req.PlanID,
+				"operation_id":       req.PlanID,
+				"status":             "applied",
+				"phase":              "complete",
+				"commit_state":       "committed",
+				"service_id":         "33333333-3333-4333-8333-333333333333",
+				"service_version_id": "44444444-4444-4444-8444-444444444444",
+				"slug":               "acme-billing",
+				"version":            "1.0.0",
+				"revision":           1,
+			})
+		case "/integrations/import/plan":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id": attachPlanID, "review_hash": "attach-rh", "action": "update_version", "target_version": "1.0.0",
+			})
+		case "/workspace/config/plan":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id": "plan-ws-2", "config_key": "workspace", "source_hash": parsed.SourceHash, "summary": map[string]any{},
+			})
+		case "/workspace/config/apply":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "applied", "plan_id": "plan-ws-2",
+			})
+		default:
+			t.Errorf("unexpected HTTP path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	receipt := planReceipt{
+		ConfigKey:             "workspace",
+		PlanID:                "deferred:" + primaryPlanID,
+		SourceHash:            parsed.SourceHash,
+		EngineURL:             server.URL,
+		DeferredWorkspacePlan: true,
+		ServiceImports: []plannedServiceImport{{
+			Name:           "acme-billing",
+			Slug:           "acme-billing",
+			SourceFile:     prepared[0].sourceFile,
+			PlanID:         primaryPlanID,
+			ReviewHash:     "primary-rh",
+			SpecSourceHash: hashes[0],
+			Action:         "create_service",
+			IsNewService:   true,
+			TargetVersion:  "1.0.0",
+			ShouldApply:    true,
+			HasAttachments: true,
+		}},
+	}
+	var out bytes.Buffer
+	err = applyWorkspaceConfig(api.NewClient(server.URL, "test-key"), parsed, receipt, &workspaceApplyPayload{
+		serviceImports: prepared,
+	}, &out)
+	// Multi-surface workspace apply must succeed cleanly and emit every progress step in order.
+	if err != nil {
+		t.Fatalf("applyWorkspaceConfig failed: %v", err)
+	}
+	assertOrderedSubstrings(t, out.String(), []string{
+		"Importing service spec acme-billing (1.0.0)...",
+		"Imported service acme-billing@1.0.0.",
+		"Attaching surfaces to acme-billing...",
+		"Planning workspace changes after service import...",
+		"Applying workspace configuration...",
+		"Successfully applied workspace config",
+	})
+
+	// Also verify imports without a pre-planned TargetVersion omit empty parentheses before ApplySpecImport
+	// and print Registry's committed version afterward.
+	unplannedVerPlanID := "55555555-5555-4555-8555-555555555555"
+	versionlessServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Return a valid Registry commit proof whose version is resolved at apply time.
+		switch r.URL.Path {
+		case "/integrations/import/apply":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_id":            unplannedVerPlanID,
+				"operation_id":       unplannedVerPlanID,
+				"status":             "applied",
+				"phase":              "complete",
+				"commit_state":       "committed",
+				"service_id":         "33333333-3333-4333-8333-333333333333",
+				"service_version_id": "66666666-6666-4666-8666-666666666666",
+				"slug":               "acme-billing",
+				"version":            "2.0.0",
+				"revision":           2,
+			})
+		case "/workspace/config/plan":
+			_ = json.NewEncoder(w).Encode(map[string]any{"plan_id": "plan-ws-3", "source_hash": parsed.SourceHash, "summary": map[string]any{}})
+		case "/workspace/config/apply":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "applied", "plan_id": "plan-ws-3"})
+		}
+	}))
+	defer versionlessServer.Close()
+
+	versionlessReceipt := receipt
+	versionlessReceipt.ServiceImports = []plannedServiceImport{{
+		Name:           "acme-billing",
+		Slug:           "acme-billing",
+		SourceFile:     prepared[0].sourceFile,
+		PlanID:         unplannedVerPlanID,
+		ReviewHash:     "primary-rh-2",
+		SpecSourceHash: hashes[0],
+		Action:         "update_version",
+		ShouldApply:    true,
+		HasAttachments: false,
+	}}
+	out.Reset()
+	err = applyWorkspaceConfig(api.NewClient(versionlessServer.URL, "test-key"), parsed, versionlessReceipt, &workspaceApplyPayload{
+		serviceImports: prepared,
+	}, &out)
+	// Missing pre-planned targetVersion must omit empty parentheses while still printing Registry's committed version.
+	if err != nil {
+		t.Fatalf("versionless applyWorkspaceConfig failed: %v", err)
+	}
+	assertOrderedSubstrings(t, out.String(), []string{
+		"Importing service spec acme-billing...",
+		"Imported service acme-billing@2.0.0.",
+		"Planning workspace changes after service import...",
+		"Applying workspace configuration...",
+		"Successfully applied workspace config",
+	})
+}
+
+// assertOrderedSubstrings verifies every expected phrase appears in output in strictly ascending index order.
+func assertOrderedSubstrings(t *testing.T, output string, expected []string) {
+	t.Helper()
+	pos := 0
+	for _, want := range expected {
+		idx := strings.Index(output[pos:], want)
+		// Missing or out-of-order phase lines indicate broken progress sequencing.
+		if idx < 0 {
+			t.Fatalf("expected %q after offset %d in output:\n%s", want, pos, output)
+		}
+		pos += idx + len(want)
 	}
 }
 

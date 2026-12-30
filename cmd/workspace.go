@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -26,54 +27,25 @@ var workspaceInput io.Reader = os.Stdin
 
 var workspaceCmd = &cobra.Command{
 	Use:   "workspace",
-	Short: "Manage Fused workspace configuration, teams, and people",
-	Long:  `Manage workspace teams, people, resource access, and central policy, including allowed services and versions.`,
+	Short: "Manage workspace teams, people, access, and connections",
+	Long:  `Manage workspace teams, people, resource access, managed-auth enrollment, and connected user resources.`,
 	Args:  cobra.NoArgs,
 	RunE:  requireSubcommand,
 }
 
-var workspacePlanCmd = &cobra.Command{
-	Use:   "plan",
-	Short: "Plan workspace configuration",
-	Args:  cobra.NoArgs,
-	RunE: WithTelemetry("cli.workspace.plan", func(cmd *cobra.Command, args []string) error {
-		return runConfigPlan(planOptions{filter: filterWorkspace, jsonOut: workspacePlanJSON, receiptOut: workspacePlanReceiptOut})
-	}),
-}
-
-var workspacePlanJSON bool
-var workspacePlanReceiptOut string
-var workspaceApplyPlanID string
-var workspaceApplyReceiptPath string
-var workspaceApplyCmd = &cobra.Command{
-	Use:   "apply",
-	Short: "Apply workspace configuration",
-	Args:  cobra.NoArgs,
-	RunE: WithTelemetry("cli.workspace.apply", func(cmd *cobra.Command, args []string) error {
-		warnIfProductionEnvironment(cmd)
-		return runConfigApply(withApplyAudit(cmd, applyOptions{
-			filter:      filterWorkspace,
-			planID:      workspaceApplyPlanID,
-			receiptPath: workspaceApplyReceiptPath,
-		}))
-	}),
-}
-
-// warnIfProductionEnvironment is a best-effort UX nudge (Task 8,
-// engine_workspace_registration_plan.md): `workspace apply` can change
-// shared service policy and explicit activation state, so before running it we check the
-// Engine's /health echo of its --environment label and warn if it's
-// "production" (the default -- most Engines will hit this unless an
-// operator has explicitly labeled a non-production deployment). Never
-// blocks or fails the apply: any error here (offline Engine, older Engine
-// without the environment field, etc.) just means the warning is silently
-// skipped.
+// warnIfProductionEnvironment checks Engine's /health environment label before
+// workspace-mutating operations (`service apply`, `service add`) and prints a
+// best-effort warning when targeting a production deployment. Any error here
+// (offline Engine, older Engine without the environment field) fails open so
+// reviewed changes are never blocked.
 func warnIfProductionEnvironment(cmd *cobra.Command) {
 	client, err := getAPIClient()
+	// Missing client configuration fails open so advisory warnings never block mutations.
 	if err != nil {
 		return
 	}
 	health, err := client.Health()
+	// Unreachable or unlabelled health responses fail open rather than interrupting apply.
 	if err != nil || health == nil || health.Environment == "" {
 		return
 	}
@@ -231,7 +203,6 @@ var workspaceServiceCmd = &cobra.Command{
 
 var workspaceServiceVersionsCmd = newWorkspaceServiceCommand("versions <service-slug>", "List enabled service versions", "cli.workspace.service.versions", runWorkspaceServiceVersions)
 var workspaceServiceOperationsCmd = newWorkspaceServiceCommand("operations <service-slug>", "List or search enabled service operations", "cli.workspace.service.operations", runWorkspaceServiceOperationsWithFlagVersion)
-var workspaceServiceWebhooksCmd = newWorkspaceServiceCommand("webhooks <service-slug>", "List workspace webhook registrations", "cli.workspace.service.webhooks", runWorkspaceServiceWebhooks)
 var workspaceServiceAddCmd = &cobra.Command{
 	Use:   "add <service-query-or-slug> [service-query-or-slug...]",
 	Short: "Find and add services to the workspace",
@@ -529,50 +500,72 @@ func (err workspaceRemovalPreApplyError) Unwrap() error {
 	return err.cause
 }
 
+// workspaceRemovalConfigPublication snapshots one TypeScript service module so pre-commit force-removal errors can roll back edits or deletions safely.
 type workspaceRemovalConfigPublication struct {
 	path      string
 	previous  []byte
 	candidate []byte
+	deleted   bool
 	mode      os.FileMode
 }
 
-// captureWorkspaceRemovalConfig snapshots exact accepted bytes before a force command edits local desired state.
-func captureWorkspaceRemovalConfig(path string) (workspaceRemovalConfigPublication, error) {
-	path = workspaceConfigEditPath(path)
-	previous, err := os.ReadFile(path)
+// captureWorkspaceRemovalConfig snapshots exact accepted bytes for the service's TypeScript module before a force command edits or deletes it.
+func captureWorkspaceRemovalConfig(path, serviceName string) (workspaceRemovalConfigPublication, error) {
+	resolvedPath, _, err := resolveExistingServiceModule(path, serviceName)
+	// Resolve the exact owning TypeScript file before snapshotting bytes for rollback.
+	if err != nil {
+		return workspaceRemovalConfigPublication{}, err
+	}
+	previous, err := os.ReadFile(resolvedPath)
 	// Missing accepted bytes make speculative mutation and rollback unsafe.
 	if err != nil {
 		return workspaceRemovalConfigPublication{}, err
 	}
-	info, err := os.Stat(path)
+	info, err := os.Stat(resolvedPath)
 	// Original permissions are part of the exact local state restored on rejection.
 	if err != nil {
 		return workspaceRemovalConfigPublication{}, err
 	}
-	return workspaceRemovalConfigPublication{path: path, previous: previous, mode: info.Mode().Perm()}, nil
+	return workspaceRemovalConfigPublication{path: resolvedPath, previous: previous, mode: info.Mode().Perm()}, nil
 }
 
-// captureCandidate records the exact speculative bytes this invocation may later restore.
+// captureCandidate records the exact speculative bytes (or file deletion) this invocation may later restore.
 func (publication *workspaceRemovalConfigPublication) captureCandidate() error {
 	candidate, err := os.ReadFile(publication.path)
+	// Removing a service or its final version deletes the TypeScript module file outright.
+	if os.IsNotExist(err) {
+		publication.deleted = true
+		publication.candidate = nil
+		return nil
+	}
 	// Candidate bytes are required to prove rollback still owns the file.
 	if err != nil {
 		return err
 	}
+	publication.deleted = false
 	publication.candidate = candidate
 	return nil
 }
 
-// rollback restores accepted bytes only while the file still equals this invocation's speculative edit.
+// rollback restores accepted bytes only while the target path still matches this invocation's speculative edit or deletion.
 func (publication workspaceRemovalConfigPublication) rollback() error {
-	current, err := os.ReadFile(publication.path)
-	// An unreadable file cannot be safely compared or overwritten.
-	if err != nil {
-		return err
-	}
-	// A concurrent edit invalidates ownership of the file and must never be overwritten by rollback.
-	if !bytes.Equal(current, publication.candidate) {
-		return errors.New("workspace config changed after the removal attempt")
+	// If this invocation deleted the service module, ensure no concurrent creator occupied the path before restoring.
+	if publication.deleted {
+		if _, err := os.Stat(publication.path); err == nil {
+			return errors.New("workspace config changed after the removal attempt")
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	} else {
+		current, err := os.ReadFile(publication.path)
+		// An unreadable file cannot be safely compared or overwritten.
+		if err != nil {
+			return err
+		}
+		// A concurrent edit invalidates ownership of the file and must never be overwritten by rollback.
+		if !bytes.Equal(current, publication.candidate) {
+			return errors.New("workspace config changed after the removal attempt")
+		}
 	}
 	// Atomic replacement prevents readers from observing a partial restoration.
 	if err := atomicWriteFile(publication.path, publication.previous, publication.mode, nil); err != nil {
@@ -593,16 +586,18 @@ func workspaceRemovalRollbackSafe(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.CommitState == "not_committed"
 }
 
+// runWorkspaceServiceDelete removes one local service TypeScript module and optionally applies a forced Engine removal.
 func runWorkspaceServiceDelete(cmd *cobra.Command, serviceSlug string) error {
 	targetServiceID := ""
 	var publication workspaceRemovalConfigPublication
+	// Capture immutable identity and rollback bytes before deleting the local module in --force mode.
 	if workspaceServiceRemoveForce {
 		var err error
 		targetServiceID, err = resolveForceRemoveServiceID(serviceSlug)
 		if err != nil {
 			return err
 		}
-		publication, err = captureWorkspaceRemovalConfig(ConfigFile)
+		publication, err = captureWorkspaceRemovalConfig(ConfigFile, serviceSlug)
 		if err != nil {
 			return err
 		}
@@ -618,7 +613,7 @@ func runWorkspaceServiceDelete(cmd *cobra.Command, serviceSlug string) error {
 		if err := publication.captureCandidate(); err != nil {
 			return err
 		}
-		if err := runForceRemoveWorkspace(cmd.OutOrStdout(), targetServiceID, serviceSlug, "", true); err != nil {
+		if err := runForceRemoveWorkspace(cmd.OutOrStdout(), publication.path, targetServiceID, serviceSlug, "", true); err != nil {
 			// Only a proven pre-commit outcome authorizes restoring the exact bytes replaced by this command.
 			rollbackSafe := workspaceRemovalRollbackSafe(err)
 			if rollbackSafe {
@@ -652,9 +647,8 @@ func runWorkspaceServiceVersionAdd(cmd *cobra.Command, serviceSlug, version stri
 	span := trace.SpanFromContext(ctx)
 
 	if version == "latest" {
-		// Why: Resolving "latest" eagerly before writing to the workspace config ensures
-		// that the workspace remains deterministic. If we stored "latest" in the YAML directly,
-		// the same workspace configuration would drift silently as new registry versions are published.
+		// Why: Resolving "latest" eagerly before writing to the TypeScript service config ensures
+		// that the workspace remains deterministic and never drifts silently as new registry versions publish.
 		client, err := getAPIClient()
 		if err != nil {
 			return err
@@ -708,7 +702,7 @@ func runWorkspaceServiceVersionDelete(cmd *cobra.Command, serviceSlug, version s
 				return err
 			}
 		}
-		publication, err = captureWorkspaceRemovalConfig(ConfigFile)
+		publication, err = captureWorkspaceRemovalConfig(ConfigFile, serviceSlug)
 		// Without exact accepted bytes the command cannot guarantee safe rollback.
 		if err != nil {
 			return err
@@ -729,7 +723,7 @@ func runWorkspaceServiceVersionDelete(cmd *cobra.Command, serviceSlug, version s
 			return err
 		}
 		// Canonical plan/apply is the only remote mutation path.
-		if err := runForceRemoveWorkspace(cmd.OutOrStdout(), targetServiceID, serviceSlug, version, allowWholeService); err != nil {
+		if err := runForceRemoveWorkspace(cmd.OutOrStdout(), publication.path, targetServiceID, serviceSlug, version, allowWholeService); err != nil {
 			// Ambiguous apply outcomes retain local intent so a completed Engine mutation is never silently reversed.
 			rollbackSafe := workspaceRemovalRollbackSafe(err)
 			// Only authoritative pre-commit outcomes permit restoration.
@@ -751,23 +745,19 @@ func runWorkspaceServiceVersionDelete(cmd *cobra.Command, serviceSlug, version s
 	return nil
 }
 
-// workspaceVersionRemovalDeletesService determines whether the exact local edit will remove its service entry.
+// workspaceVersionRemovalDeletesService determines whether removing version will delete the owning TypeScript module.
 func workspaceVersionRemovalDeletesService(path, serviceName, version string) (bool, error) {
-	cfg, err := loadWorkspaceConfigForEdit(path)
-	// Parsing errors cannot support reliable destructive-scope inference.
+	_, decl, err := resolveExistingServiceModule(path, serviceName)
+	// Parsing errors or missing service declarations cannot support destructive-scope inference.
 	if err != nil {
 		return false, err
 	}
-	service, exists := cfg.Services[serviceName]
-	// Missing services remain ordinary edit errors rather than triggering remote scope checks.
-	if !exists {
-		return false, fmt.Errorf("service %s is not in this workspace config", serviceName)
-	}
+	versions := normalizedLocalDeclVersions(decl)
 	// A stale version cannot become authority for whole-service approval.
-	if !configWorkspaceServiceHasVersion(service, version) {
+	if !versionsContainName(versions, version) {
 		return false, fmt.Errorf("version %s of service %s is not in this workspace config", version, serviceName)
 	}
-	return len(service.Versions) == 1, nil
+	return len(versions) == 1, nil
 }
 
 // verifySoleLiveWorkspaceVersion proves whole-service removal is equivalent to the requested exact version removal.
@@ -895,71 +885,6 @@ func readWorkspaceServiceOperations(cmd *cobra.Command, client *cliapi.Client, s
 	// preserves the existing full-list behavior when the user is browsing
 	// rather than searching a server-paginated endpoint set.
 	return client.ServiceOperations(serviceID, version)
-}
-
-// runWorkspaceServiceWebhooks shares the UI registration page API while retaining service-scoped CLI output.
-func runWorkspaceServiceWebhooks(cmd *cobra.Command, serviceSlug string) error {
-	client, err := getAPIClient()
-	// Missing local connection settings must fail before discovery.
-	if err != nil {
-		return err
-	}
-	serviceID, err := resolveServiceIDFromSlug(client, serviceSlug)
-	// Registration reads require an unambiguous service identity.
-	if err != nil {
-		return err
-	}
-	// Confirms the service is actually enabled in this workspace (not just
-	// visible in the Registry) before asking the Engine for its webhooks --
-	// same membership check runWorkspaceServiceOperations already does.
-	if _, err := workspaceServiceByID(client, serviceID, serviceSlug); err != nil {
-		return err
-	}
-	page, err := client.ListWorkspaceWebhookPage(serviceID, workspaceWebhookListQuery, workspaceWebhookListFlags.pageOptions())
-	// A failed authorized page read must not appear as an empty service.
-	if err != nil {
-		return err
-	}
-	results := workspaceWebhookResults(page.Items)
-	// Preserve the service command's existing JSON array shape.
-	if wantsJSON(cmd) {
-		return writeJSON(cmd, results)
-	}
-	// A zero total is an empty service; an empty later page may simply exceed the result range.
-	if len(results) == 0 && page.Total == 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "No webhook registrations for service %s.\n", serviceSlug)
-		return nil
-	}
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 8, 2, ' ', 0)
-	// SIGNATURE is "set"/"none" only -- never the secret value -- so a user
-	// can tell at a glance whether a registration verifies its provider's
-	// signature without a second lookup.
-	fmt.Fprintln(w, "LABEL\tURL\tSIGNATURE\tCREATED_AT")
-	for _, webhook := range results {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", webhook.Label, webhook.URL, webhook.Signature, webhook.CreatedAt)
-	}
-	// Surface output failures before reporting a complete page.
-	if err := w.Flush(); err != nil {
-		return err
-	}
-	printWebhookPageSummary(cmd, page, workspaceWebhookListFlags.Offset)
-	return nil
-}
-
-type workspaceWebhookResult struct {
-	Label     string `json:"label"`
-	URL       string `json:"url"`
-	Signature string `json:"signature"`
-	CreatedAt string `json:"created_at"`
-}
-
-// workspaceWebhookResults uses only Engine-projected public URLs; managed delivery never gets a fabricated ingress URL.
-func workspaceWebhookResults(webhooks []cliapi.WorkspaceWebhookListing) []workspaceWebhookResult {
-	results := make([]workspaceWebhookResult, 0, len(webhooks))
-	for _, webhook := range webhooks {
-		results = append(results, workspaceWebhookResult{Label: webhook.Label, URL: webhook.CallbackURL, Signature: webhook.Signature, CreatedAt: webhook.CreatedAt})
-	}
-	return results
 }
 
 var workspaceServiceConnectBucket string
@@ -1144,11 +1069,11 @@ func printWorkspaceServiceVersions(out io.Writer, service cliapi.WorkspaceServic
 	}
 }
 
+// resolveForceRemoveServiceID resolves the immutable Registry UUID for a forced service or version removal.
 func resolveForceRemoveServiceID(serviceName string) (string, error) {
-	if cfg, err := loadWorkspaceConfigForEdit(ConfigFile); err == nil {
-		if service := cfg.Services[serviceName]; service.ServiceID != "" {
-			return service.ServiceID, nil
-		}
+	// Prefer an already-recorded serviceId from the local TypeScript module when present.
+	if _, decl, err := resolveExistingServiceModule(ConfigFile, serviceName); err == nil && decl.ServiceID != "" {
+		return decl.ServiceID, nil
 	}
 	if _, err := uuid.Parse(serviceName); err == nil {
 		return serviceName, nil
@@ -1178,15 +1103,15 @@ func workspaceServiceMatchesReference(service cliapi.WorkspaceService, reference
 }
 
 // runForceRemoveWorkspace plans, discloses, and applies one explicitly approved destructive workspace removal.
-func runForceRemoveWorkspace(out io.Writer, serviceID, serviceLabel, version string, allowWholeService bool) error {
+func runForceRemoveWorkspace(out io.Writer, targetPath, serviceID, serviceLabel, version string, allowWholeService bool) error {
 	client, err := getAPIClient()
 	// Client setup failure precedes both remote planning and workspace mutation.
 	if err != nil {
 		return workspaceRemovalPreApplyError{cause: err}
 	}
-	// Standalone edits default to the same project-local workspace file created by init.
-	cfg, err := configfile.ParseFile(workspaceConfigEditPath(ConfigFile))
-	// The just-authored desired document must remain parseable before it can be reviewed.
+	// Compose remaining TypeScript service modules in the owning directory (yielding empty services when the last module was removed).
+	cfg, err := configfile.LoadWorkspaceFromServiceDir(filepath.Dir(targetPath))
+	// The remaining desired TypeScript modules must remain parseable before the removal can be reviewed.
 	if err != nil {
 		return workspaceRemovalPreApplyError{cause: err}
 	}
@@ -1266,7 +1191,7 @@ func printForceRemoveWorkspacePlanEffects(out io.Writer, actions []map[string]an
 	return nil
 }
 
-// applyForceRemoveWorkspacePlan reuses ordinary apply material collection without restoring provider credentials to YAML.
+// applyForceRemoveWorkspacePlan reuses ordinary apply material collection without restoring provider credentials to config files.
 func applyForceRemoveWorkspacePlan(client *cliapi.Client, cfg *configfile.ParsedConfig, planResp *cliapi.ConfigPlanResponse) error {
 	profileMaterials, err := workspaceProfileMaterials(cfg)
 	// Local material resolution fails before the apply request crosses the transport boundary.
@@ -1376,22 +1301,15 @@ func actionMatchesRemoval(action map[string]any, serviceID string, version strin
 func init() {
 	RootCmd.AddCommand(workspaceCmd)
 
-	workspaceCmd.AddCommand(workspacePlanCmd)
-	workspacePlanCmd.Flags().BoolVar(&workspacePlanJSON, "json", false, "Print plan result JSON, including summary and notifications")
-	workspacePlanCmd.Flags().StringVar(&workspacePlanReceiptOut, "receipt-out", "", "Write the plan receipt to a specific path")
-	workspaceCmd.AddCommand(workspaceApplyCmd)
-	workspaceApplyCmd.Flags().StringVar(&workspaceApplyPlanID, "plan-id", "", "Apply a specific remote plan ID")
-	workspaceApplyCmd.Flags().StringVar(&workspaceApplyReceiptPath, "receipt", "", "Read a specific plan receipt")
-
 	workspaceCmd.AddCommand(workspaceServicesCmd)
 	workspaceServicesListCmd.Flags().BoolVarP(&workspaceServicesListInteractive, "interactive", "i", false, "Interactive service selection")
 	workspaceServicesListCmd.Flags().StringVarP(&workspaceServicesListQuery, "search", "", "", "Filter visible workspace services by name or slug")
-	addJSONOutputFlag(workspaceServicesListCmd, workspaceHasCmd, workspaceServiceVersionsCmd, workspaceServiceOperationsCmd, workspaceServiceWebhooksCmd)
+	addJSONOutputFlag(workspaceServicesListCmd, workspaceHasCmd, workspaceServiceVersionsCmd, workspaceServiceOperationsCmd)
 	workspaceServicesCmd.AddCommand(workspaceServicesListCmd)
 	workspaceCmd.AddCommand(workspaceServiceCmd)
 	workspaceCmd.AddCommand(workspaceHasCmd)
 
-	workspaceServiceCmd.AddCommand(workspaceServiceVersionsCmd, workspaceServiceOperationsCmd, workspaceServiceWebhooksCmd, workspaceServiceAddCmd, workspaceServiceConnectCmd, workspaceServiceDeleteCmd, workspaceServiceDeprecateCmd, workspaceServiceVersionCmd)
+	workspaceServiceCmd.AddCommand(workspaceServiceVersionsCmd, workspaceServiceOperationsCmd, workspaceServiceAddCmd, workspaceServiceConnectCmd, workspaceServiceDeleteCmd, workspaceServiceDeprecateCmd, workspaceServiceVersionCmd)
 	workspaceServiceVersionCmd.AddCommand(workspaceServiceVersionAddCmd, workspaceServiceVersionDeleteCmd, workspaceServiceVersionDeprecateCmd)
 
 	workspaceServiceOperationsCmd.Flags().StringVar(&workspaceServiceOperationsVersion, "version", "", "Enabled version; omitted uses the latest enabled version")

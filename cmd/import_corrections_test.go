@@ -28,41 +28,18 @@ func TestDiscoveryCorrectionReview(t *testing.T) {
 	}
 }
 
-// TestImportCorrectionsHumanReview distinguishes deterministic repairs from incomplete schemas before apply.
+// TestImportCorrectionsHumanReview distinguishes deterministic repairs, suggestions, and incomplete schemas before apply.
 func TestImportCorrectionsHumanReview(t *testing.T) {
 	var output strings.Builder
 	printImportDiagnostics(&output, []api.SpecImportDiagnostic{
 		{Message: "Moved the required flag.", Pointer: "/paths/~1cover/put/requestBody", Disposition: "repaired", Correction: &api.SpecImportCorrection{Rule: "scalar_body_required", Version: "1"}},
 		{Message: "Error body remains unspecified.", Pointer: "/paths/~1webhooks/post/responses/400", Disposition: "incomplete", Correction: &api.SpecImportCorrection{Rule: "missing_error_schema", Version: "1"}},
+		{Message: "Change required.", Pointer: "/paths/~1items/post", Disposition: "suggested", Correction: &api.SpecImportCorrection{Rule: "required", Version: "1"}},
 	})
-	for _, expected := range []string{"Corrected: Moved the required flag.", "Unspecified: Error body remains unspecified.", "/paths/~1cover/put/requestBody", "rule scalar_body_required v1"} {
-		// Users must see both the actual correction and any retained limitation.
+	for _, expected := range []string{"Corrected: Moved the required flag.", "Unspecified: Error body remains unspecified.", "Suggested: Change required.", "/paths/~1cover/put/requestBody", "rule scalar_body_required v1"} {
+		// Users must see completed corrections, suggested authoring changes, and retained limitations separately.
 		if !strings.Contains(output.String(), expected) {
 			t.Fatalf("missing %q: %s", expected, output.String())
 		}
-	}
-}
-
-// TestReportOnlyReceiptRequiresAcknowledgement prevents older Registries from silently applying repairs.
-func TestReportOnlyReceiptRequiresAcknowledgement(t *testing.T) {
-	request := api.SpecImportPlanRequest{RepairMode: "report_only"}
-	response := &api.SpecImportPlanResponse{ReviewHash: "review"}
-	// Missing acknowledgement is unsafe even when an older server returns a valid review hash.
-	if normalizeAndValidateImportPlanResponse(request, response) == nil {
-		t.Fatal("accepted ignored report-only")
-	}
-	response.RepairMode = "report_only"
-	// Acknowledged mode must survive local receipt persistence.
-	if err := normalizeAndValidateImportPlanResponse(request, response); err != nil {
-		t.Fatal(err)
-	}
-	if newImportPlanReceipt(response).RepairMode != "report_only" {
-		t.Fatal("lost receipt mode")
-	}
-	var output strings.Builder
-	printImportDiagnostics(&output, []api.SpecImportDiagnostic{{Message: "Change required.", Disposition: "suggested", Correction: &api.SpecImportCorrection{Rule: "required", Version: "1"}}})
-	// Human output cannot imply report-only modified the provider's definition.
-	if !strings.Contains(output.String(), "Suggested:") || strings.Contains(output.String(), "Corrected:") {
-		t.Fatal(output.String())
 	}
 }

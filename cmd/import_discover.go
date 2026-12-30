@@ -27,7 +27,6 @@ var (
 	importDiscoverURL              string
 	importDiscoverSessionID        string
 	importDiscoverVersion          string
-	importDiscoverSourceMode       string
 	importDiscoverWorkers          int
 	importDiscoverMaxPages         int
 	importDiscoverMaxDepth         int
@@ -53,20 +52,20 @@ var (
 	discoveryBrowserInteractive = func() bool { return isTerminal(os.Stdin) }
 )
 
-// importDiscoverCmd starts the reviewed source-discovery workflow without creating a service.
+// importDiscoverCmd starts the reviewed docs-discovery workflow without creating a service.
 var importDiscoverCmd = &cobra.Command{
 	Use:   "discover",
-	Short: "Discover and review an API contract from a provider URL",
-	Long: `Find a machine-readable specification first and otherwise crawl admitted API
-documentation pages. Fused shows discovered operations and optional x-fused-*
-proposals before producing an ordinary import plan. This command never applies
-the plan; run "fused-cli import apply" after review.`,
+	Short: "Discover and review an API contract from API documentation",
+	Long: `Crawl admitted API documentation pages to extract a service contract. Fused
+shows discovered operations and optional x-fused-* proposals before producing
+an import plan receipt. This command never applies the plan; run
+"fused-cli service import apply" after review.`,
 	Args: cobra.NoArgs,
-	RunE: WithTelemetry("cli.import.discover", func(cmd *cobra.Command, _ []string) error {
+	RunE: WithTelemetry("cli.service.import.discover", func(cmd *cobra.Command, _ []string) error {
 		return runImportDiscovery(cmd, importDiscoveryOptions{
 			name: importDiscoverName, slug: importDiscoverSlug, sourceURL: importDiscoverURL,
 			sessionID: importDiscoverSessionID,
-			version:   importDiscoverVersion, sourceMode: importDiscoverSourceMode,
+			version:   importDiscoverVersion,
 			requestedWorkers: importDiscoverWorkers, maxPages: importDiscoverMaxPages,
 			maxDepth: importDiscoverMaxDepth, selectors: importDiscoverSelect,
 			selectAll: importDiscoverAll, acceptedProposals: importDiscoverAcceptProposal,
@@ -78,14 +77,13 @@ the plan; run "fused-cli import apply" after review.`,
 	}),
 }
 
-// importDiscoveryOptions captures presentation choices while Registry remains authoritative for admission.
+// importDiscoveryOptions captures presentation choices while Registry remains authoritative for docs admission.
 type importDiscoveryOptions struct {
 	name              string
 	slug              string
 	sourceURL         string
 	sessionID         string
 	version           string
-	sourceMode        string
 	requestedWorkers  int
 	maxPages          int
 	maxDepth          int
@@ -113,15 +111,14 @@ type discoverySessionRunner struct {
 	reviewLinkPresented       bool
 }
 
-// init registers the breaking discovery command and intentionally omits the former docs command.
+// init mounts the docs-only discovery command under `service import`.
 func init() {
-	importCmd.AddCommand(importDiscoverCmd)
+	serviceImportCmd.AddCommand(importDiscoverCmd)
 	importDiscoverCmd.Flags().StringVar(&importDiscoverName, "name", "", "Service name (required unless --session is used)")
 	importDiscoverCmd.Flags().StringVar(&importDiscoverSlug, "slug", "", "Service slug to create or update (required unless --session is used)")
-	importDiscoverCmd.Flags().StringVar(&importDiscoverURL, "url", "", "Provider specification or documentation URL (required unless --session is used)")
+	importDiscoverCmd.Flags().StringVar(&importDiscoverURL, "url", "", "API documentation URL (required unless --session is used)")
 	importDiscoverCmd.Flags().StringVar(&importDiscoverSessionID, "session", "", "Resume an existing discovery session instead of starting one")
 	importDiscoverCmd.Flags().StringVar(&importDiscoverVersion, "version", "", "Provider version when it cannot be discovered")
-	importDiscoverCmd.Flags().StringVar(&importDiscoverSourceMode, "source-mode", "auto", "Source admission mode: auto, spec, or docs")
 	importDiscoverCmd.Flags().IntVar(&importDiscoverWorkers, "workers", 0, "Requested extraction workers; Registry clamps to its configured pool")
 	importDiscoverCmd.Flags().IntVar(&importDiscoverMaxPages, "max-pages", 0, "Requested documentation page ceiling; Registry clamps it")
 	importDiscoverCmd.Flags().IntVar(&importDiscoverMaxDepth, "max-depth", 0, "Requested documentation crawl depth; Registry clamps it")
@@ -191,19 +188,19 @@ func validateImportDiscoveryOptions(options importDiscoveryOptions) error {
 	return validateDiscoveryEnrichmentOptions(options)
 }
 
-// validateDiscoveryIdentityOptions requires the service and source identity needed before admission.
+// validateDiscoveryIdentityOptions requires the service and docs URL identity needed before admission.
 func validateDiscoveryIdentityOptions(options importDiscoveryOptions) error {
+	// Resuming an existing session validates session constraints instead of start fields.
 	if options.sessionID != "" {
 		return validateDiscoveryResumeOptions(options)
 	}
+	// Starting a new docs crawl requires both display name and unique service slug.
 	if strings.TrimSpace(options.name) == "" || strings.TrimSpace(options.slug) == "" {
 		return errors.New("--name and --slug are required")
 	}
+	// Registry crawls only bounded HTTP(S) documentation origins.
 	if !isURL(strings.TrimSpace(options.sourceURL)) {
 		return errors.New("--url must be an http(s) URL")
-	}
-	if !validDiscoverySourceMode(options.sourceMode) {
-		return errors.New("--source-mode must be auto, spec, or docs")
 	}
 	return nil
 }
@@ -238,13 +235,11 @@ func validateDiscoveryResumeIdentity(options importDiscoveryOptions) error {
 }
 
 // validateDiscoveryResumeScheduling prevents client flags from appearing to
-// alter worker, crawl, or source decisions already sealed in revision one.
+// alter worker or crawl decisions already sealed in revision one.
 func validateDiscoveryResumeScheduling(options importDiscoveryOptions) error {
+	// Worker and crawl ceilings are immutable once revision one starts.
 	if options.requestedWorkers != 0 || options.maxPages != 0 || options.maxDepth != 0 {
 		return errors.New("--session cannot change Registry-owned worker or crawl limits")
-	}
-	if strings.ToLower(strings.TrimSpace(options.sourceMode)) != "auto" {
-		return errors.New("--session cannot change the source admission mode")
 	}
 	return nil
 }
@@ -276,20 +271,10 @@ func validateDiscoveryEnrichmentOptions(options importDiscoveryOptions) error {
 	return nil
 }
 
-// validDiscoverySourceMode admits only the Registry-owned source strategy vocabulary.
-func validDiscoverySourceMode(value string) bool {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "auto", "spec", "docs":
-		return true
-	default:
-		return false
-	}
-}
-
 // recordDiscoveryTelemetry records bounded option metadata without source URLs or contract content.
 func recordDiscoveryTelemetry(ctx context.Context, options importDiscoveryOptions) {
 	trace.SpanFromContext(ctx).SetAttributes(
-		attribute.String("source_mode", strings.ToLower(strings.TrimSpace(options.sourceMode))),
+		attribute.String("source_mode", "docs"),
 		attribute.Int("requested_workers", options.requestedWorkers),
 		attribute.Int("requested_max_pages", options.maxPages),
 		attribute.Int("requested_max_depth", options.maxDepth),
@@ -298,12 +283,12 @@ func recordDiscoveryTelemetry(ctx context.Context, options importDiscoveryOption
 	)
 }
 
-// discoveryStartRequest maps CLI flags to the single shared Registry start shape.
+// discoveryStartRequest maps CLI flags to the docs-only Registry discovery start shape.
 func discoveryStartRequest(options importDiscoveryOptions) cliapi.DiscoveryStartRequest {
 	req := cliapi.DiscoveryStartRequest{
 		Name: strings.TrimSpace(options.name), Slug: strings.TrimSpace(options.slug),
 		Version: strings.TrimSpace(options.version), SourceURL: strings.TrimSpace(options.sourceURL),
-		SourceMode: strings.ToLower(strings.TrimSpace(options.sourceMode)), RequestedWorkers: options.requestedWorkers,
+		SourceMode: "docs", RequestedWorkers: options.requestedWorkers,
 		Crawl: cliapi.DiscoveryCrawlRequest{MaxPages: options.maxPages, MaxDepth: options.maxDepth},
 	}
 	// Cloud Registry imports from Hybrid Engines require explicit public visibility.
@@ -998,7 +983,7 @@ func (runner *discoverySessionRunner) finish(snapshot *cliapi.DiscoverySnapshot)
 	if payload.ImportPlan != nil {
 		printImportDiagnostics(runner.cmd.OutOrStdout(), payload.ImportPlan.Diagnostics)
 	}
-	fmt.Fprintf(runner.cmd.OutOrStdout(), "Import plan ready: %s\nReview hash: %s\nReceipt: %s\nRun `fused-cli import apply` to create or update the service.\n", payload.Plan.PlanID, payload.Plan.ReviewHash, path)
+	fmt.Fprintf(runner.cmd.OutOrStdout(), "Import plan ready: %s\nReview hash: %s\nReceipt: %s\nRun `fused-cli service import apply` to create or update the service.\n", payload.Plan.PlanID, payload.Plan.ReviewHash, path)
 	return nil
 }
 

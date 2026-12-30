@@ -51,9 +51,6 @@ func TestNoInputStopsPromptingHelpersBeforeSideEffects(t *testing.T) {
 	NoInput = true
 	t.Cleanup(func() { NoInput = oldNoInput })
 
-	if _, _, err := selectSDKOperationsInteractively("missing.yaml", ""); err == nil {
-		t.Fatal("expected SDK prompt to be rejected before reading config")
-	}
 	if _, err := resolveExplicitBucketID("production"); err == nil {
 		t.Fatal("expected bucket names to be rejected before any lookup or prompt")
 	}

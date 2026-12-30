@@ -7,31 +7,25 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Usefused/cli/internal/configfile"
 )
 
-// TestWorkspaceServiceVersionAddLatest verifies that workspace service version add latest.
+// TestWorkspaceServiceVersionAddLatest verifies `service version add <slug> latest` resolves latest eagerly into fused/services/<slug>.ts.
 func TestWorkspaceServiceVersionAddLatest(t *testing.T) {
 	dir := t.TempDir()
+	servicePath := writeSprintConfig(t, dir, "fused/services/plunk.ts", `
+import { service } from "@fused/services";
 
-	// Create a dummy workspace.yaml
-	workspaceYAML := `kind: workspace
-api_version: v1
-services:
-  plunk:
-    service_id: svc-plunk
-    versions:
-      - version: 1.0.0
-`
-	fusedDir := filepath.Join(dir, ".fused")
-	if err := os.Mkdir(fusedDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fusedDir, "workspace.yaml"), []byte(workspaceYAML), 0644); err != nil {
-		t.Fatal(err)
-	}
+export default service("plunk", {
+  serviceId: "svc-plunk",
+  version: "1.0.0",
+});
+`)
 
 	var sawLatestQuery bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Serve Registry latest-version lookup for plunk.
 		switch r.URL.Path {
 		case "/graphql":
 			body := decodeTestGraphQLBody(t, r)
@@ -50,8 +44,9 @@ services:
 	}))
 	defer server.Close()
 
-	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "version", "add", "plunk", "latest", "-f", filepath.Join(dir, ".fused", "workspace.yaml")})
+	out := runCommandInDirOutput(t, dir, server.URL, []string{"service", "version", "add", "plunk", "latest", "-f", servicePath})
 
+	// Latest lookup must execute eagerly so "latest" is never persisted in TypeScript config.
 	if !sawLatestQuery {
 		t.Fatal("expected GetServiceLatestVersion request")
 	}
@@ -62,13 +57,17 @@ services:
 		t.Fatalf("expected added version output, got %q", out)
 	}
 
-	// Verify workspace.yaml has the resolved version
-	data, err := os.ReadFile(filepath.Join(fusedDir, "workspace.yaml"))
+	// Verify rendered fused/services/plunk.ts parses cleanly and contains both 1.0.0 and 1.1.0.
+	data, err := os.ReadFile(servicePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := string(data)
-	if !strings.Contains(content, "version: 1.0.0") || !strings.Contains(content, "version: 1.1.0") {
-		t.Fatalf("expected both 1.0.0 and 1.1.0 in workspace.yaml, got:\n%s", content)
+	parsed, err := configfile.Parse(data, filepath.Base(servicePath))
+	if err != nil {
+		t.Fatalf("Parse updated TS module: %v\n%s", err, data)
+	}
+	versions := parsed.Workspace.Services["plunk"].Versions
+	if len(versions) != 2 || versions[0].Version != "1.0.0" || versions[1].Version != "1.1.0" {
+		t.Fatalf("expected versions [1.0.0, 1.1.0], got %+v\n%s", versions, data)
 	}
 }

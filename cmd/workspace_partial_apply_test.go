@@ -2,8 +2,10 @@ package cmd
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -43,13 +45,13 @@ func TestWorkspacePartialApplyReportsFailureAndResumesSamePlan(t *testing.T) {
 	receipt := planReceipt{PlanID: "plan-1", SourceHash: "reviewed-hash"}
 	var result error
 	// Capture the real human output to guard against an unconditional success message.
-	output := captureStdout(t, func() { result = applyWorkspaceConfig(client, cfg, receipt, &workspaceApplyPayload{}) })
+	output := captureStdout(t, func() { result = applyWorkspaceConfig(client, cfg, receipt, &workspaceApplyPayload{}, nil) })
 	// Reject an invalid fixture or outcome rather than accepting unproven recovery behavior.
 	if result == nil || !strings.Contains(output, "service:a: succeeded") || !strings.Contains(output, "service:b: failed") || strings.Contains(output, "Successfully applied") {
 		t.Fatalf("misleading partial output: %q error=%v", output, result)
 	}
 	// Reusing the same receipt is the complete retry interface; no new flag is necessary.
-	output = captureStdout(t, func() { result = applyWorkspaceConfig(client, cfg, receipt, &workspaceApplyPayload{}) })
+	output = captureStdout(t, func() { result = applyWorkspaceConfig(client, cfg, receipt, &workspaceApplyPayload{}, nil) })
 	// Reject an invalid fixture or outcome rather than accepting unproven recovery behavior.
 	if result != nil || !strings.Contains(output, "Successfully applied") || calls != 2 {
 		t.Fatalf("resume failed: %q %v calls=%d", output, result, calls)
@@ -60,7 +62,7 @@ func TestWorkspacePartialApplyReportsFailureAndResumesSamePlan(t *testing.T) {
 func TestWorkspacePartialRegistryFailure(t *testing.T) {
 	for _, tc := range []struct{ status, code, reason, recovery string }{
 		{"running", "needs_reconciliation", "registry_timeout", "verify the reviewed Registry changes"},
-		{"failed", "visibility_rejected", "registry_http_403", "run workspace plan again"},
+		{"failed", "visibility_rejected", "registry_http_403", "run service plan again"},
 	} {
 		// Exercise the same CLI path with both kinds of durable Registry receipts.
 		t.Run(tc.status, func(t *testing.T) {
@@ -74,7 +76,7 @@ func TestWorkspacePartialRegistryFailure(t *testing.T) {
 			var err error
 			// Capture the command's real output as well as its non-success exit path.
 			output := captureStdout(t, func() {
-				err = applyWorkspaceConfig(client, &configfile.ParsedConfig{ConfigKey: "workspace"}, planReceipt{PlanID: "plan-1", SourceHash: "reviewed"}, &workspaceApplyPayload{})
+				err = applyWorkspaceConfig(client, &configfile.ParsedConfig{ConfigKey: "workspace"}, planReceipt{PlanID: "plan-1", SourceHash: "reviewed"}, &workspaceApplyPayload{}, nil)
 			})
 			// Operators need the target, cause and appropriate next step without any raw failure body.
 			if err == nil || !strings.Contains(err.Error(), tc.recovery) ||
@@ -84,4 +86,27 @@ func TestWorkspacePartialRegistryFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// captureStdout temporarily redirects os.Stdout so tests can inspect direct fmt.Print output safely.
+func captureStdout(t *testing.T, run func()) string {
+	t.Helper()
+	oldStdout := os.Stdout
+	reader, writer, err := os.Pipe()
+	// Pipe setup failure invalidates stdout assertions immediately.
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = writer
+	t.Cleanup(func() { os.Stdout = oldStdout })
+	run()
+	// Restore stdout before draining the pipe so subsequent test logs work normally.
+	os.Stdout = oldStdout
+	_ = writer.Close()
+	data, err := io.ReadAll(reader)
+	// Read failure means captured output is incomplete.
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }

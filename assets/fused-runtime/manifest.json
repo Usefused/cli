@@ -2,7 +2,7 @@
   "name": "@fused/runtime",
   "version": "0.1.0",
   "filename": "fused-runtime-0.1.0.tgz",
-  "sha256": "1cf9758aebb7ddece944e5e64f402b1563aad35453188e2d1c93b4e829608748",
+  "sha256": "b781ce004e596dbd17979546c66c5e779a5ff6d30c29cdfcddf0d18e260ba84a",
   "source": "Usefused/engine:runtime/sdk",
-  "sourceSha256": "8f5870d2db318519f2c0fe6ff53055782a7d16f03acce00cba11e4de852c6dae"
+  "sourceSha256": "3d01d24833e72883b3318811c793f89f3f632cd476d853da967016d8466b35de"
 }

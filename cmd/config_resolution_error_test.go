@@ -12,7 +12,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// TestConfigResolutionDiagnosticReachesJSON proves the MCP HTTP error survives
+// TestConfigResolutionDiagnosticReachesJSON proves Capability App HTTP errors survive
 // command wrapping and the CLI's reviewed JSON projection unchanged.
 func TestConfigResolutionDiagnosticReachesJSON(t *testing.T) {
 	// The fixture reproduces the Engine response without persisting any plan.
@@ -22,7 +22,7 @@ func TestConfigResolutionDiagnosticReachesJSON(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"code":"config_service_unresolved","message":"Service references could not be resolved.","category":"validation","retryable":false,"details":{"server_detail":"Unresolved service references: \"google-drive\"."},"remediation":"Run fused-cli service list to check available service slugs."}}`))
 	}))
 	defer server.Close()
-	_, planErr := cliapi.NewClient(server.URL, "fixture-key").PlanMCPConfig(cliapi.DesiredConfigPlanIntent{Config: json.RawMessage(`{}`)})
+	_, planErr := cliapi.NewClient(server.URL, "fixture-key").PlanUnifiedAppConfig(cliapi.DesiredConfigPlanIntent{Config: json.RawMessage(`{}`)})
 	command := &cobra.Command{Use: "plan"}
 	addJSONOutputFlag(command)
 	// Exercise the same structured-output switch as the real plan command.
@@ -31,7 +31,7 @@ func TestConfigResolutionDiagnosticReachesJSON(t *testing.T) {
 	}
 	var out bytes.Buffer
 	// Stage wrapping must preserve the underlying Engine error for JSON projection.
-	if err := writeCommandError(&out, command, fmt.Errorf("failed to plan MCP fixture: %w", planErr)); err != nil {
+	if err := writeCommandError(&out, command, fmt.Errorf("failed to plan Capability App fixture: %w", planErr)); err != nil {
 		t.Fatal(err)
 	}
 	var envelope jsonErrorEnvelope

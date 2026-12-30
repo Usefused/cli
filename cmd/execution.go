@@ -8,99 +8,68 @@ import (
 
 	"github.com/Usefused/cli/internal/api"
 	"github.com/Usefused/cli/internal/configfile"
-	"github.com/google/uuid"
-	"github.com/spf13/cobra"
 )
 
-var unifiedCmd = &cobra.Command{Use: "unified-app", Short: "Manage hosted Unified Apps", Args: cobra.NoArgs, RunE: requireSubcommand}
-
-var unifiedPlanCmd = &cobra.Command{
-	Use: "plan", Short: "Plan a Unified App", Args: cobra.NoArgs,
-	RunE: WithTelemetry("cli.unified.plan", func(cmd *cobra.Command, _ []string) error {
-		// Planning reads the single TypeScript declaration without rewriting local authoring files.
-		jsonOut, _ := cmd.Flags().GetBool("json")
-		receiptOut, _ := cmd.Flags().GetString("receipt-out")
-		ownerTeam, _ := cmd.Flags().GetString("owner-team")
-		return runConfigPlan(planOptions{filter: filterUnified, jsonOut: jsonOut, receiptOut: receiptOut, ownerTeamSlug: ownerTeam,
-			output: cmd.OutOrStdout(), auditCtx: cmd.Context(), auditAction: cmd.CommandPath()})
-	}),
-}
-
-var unifiedApplyCmd = &cobra.Command{
-	Use: "apply", Short: "Apply a Unified App plan", Args: cobra.NoArgs,
-	RunE: WithTelemetry("cli.unified.apply", func(cmd *cobra.Command, _ []string) error {
-		jsonOut, _ := cmd.Flags().GetBool("json")
-		planID, _ := cmd.Flags().GetString("plan-id")
-		receiptPath, _ := cmd.Flags().GetString("receipt")
-		return runConfigApply(withApplyAudit(cmd, applyOptions{filter: filterUnified, jsonOut: jsonOut,
-			planID: planID, receiptPath: receiptPath, output: cmd.OutOrStdout()}))
-	}),
-}
-
-// unifiedApplyOutput reports App identity and one-time token without SDK package terminology.
+// unifiedApplyOutput reports immutable Fused App identity alongside Engine's single execution route.
 type unifiedApplyOutput struct {
-	ConfigKey        string                `json:"config_key"`
-	PlanID           string                `json:"plan_id"`
-	Status           string                `json:"status"`
-	AppFamilyID      string                `json:"app_family_id"`
-	AppID            string                `json:"app_id"`
-	ExecutionURL     string                `json:"execution_url"`
-	ExecutionToken   string                `json:"execution_token,omitempty"`
-	HostedMCP        bool                  `json:"hosted_mcp,omitempty"`
-	MCPTransportURLs *api.MCPTransportURLs `json:"mcp_transport_urls,omitempty"`
+	ConfigKey    string `json:"config_key"`
+	PlanID       string `json:"plan_id"`
+	Status       string `json:"status"`
+	AppFamilyID  string `json:"app_family_id"`
+	AppID        string `json:"app_id"`
+	ExecutionURL string `json:"execution_url"`
 }
 
-// applyExecutionVersion retains deployment UUIDs while advertising the named family execution URL.
+// applyExecutionVersion commits one planned Fused App version without auto-minting legacy app tokens.
 func applyExecutionVersion(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt) (unifiedApplyOutput, error) {
-	resp, err := client.ApplyUnifiedAppConfig(receipt.PlanID, receipt.SourceHash, receipt.NoToken)
+	resp, err := client.ApplyUnifiedAppConfigWithRevision(receipt.PlanID, receipt.effectivePlanRevision(), receipt.effectiveRemoteSourceHash())
 	// An uncertain mutation cannot be reported as a safe retry.
 	if err != nil {
-		return unifiedApplyOutput{}, fmt.Errorf("failed to apply Unified App %s: %w", cfg.UnifiedApp.Name, err)
+		return unifiedApplyOutput{}, fmt.Errorf("failed to apply Fused App %s: %w", cfg.UnifiedApp.Name, err)
 	}
-	result := unifiedApplyOutput{ConfigKey: cfg.ConfigKey, PlanID: resp.PlanID, Status: resp.Status,
-		AppFamilyID: resp.AppFamilyID, AppID: resp.AppID, ExecutionURL: unifiedAppExecutionURL(client.BaseURL, resp.AppFamilyID, cfg.UnifiedApp.Name), ExecutionToken: resp.ExecutionToken, HostedMCP: resp.HostedMCP}
-	// The optional transport shares this exact App version and family token.
-	if resp.HostedMCP {
-		result.MCPTransportURLs = &resp.MCPTransportURLs
+	planID := resp.PlanID
+	// Engine's v1 /unified-app-config/apply response omits plan_id, so fall back to the applied receipt's PlanID.
+	if planID == "" {
+		planID = receipt.PlanID
 	}
-	return result, nil
+	return unifiedApplyOutput{
+		ConfigKey:    cfg.ConfigKey,
+		PlanID:       planID,
+		Status:       resp.Status,
+		AppFamilyID:  resp.AppFamilyID,
+		AppID:        resp.AppID,
+		ExecutionURL: unifiedAppExecutionURL(client.BaseURL),
+	}, nil
 }
 
-// unifiedAppExecutionURL prefers the authored name without changing Engine's precedence for UUID references.
-func unifiedAppExecutionURL(engineURL, familyID, name string) string {
-	name = strings.TrimSpace(name)
-	_, idErr := uuid.Parse(name)
-	// Empty or UUID-shaped names need the known family ID to remain executable.
-	if name == "" || idErr == nil {
-		name = familyID
-	}
-	return sdkInvokeEndpoint(engineURL, name)
+// unifiedAppExecutionURL returns Engine's single flat-catalog execution route.
+func unifiedAppExecutionURL(engineURL string) string {
+	return strings.TrimRight(strings.TrimSpace(engineURL), "/") + "/v1/execute"
 }
 
-// applyPreparedExecution advertises stable invocation identity separately from the deployed version label.
+// applyPreparedExecution prints confirmed Fused App deployment identity and token guidance.
 func applyPreparedExecution(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt) error {
 	result, err := applyExecutionVersion(client, cfg, receipt)
+	// Propagate apply failures before printing any deployment summary.
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Applied Unified App %s (version %s).\n", cfg.UnifiedApp.Name, cfg.UnifiedApp.Version)
-	fmt.Printf("  App ID: %s\n  Execution URL: %s\n", result.AppFamilyID, result.ExecutionURL)
-	// Plaintext tokens cannot be recovered from Engine after this response.
-	if result.ExecutionToken != "" {
-		fmt.Printf("  Execution token (shown once): %s\n", result.ExecutionToken)
-	}
+	fmt.Printf("Applied Fused App %s (version %s).\n", cfg.UnifiedApp.Name, cfg.UnifiedApp.Version)
+	fmt.Printf("  App ID: %s\n  Version ID: %s\n  Execution URL: %s\n", result.AppFamilyID, result.AppID, result.ExecutionURL)
+	fmt.Printf("  Authorize callers with 'fused-cli grant create <grant-name> --bucket <bucket> --allow %s:<function>'.\n", cfg.UnifiedApp.Name)
 	return nil
 }
 
-// applyUnifiedAppConfigsJSON keeps structured deployment output independent of SDK package fields.
+// applyUnifiedAppConfigsJSON emits a structured deployment receipt array for automation.
 func applyUnifiedAppConfigsJSON(client *api.Client, prepared []preparedConfigApply, opts applyOptions) error {
 	results := make([]unifiedApplyOutput, 0, len(prepared))
 	for _, item := range prepared {
-		// A mixed apply must not quietly produce one kind's JSON schema for another.
+		// A mixed apply must not quietly emit one kind's JSON schema for another.
 		if item.config.Kind != configfile.KindUnifiedApp {
 			return fmt.Errorf("structured app apply requires only unified_app configs")
 		}
 		result, err := applyExecutionVersion(client, item.config, item.receipt)
+		// Abort immediately on failed apply so prior audit events reflect only confirmed mutations.
 		if err != nil {
 			return err
 		}
@@ -108,19 +77,9 @@ func applyUnifiedAppConfigsJSON(client *api.Client, prepared []preparedConfigApp
 		recordAppliedChange(opts.auditCtx, opts.auditAction, string(item.config.Kind))
 	}
 	output := opts.output
+	// Default direct helper invocations to stdout when no custom writer was supplied.
 	if output == nil {
 		output = os.Stdout
 	}
 	return json.NewEncoder(output).Encode(results)
-}
-
-// init prepares hosted workflow handlers for app authoring without exposing a standalone Unified App command.
-func init() {
-	unifiedCmd.AddCommand(unifiedPlanCmd, unifiedApplyCmd)
-	unifiedPlanCmd.Flags().Bool("json", false, "Print plan result JSON")
-	unifiedPlanCmd.Flags().String("receipt-out", "", "Write the plan receipt to this path")
-	unifiedPlanCmd.Flags().String("owner-team", "", "Optional owning team slug")
-	unifiedApplyCmd.Flags().Bool("json", false, "Print apply receipt as JSON")
-	unifiedApplyCmd.Flags().String("plan-id", "", "Apply a specific remote plan ID")
-	unifiedApplyCmd.Flags().String("receipt", "", "Read a plan receipt from this path")
 }

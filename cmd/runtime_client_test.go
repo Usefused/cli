@@ -44,7 +44,7 @@ func TestRuntimeClientDownload(t *testing.T) {
 	archive := filepath.Join(runtimeClientOut, "fused-runtime", "fused-runtime-0.1.0.tgz")
 	data, err := os.ReadFile(archive)
 	// Materialization must preserve the exact checked bytes and print one shell-safe install argument.
-	if err != nil || string(data) != "runtime archive fixture" || !strings.Contains(output.String(), "npm install "+shellQuoteSDKInvokeArgument(archive)) {
+	if err != nil || string(data) != "runtime archive fixture" || !strings.Contains(output.String(), "npm install "+shellQuoteArg(archive)) {
 		t.Fatalf("archive=%q err=%v output=%s", data, err, output.String())
 	}
 }

@@ -115,11 +115,12 @@ func TestImportDiscoverProducesAReceiptWithoutApplying(t *testing.T) {
 		t.Fatalf("write stale receipt: %v", err)
 	}
 	output := runCommandInDirOutput(t, directory, server.URL, []string{
-		"import", "discover", "--url", "https://docs.example.test/api",
+		"service", "import", "discover", "--url", "https://docs.example.test/api",
 		"--name", "Docs API", "--slug", "docs-api", "--all", "--reject-enrichment",
 		"--workers", "3", "--max-pages", "12", "--max-depth", "2",
 	})
-	if !strings.Contains(output, "Import plan ready: plan-1") || !strings.Contains(output, "fused-cli import apply") {
+	// Output must name the planned ID and point to the canonical `service import apply` command.
+	if !strings.Contains(output, "Import plan ready: plan-1") || !strings.Contains(output, "fused-cli service import apply") {
 		t.Fatalf("unexpected discovery output: %q", output)
 	}
 	receipt, err := readImportPlanReceiptFile(filepath.Join(directory, defaultImportReceiptPath))
@@ -134,36 +135,43 @@ func TestImportDiscoverProducesAReceiptWithoutApplying(t *testing.T) {
 // TestImportApplyHelpIncludesDiscoveryReceipts keeps the shared apply handoff discoverable.
 func TestImportApplyHelpIncludesDiscoveryReceipts(t *testing.T) {
 	text := importApplyCmd.Short + "\n" + importApplyCmd.Long + "\n" + importApplyCmd.Flags().Lookup("receipt").Usage
-	if !strings.Contains(text, "import discover") || !strings.Contains(text, "discovery receipt") {
-		t.Fatalf("import apply help omitted discovery receipts: %q", text)
+	// Apply help must guide operators back to `service import discover` and its discovery receipts.
+	if !strings.Contains(text, "service import discover") || !strings.Contains(text, "discovery receipt") {
+		t.Fatalf("service import apply help omitted discovery receipts: %q", text)
 	}
 }
 
-// TestImportCommandDoesNotExposeTheRemovedDocsSubcommand enforces the intentional breaking cutover.
-func TestImportCommandDoesNotExposeTheRemovedDocsSubcommand(t *testing.T) {
-	for _, command := range importCmd.Commands() {
-		if command.Name() == "docs" {
-			t.Fatal("removed import docs compatibility command is still registered")
+// TestImportCommandDoesNotExposeSpecPlanOrDocsSubcommands enforces the docs-only cutover under `service import`.
+func TestImportCommandDoesNotExposeSpecPlanOrDocsSubcommands(t *testing.T) {
+	for _, command := range serviceImportCmd.Commands() {
+		// Neither legacy `docs` nor retired static-spec `plan` may remain under `service import`.
+		if command.Name() == "docs" || command.Name() == "plan" {
+			t.Fatalf("removed service import %s subcommand is still registered", command.Name())
 		}
+	}
+	// Docs-only discovery must not expose --source-mode because specs belong to `service init/plan/apply`.
+	if importDiscoverCmd.Flags().Lookup("source-mode") != nil {
+		t.Fatal("retired --source-mode flag is still registered on service import discover")
 	}
 }
 
 // TestValidateImportDiscoveryResumeOptions proves resumption has one session
 // identity and never accepts ignored start or scheduling inputs.
 func TestValidateImportDiscoveryResumeOptions(t *testing.T) {
-	valid := importDiscoveryOptions{sessionID: "session-1", sourceMode: "auto", timeout: cliapi.DefaultTimeout}
+	valid := importDiscoveryOptions{sessionID: "session-1", timeout: cliapi.DefaultTimeout}
+	// Valid session resume options with no conflicting start overrides must pass locally.
 	if err := validateImportDiscoveryOptions(valid); err != nil {
 		t.Fatalf("valid resume options: %v", err)
 	}
 	for name, mutate := range map[string]func(*importDiscoveryOptions){
 		"start identity": func(options *importDiscoveryOptions) { options.name = "Different API" },
 		"crawl limit":    func(options *importDiscoveryOptions) { options.maxPages = 10 },
-		"source mode":    func(options *importDiscoveryOptions) { options.sourceMode = "docs" },
 		"invalid ID":     func(options *importDiscoveryOptions) { options.sessionID = "session/one" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			options := valid
 			mutate(&options)
+			// Conflicting start or scheduling fields must be rejected fail-closed before calling Registry.
 			if err := validateImportDiscoveryOptions(options); err == nil {
 				t.Fatal("expected resume option rejection")
 			}
@@ -561,14 +569,16 @@ func assertImportDiscoverySelectionPayload(t *testing.T, raw json.RawMessage) {
 	}
 }
 
-// assertImportDiscoveryStart verifies advisory limits and the new slug field reach Registry unchanged.
+// assertImportDiscoveryStart verifies advisory limits, slug, and docs-only source mode reach Registry unchanged.
 func assertImportDiscoveryStart(t *testing.T, request *http.Request) {
 	t.Helper()
 	var start cliapi.DiscoveryStartRequest
+	// Reject malformed start JSON before asserting wire fields.
 	if err := json.NewDecoder(request.Body).Decode(&start); err != nil {
 		t.Fatalf("decode discovery start: %v", err)
 	}
-	if start.Slug != "docs-api" || start.SourceMode != "auto" || start.RequestedWorkers != 3 || start.Crawl.MaxPages != 12 || start.Crawl.MaxDepth != 2 {
+	// Docs-only `service import discover` must always transmit source_mode="docs".
+	if start.Slug != "docs-api" || start.SourceMode != "docs" || start.RequestedWorkers != 3 || start.Crawl.MaxPages != 12 || start.Crawl.MaxDepth != 2 {
 		t.Fatalf("unexpected discovery start: %+v", start)
 	}
 }

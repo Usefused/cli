@@ -12,18 +12,16 @@ import (
 	"github.com/spf13/pflag"
 )
 
-// TestProviderCredentialSetupHasOnePublicEntryPoint keeps setup under connect while retaining scoped removal.
+// TestProviderCredentialSetupHasOnePublicEntryPoint keeps setup under connect while bucket remove owns scoped deletion.
 func TestProviderCredentialSetupHasOnePublicEntryPoint(t *testing.T) {
-	command, _, err := RootCmd.Find([]string{"bucket", "credential"})
-	// Provider deletion still needs a public owner even after setup moves to connect.
-	if err != nil || command.Name() != "credential" {
-		t.Fatal("provider credential group is missing")
+	// The redundant single-action `bucket credential` group must stay removed in favor of `bucket remove --service`.
+	if command, rest, err := RootCmd.Find([]string{"bucket", "credential"}); err == nil && len(rest) == 0 && command != bucketCmd {
+		t.Fatal("removed bucket credential group is still registered")
 	}
-	for _, child := range command.Commands() {
-		// Removing the duplicate means no visible, hidden, or forwarding set command remains.
-		if child.Name() == "set" {
-			t.Fatal("provider credential setup is duplicated")
-		}
+	// Verify `bucket set --service` rejects provider secret writes and points to `connect`.
+	msg := runCommandInDirExpectError(t, t.TempDir(), "http://unused.invalid", []string{"bucket", "set", "token=val", "--service", "github", "--type", "secret"})
+	if !strings.Contains(msg, "fused-cli connect github") {
+		t.Fatalf("expected bucket set --service --type secret to direct callers to connect, got %q", msg)
 	}
 }
 
@@ -31,6 +29,10 @@ func TestProviderCredentialSetupHasOnePublicEntryPoint(t *testing.T) {
 func TestPublicCommandTreeRejectsCompatibilityAliases(t *testing.T) {
 	var walk func(*cobra.Command)
 	walk = func(command *cobra.Command) {
+		// Cobra owns its generated completion command, which is intentionally hidden from top-level help.
+		if command.Parent() == RootCmd && command.Name() == "completion" {
+			return
+		}
 		// Public commands have a single visible spelling; renamed paths cannot hide in help or completion.
 		if len(command.Aliases) != 0 || command.Hidden || command.Deprecated != "" {
 			t.Errorf("noncanonical command %s: aliases=%v hidden=%t deprecated=%q", command.CommandPath(), command.Aliases, command.Hidden, command.Deprecated)
@@ -48,18 +50,64 @@ func TestPublicCommandTreeRejectsCompatibilityAliases(t *testing.T) {
 		}
 	}
 	walk(RootCmd)
-	for _, name := range []string{"sdk", "mcp", "rest", "api", "unified-app", "secret", "value", "team", "user"} {
+	for _, name := range []string{"init", "plan", "apply", "validate", "sync", "import", "oauth", "sdk", "mcp", "rest", "api", "unified-app", "webhook", "extend", "secret", "value", "team", "user", "token", "auth", "oidc-provider", "agent"} {
 		command, _, err := RootCmd.Find([]string{name})
 		// Assert exact removal separately so a visible forwarding command also fails the contract.
 		if err == nil && command != RootCmd {
 			t.Errorf("removed root %s is still registered", name)
 		}
 	}
+	// Verify removed workspace declarative commands stay unregistered without aliases or forwarders.
+	for _, sub := range []string{"plan", "apply"} {
+		if command, rest, err := RootCmd.Find([]string{"workspace", sub}); err == nil && len(rest) == 0 && command != workspaceCmd {
+			t.Errorf("removed workspace subcommand %q is still registered", sub)
+		}
+	}
+	// Verify docs-only import commands live under `service import` without spec-plan or legacy docs subcommands.
+	for _, sub := range []string{"discover", "apply", "status"} {
+		if command, rest, err := RootCmd.Find([]string{"service", "import", sub}); err != nil || len(rest) != 0 || command == serviceImportCmd || command.Name() != sub {
+			t.Errorf("canonical service import %s command is missing: target=%v rest=%v err=%v", sub, command, rest, err)
+		}
+	}
+	for _, sub := range []string{"plan", "docs"} {
+		if command, rest, err := RootCmd.Find([]string{"service", "import", sub}); err == nil && len(rest) == 0 && command != serviceImportCmd {
+			t.Errorf("removed service import subcommand %q is still registered", sub)
+		}
+	}
+	// Verify symmetric declarative `<noun> init|validate|plan|apply|sync` commands exist across service, app, and grant.
+	for _, noun := range []string{"service", "app", "grant"} {
+		for _, verb := range []string{"init", "validate", "plan", "apply", "sync"} {
+			path := []string{noun, verb}
+			command, rest, err := RootCmd.Find(path)
+			// Each declarative primitive must own one canonical init, validate, plan, apply, and sync subcommand.
+			if err != nil || len(rest) != 0 || command == RootCmd || command.Name() != verb {
+				t.Errorf("canonical lifecycle command %v is missing: target=%v rest=%v err=%v", path, command, rest, err)
+			}
+		}
+	}
+	// Verify symmetric `<noun> init` commands exist across service, app, grant, and bucket.
+	if command, rest, err := RootCmd.Find([]string{"bucket", "init"}); err != nil || len(rest) != 0 || command == RootCmd || command.Name() != "init" {
+		t.Errorf("canonical bucket init command is missing: target=%v rest=%v err=%v", command, rest, err)
+	}
+	// Verify removed bucket subcommands stay unregistered without aliases or forwarders.
+	for _, sub := range []string{"create", "services", "connections", "sdks", "env", "cert", "value", "credential"} {
+		if command, rest, err := RootCmd.Find([]string{"bucket", sub}); err == nil && len(rest) == 0 && command != bucketCmd {
+			t.Errorf("removed bucket subcommand %q is still registered", sub)
+		}
+	}
+	// Sub-agent narrowing belongs strictly in SDK orchestrator code, not `grant substitute`.
+	if command, rest, err := RootCmd.Find([]string{"grant", "substitute"}); err == nil && len(rest) == 0 && command != grantCmd {
+		t.Errorf("removed subcommand grant substitute is still registered")
+	}
+	// Engine is the sole authoritative Fused App compiler, so external `app bundle` upload stays unregistered.
+	if command, rest, err := RootCmd.Find([]string{"app", "bundle"}); err == nil && len(rest) == 0 && command != appCmd {
+		t.Errorf("removed subcommand app bundle is still registered")
+	}
 }
 
 // TestActiveDocsUseCanonicalCommandNames catches wrapped command examples as well as ordinary one-line snippets.
 func TestActiveDocsUseCanonicalCommandNames(t *testing.T) {
-	obsolete := regexp.MustCompile("(?:fused-cli\\s+|`)(?:(?:sdk|mcp|api|unified-app)\\s+(?:init|plan|apply|list|versions|token|download|openapi|show|sync|invoke|activity|schedule|promote)\\b|secret\\s+(?:set|delete|list|--help)\\b|value\\s+(?:set|delete|list)\\b|(?:team|user)\\s+(?:list|show|create|update|access|credential|member|archive|eligible-owners)\\b|workspace\\s+(?:services?\\s+(?:list|show|add|delete|connect|versions|operations|webhooks)|has)\\b|services\\s+refresh-missing-contracts\\b|service\\s+(?:app|search|versions|operations|webhooks|delete)\\b|bucket\\s+(?:secrets|values)\\b)")
+	obsolete := regexp.MustCompile("(?:fused-cli\\s+(?:plan|apply|validate|sync|import|oauth)\\b|(?:fused-cli\\s+|`)(?:(?:sdk|mcp|api|unified-app|webhook)\\s+(?:init|plan|apply|validate|list|versions|token|download|openapi|show|sync|invoke|activity|schedule|promote)\\b|app\\s+(?:token|download|openapi|invoke|activity|schedule|promote|service|operation|bucket|webhook|admin-client|bundle)\\b|grant\\s+substitute\\b|oauth\\s+register\\b|import\\s+(?:plan|discover|apply|status)\\b|(?:describe|extend)\\b|init\\b|apply\\b[^\\n`]*--download\\b|sync\\b[^\\n`]*--language\\s+(?:ts|py)\\b|secret\\s+(?:set|delete|list|--help)\\b|value\\s+(?:set|delete|list)\\b|(?:team|user)\\s+(?:list|show|create|update|access|credential|member|archive|eligible-owners)\\b|workspace\\s+(?:plan|apply|services?\\s+(?:list|show|add|delete|connect|versions|operations|webhooks)|has)\\b|services\\s+refresh-missing-contracts\\b|service\\s+(?:app|search|versions|operations|webhooks|delete)\\b|bucket\\s+(?:create|services|connections|sdks|secrets|values|env|cert|credential|value)\\b|bucket\\s+secret\\s+(?:set|get|remove|list)\\b))")
 	for _, root := range []string{"../README.md", "../docs", "../skills/dev"} {
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {

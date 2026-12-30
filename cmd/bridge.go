@@ -2,7 +2,7 @@ package cmd
 
 import "github.com/spf13/cobra"
 
-// newBridgeControlCommand keeps management actions explicit and emits credential-free catalogue JSON.
+// newBridgeControlCommand keeps management actions explicit and emits redacted catalogue JSON without credentials.
 func newBridgeControlCommand(action, use, description string) *cobra.Command {
 	count := 1
 	// List has no pairing selector; all other actions require an exact pairing ID.

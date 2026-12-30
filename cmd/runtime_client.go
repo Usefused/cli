@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -26,10 +27,15 @@ connection. Install the archive using the printed npm command. Requires Node 24+
 	RunE: runRuntimeClient,
 }
 
-// init registers the local download beside the other fixed clients before app command relocation.
+// init registers the local @fused/runtime download directly under the canonical app command.
 func init() {
 	runtimeClientCmd.Flags().StringVarP(&runtimeClientOut, "out", "o", ".", "Directory to write the fused-runtime package into")
-	sdkCmd.AddCommand(runtimeClientCmd)
+	appCmd.AddCommand(runtimeClientCmd)
+}
+
+// shellQuoteArg wraps a value as a single POSIX shell word without allowing substitutions or separators.
+func shellQuoteArg(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }
 
 // runtimePackageFilename validates embedded provenance before writing an installable package.
@@ -83,6 +89,6 @@ func runRuntimeClient(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Wrote @fused/runtime to %s\nInstall: npm install %s\n", archive, shellQuoteSDKInvokeArgument(archive))
+	fmt.Fprintf(cmd.OutOrStdout(), "Wrote @fused/runtime to %s\nInstall: npm install %s\n", archive, shellQuoteArg(archive))
 	return nil
 }

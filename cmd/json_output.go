@@ -101,28 +101,8 @@ func classifyCommandError(cmd *cobra.Command, err error) jsonErrorResult {
 		Code: "command_failed", Message: err.Error(), Category: "cli", Command: cmd.CommandPath(),
 		Remediation: "Review the message and run '" + cmd.CommandPath() + " --help' if the required input is unclear.",
 	}
-	var invokeError *sdkInvokeError
-	if errors.As(err, &invokeError) {
-		result.Code, result.Message, result.Category = invokeError.code, invokeError.message, invokeError.category
-		result.Details = invokeError.details
-		command := sdkInvokeCredentialCommand(invokeError.code, invokeError.details)
-		// Structured callers receive the same locally synthesized command without parsing human prose.
-		if command != "" {
-			result.Remediation = "Run the recovery command to configure the required provider authentication, then retry the invocation."
-			result.Recovery = command
-		}
-		return result
-	}
-	var applyError *sdkApplyStageError
-	if errors.As(err, &applyError) {
-		result.Details = applyError.jsonDetails()
-	}
-	var unknownSDKApply *sdkApplyOutcomeUnknownError
-	// SDK mutation ambiguity takes precedence over the wrapped generic API error's unsafe retry advice.
-	if errors.As(err, &unknownSDKApply) {
-		return classifyUnknownSDKApply(result, unknownSDKApply)
-	}
 	var unknownApply *importApplyOutcomeUnknownError
+	// Preserve durable import recovery metadata before generic API classification.
 	if errors.As(err, &unknownApply) {
 		return classifyUnknownImportApply(result, unknownApply)
 	}
@@ -174,20 +154,6 @@ func classifyCommandError(cmd *cobra.Command, err error) jsonErrorResult {
 	return classifyGenericCommandError(result, err)
 }
 
-// classifyUnknownSDKApply publishes the exact read-only recovery contract for an unproven immutable SDK/API mutation.
-func classifyUnknownSDKApply(result jsonErrorResult, unknownApply *sdkApplyOutcomeUnknownError) jsonErrorResult {
-	label := normalizedSDKResourceLabel(unknownApply.resource)
-	result.Code, result.Category, result.Retryable = "sdk_apply_outcome_unknown", "indeterminate", false
-	result.Message = fmt.Sprintf("The %s apply response did not prove whether the reviewed plan committed.", label)
-	result.Remediation = fmt.Sprintf("Inspect the exact %s version before creating a new plan; do not replay this apply receipt blindly.", label)
-	result.Phase = "apply"
-	result.OperationID = safeWorkspaceOutcomeToken(unknownApply.planID, "unavailable")
-	result.CommitState = "unknown"
-	result.Recovery = unknownApply.recoveryCommand()
-	result.Details = mergeJSONDetails(result.Details, unknownApply.jsonDetails())
-	return result
-}
-
 // classifyGenericCommandError handles local usage and context outcomes after
 // every richer typed command and API contract has declined the error.
 func classifyGenericCommandError(result jsonErrorResult, err error) jsonErrorResult {
@@ -222,7 +188,7 @@ func classifyUnknownImportApply(result jsonErrorResult, unknownApply *importAppl
 	result.Remediation = unknownApply.remediation()
 	result.Phase, result.OperationID = "registry_apply", safeImportOperationID(unknownApply.operationID)
 	result.CommitState = "unknown"
-	result.Recovery = "fused-cli import status " + result.OperationID
+	result.Recovery = "fused-cli service import status " + result.OperationID
 	return result
 }
 

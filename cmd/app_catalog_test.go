@@ -8,31 +8,25 @@ import (
 	"testing"
 )
 
-// TestApplicationListsShowUniqueApplications verifies the public table and JSON omit immutable version rows.
+// TestApplicationListsShowUniqueApplications verifies the Capability App table and JSON omit immutable version rows.
 func TestApplicationListsShowUniqueApplications(t *testing.T) {
-	for _, kind := range []string{"mcp", "sdk"} {
-		// Both command adapters must expose the same unique-application semantics.
-		t.Run(kind, func(t *testing.T) { testApplicationListShowsUniqueApplications(t, kind) })
-	}
-}
-
-// testApplicationListShowsUniqueApplications verifies the table and JSON for one application kind.
-func testApplicationListShowsUniqueApplications(t *testing.T, kind string) {
-	// Engine returns one grouped application rather than immutable-version rows.
+	// Engine returns one grouped Capability App family rather than immutable-version rows.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body := decodeGraphQLTestRequest(t, r)
-		// Application grouping still reads only the authorized MCP catalogue.
-		if body.Variables["kind"] != "" {
+		// Clean v1 app listing always scopes queries to kind: unified_app.
+		if body.Variables["kind"] != "unified_app" {
 			t.Errorf("unexpected kind: %#v", body.Variables)
 		}
 		_, _ = w.Write([]byte(`{"data":{"appFamilies":{"total":1,"items":[{"app_family_id":"family-1","name":"support:tools","version_count":2,"latest_version":"2","latest_version_id":"version-2"}]}}}`))
 	}))
 	defer server.Close()
+
 	out := runCommandInDirOutput(t, t.TempDir(), server.URL, []string{"app", "list"})
-	// The application appears once and all exact version inspection stays in mcp versions.
-	if strings.Count(out, "support:tools") != 1 || strings.Contains(out, "VERSION_ID") || strings.Contains(out, "VERSION-PINNED") || !strings.Contains(out, "VERSIONS") || !strings.Contains(out, "LATEST") {
+	// The application appears once and exact version inspection stays under app versions list.
+	if strings.Count(out, "support:tools") != 1 || strings.Contains(out, "VERSION_ID") || !strings.Contains(out, "VERSIONS") || !strings.Contains(out, "LATEST") {
 		t.Fatalf("list table: %s", out)
 	}
+
 	out = runCommandInDirOutput(t, t.TempDir(), server.URL, []string{"app", "list", "--json"})
 	var page struct {
 		Total int              `json:"total"`
@@ -46,7 +40,7 @@ func testApplicationListShowsUniqueApplications(t *testing.T, kind string) {
 	if page.Total != 1 || len(page.Items) != 1 || page.Items[0]["version_count"] != float64(2) || page.Items[0]["name"] != "support:tools" || page.Items[0]["latest_version"] != "2" {
 		t.Fatalf("JSON: %s", out)
 	}
-	// A family row cannot masquerade as a particular immutable app.
+	// A family row cannot masquerade as a particular immutable app version.
 	if _, exists := page.Items[0]["app_id"]; exists {
 		t.Fatalf("version identity leaked into application row: %s", out)
 	}

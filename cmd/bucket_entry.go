@@ -12,11 +12,17 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// bucketEntryOptions holds command-local options for `bucket set`, `bucket get`, and `bucket remove`.
 type bucketEntryOptions struct {
-	bucket, expires string
-	exportable      bool
+	bucket     string
+	entryType  string
+	service    string
+	location   string
+	expires    string
+	exportable bool
 }
 
+// bucketEntry captures one parsed `<name>[=<value>]` CLI argument before prompting or writing.
 type bucketEntry struct {
 	name, value string
 	supplied    bool
@@ -24,37 +30,311 @@ type bucketEntry struct {
 
 var collectBucketEntryValue = promptBucketEntryValue
 
-// addBucketEntryCommands gives named secrets, environment values, and certificates one consistent grammar.
-func addBucketEntryCommands(parent *cobra.Command, kind string) {
-	label := map[string]string{"secret": "secret", "env": "environment value", "cert": "PEM certificate"}[kind]
-	for _, action := range []string{"set", "get", "remove"} {
-		options := &bucketEntryOptions{}
-		use := action + " <" + kind + "-name>"
-		// Only set accepts assignments and multiple items; reads and removals require exact names.
-		if action == "set" {
-			use = "set <" + kind + "-name>[=<value>]..."
-		}
-		command := &cobra.Command{Use: use, Short: strings.ToUpper(action[:1]) + action[1:] + " a bucket " + label}
-		// Validate all input before bucket resolution or collecting any secret material.
-		command.Args = func(cmd *cobra.Command, args []string) error {
-			return validateBucketEntryArgs(cmd, action, args, *options)
-		}
-		// All kinds share collection and output rules while retaining their own storage namespace.
-		command.RunE = WithTelemetry("cli.bucket."+kind+"."+action, func(cmd *cobra.Command, args []string) error {
-			return runBucketEntry(cmd, kind, action, args, *options)
-		})
-		command.Flags().StringVar(&options.bucket, "bucket", "default", "Bucket name or UUID")
-		// Input and storage policy flags belong only to writes.
-		if action == "set" {
-			// Secret expiry and reveal policy do not apply to non-secret environment values or certificates.
-			if kind == "secret" {
-				command.Flags().StringVar(&options.expires, "expires-at", "", "Optional RFC3339 expiry")
-				command.Flags().BoolVar(&options.exportable, "exportable", false, "Allow authorized callers to retrieve this secret with get")
-			}
-		}
-		addJSONOutputFlag(command)
-		parent.AddCommand(command)
+var bucketSetCmd = newBucketSetCommand()
+var bucketGetCmd = newBucketGetCommand()
+var bucketRemoveCmd = newBucketRemoveCommand()
+
+// newBucketSetCommand constructs `fused-cli bucket set <entry-name>[=<value>]...` for secrets, env vars, certs, and service values.
+func newBucketSetCommand() *cobra.Command {
+	options := &bucketEntryOptions{}
+	command := &cobra.Command{
+		Use:   "set <entry-name>[=<value>]...",
+		Short: "Set a bucket entry",
+		Long: `Store one or more entries in a bucket (--bucket defaults to "default").
+
+Use --type to choose the entry kind (default: secret):
+  --type secret  Encrypted bucket secret (supports --expires-at and --exportable)
+  --type env     Non-secret bucket environment variable
+  --type cert    Public X.509 PEM certificate or chain
+
+For service-scoped non-secret values (such as request headers or connection
+profile bindings), pass --service <service-slug> and --location <location>:
+  fused-cli bucket set X-Region=eu --service github --location header --bucket prod
+
+Use 'fused-cli connect <service-slug>' to set provider authentication credentials.`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: WithTelemetry("cli.bucket.set", func(cmd *cobra.Command, args []string) error {
+			defer resetLocalCommandFlags(cmd)
+			return runBucketSet(cmd, args, *options)
+		}),
 	}
+	command.Flags().StringVar(&options.bucket, "bucket", "default", "Bucket name or UUID")
+	command.Flags().StringVar(&options.entryType, "type", "secret", "Entry type: secret, env, cert, or value (with --service)")
+	command.Flags().StringVar(&options.service, "service", "", "Target service slug or UUID for a service-scoped non-secret value (requires --location)")
+	command.Flags().StringVar(&options.location, "location", "", "Value location for --service: env, body, query, header, or path")
+	command.Flags().StringVar(&options.expires, "expires-at", "", "Optional RFC3339 expiry (--type secret only)")
+	command.Flags().BoolVar(&options.exportable, "exportable", false, "Allow authorized callers to retrieve this secret with get or secret reveal (--type secret only)")
+	addJSONOutputFlag(command)
+	return command
+}
+
+// newBucketGetCommand constructs `fused-cli bucket get <entry-name>` for secrets, env vars, and PEM certificates.
+func newBucketGetCommand() *cobra.Command {
+	options := &bucketEntryOptions{}
+	command := &cobra.Command{
+		Use:   "get <entry-name>",
+		Short: "Get a bucket entry",
+		Long: `Retrieve one bucket entry by name (--bucket defaults to "default").
+
+Use --type to choose the namespace (default: secret):
+  --type secret  Reveal an exportable generic bucket secret (requires credentials.reveal)
+  --type env     Read a non-secret bucket environment variable
+  --type cert    Read a public X.509 PEM certificate`,
+		Args: cobra.ExactArgs(1),
+		RunE: WithTelemetry("cli.bucket.get", func(cmd *cobra.Command, args []string) error {
+			defer resetLocalCommandFlags(cmd)
+			return runBucketGet(cmd, args, *options)
+		}),
+	}
+	command.Flags().StringVar(&options.bucket, "bucket", "default", "Bucket name or UUID")
+	command.Flags().StringVar(&options.entryType, "type", "secret", "Entry type: secret, env, or cert")
+	addJSONOutputFlag(command)
+	return command
+}
+
+// newBucketRemoveCommand constructs `fused-cli bucket remove <entry-name>` for generic entries, provider credentials, and service values.
+func newBucketRemoveCommand() *cobra.Command {
+	options := &bucketEntryOptions{}
+	command := &cobra.Command{
+		Use:   "remove <entry-name>",
+		Short: "Remove a bucket entry or service credential",
+		Long: `Remove one entry from a bucket (--bucket defaults to "default").
+
+Without --service, --type selects the bucket-wide namespace (default: secret):
+  --type secret  Remove a generic bucket secret
+  --type env     Remove a non-secret bucket environment variable
+  --type cert    Remove a public PEM certificate
+
+With --service <service-slug>:
+  --type secret  Remove a provider authentication credential (default)
+  --type value   Remove a service-scoped non-secret bucket value`,
+		Args: cobra.ExactArgs(1),
+		RunE: WithTelemetry("cli.bucket.remove", func(cmd *cobra.Command, args []string) error {
+			defer resetLocalCommandFlags(cmd)
+			return runBucketRemove(cmd, args, *options)
+		}),
+	}
+	command.Flags().StringVar(&options.bucket, "bucket", "default", "Bucket name or UUID")
+	command.Flags().StringVar(&options.entryType, "type", "secret", "Entry type: secret, env, cert, or value (with --service)")
+	command.Flags().StringVar(&options.service, "service", "", "Target service slug or UUID to remove a provider credential (--type secret) or service value (--type value)")
+	addJSONOutputFlag(command)
+	return command
+}
+
+// runBucketSet validates options and writes either service-scoped values or bucket-wide secret/env/cert entries.
+func runBucketSet(cmd *cobra.Command, args []string, options bucketEntryOptions) error {
+	serviceSlug := strings.TrimSpace(options.service)
+	location := strings.TrimSpace(options.location)
+	entryType := strings.ToLower(strings.TrimSpace(options.entryType))
+
+	// Route service-scoped non-secret values when --service is supplied.
+	if serviceSlug != "" {
+		return runBucketSetServiceValues(cmd, args, options, serviceSlug, location, entryType)
+	}
+	// --location applies only to service-scoped values.
+	if location != "" {
+		return fmt.Errorf("--location requires --service")
+	}
+	// --type value is valid only with --service and --location.
+	if entryType == "value" {
+		return fmt.Errorf("--type value requires --service and --location")
+	}
+	// Restrict bucket-wide entries strictly to secret, env, and cert namespaces.
+	if entryType != "secret" && entryType != "env" && entryType != "cert" {
+		return fmt.Errorf("--type must be secret, env, cert, or value (got %q)", options.entryType)
+	}
+	// Secret lifecycle flags are rejected on non-secret env and cert writes.
+	if entryType != "secret" && (cmd.Flags().Changed("expires-at") || options.exportable) {
+		return fmt.Errorf("--expires-at and --exportable are only valid with --type secret")
+	}
+	// Validate every argument before resolving the bucket or opening interactive prompts.
+	if err := validateBucketEntryArgs(cmd, "set", args, options); err != nil {
+		return err
+	}
+	client, bucketID, err := bucketClientAndID(options.bucket)
+	// Lookup failures must not select another bucket or create one implicitly.
+	if err != nil {
+		return err
+	}
+	return setBucketEntries(cmd, client, bucketID, bucketDisplayName(options.bucket, bucketID), entryType, args, options)
+}
+
+// runBucketSetServiceValues validates and stores one or more service-scoped non-secret bucket values.
+func runBucketSetServiceValues(cmd *cobra.Command, args []string, options bucketEntryOptions, serviceSlug, location, entryType string) error {
+	// Reject explicit non-value --type flags paired with --service so provider secrets stay on `connect`.
+	if cmd.Flags().Changed("type") && entryType != "value" {
+		// Point callers trying to store provider secrets directly to the dedicated `connect` flow.
+		if entryType == "secret" {
+			return fmt.Errorf("use 'fused-cli connect %s' to set provider credentials", serviceSlug)
+		}
+		return fmt.Errorf("--service cannot be combined with --type %s; omit --type or use --type value", entryType)
+	}
+	// Service-scoped values require an explicit request/binding location.
+	if location == "" {
+		return fmt.Errorf("--location is required with --service (for example header, query, body, path, or env)")
+	}
+	// Secret lifecycle flags never apply to non-secret service values.
+	if cmd.Flags().Changed("expires-at") || options.exportable {
+		return fmt.Errorf("--expires-at and --exportable are only valid with --type secret")
+	}
+	entries, err := parseServiceValueEntries(cmd, args)
+	// Reject malformed or duplicate assignments locally before resolving bucket or service identity.
+	if err != nil {
+		return err
+	}
+	client, bucketID, err := bucketClientAndID(options.bucket)
+	// Lookup failures must not fall back to another bucket.
+	if err != nil {
+		return err
+	}
+	serviceID, err := resolveServiceIDFromSlug(client, serviceSlug)
+	// Service lookup must succeed before writing any values.
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		// Persist each non-secret service value under the exact resolved bucket and service IDs.
+		if err := client.UpsertBucketValue(bucketID, serviceID, entry.name, location, entry.value); err != nil {
+			return fmt.Errorf("%d entry(s) saved before value write failed: %w", len(names), err)
+		}
+		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "bucket_value")
+		names = append(names, entry.name)
+	}
+	return writeBucketEntryReceipt(cmd, bucketID, bucketDisplayName(options.bucket, bucketID), "value", names, "saved")
+}
+
+// parseServiceValueEntries parses `<key>=<value>` assignments for service-scoped non-secret values.
+func parseServiceValueEntries(cmd *cobra.Command, args []string) ([]bucketEntry, error) {
+	entries := make([]bucketEntry, 0, len(args))
+	seen := make(map[string]bool, len(args))
+	for _, raw := range args {
+		name, value, supplied := strings.Cut(raw, "=")
+		// Reject blank or leading/trailing-whitespace key names locally.
+		if strings.TrimSpace(name) == "" || strings.TrimSpace(name) != name {
+			return nil, fmt.Errorf("value key name must be non-empty without leading or trailing whitespace")
+		}
+		// Duplicate names would silently overwrite an earlier entry in the same batch.
+		if seen[name] {
+			return nil, fmt.Errorf("duplicate entry name")
+		}
+		seen[name] = true
+		entry := bucketEntry{name: name, value: value, supplied: supplied}
+		// Require explicit name=value in non-interactive or JSON runs.
+		if err := validateBucketEntryInput(cmd, entry); err != nil {
+			return nil, err
+		}
+		// Prompt interactively when the value was omitted in a terminal.
+		if !entry.supplied {
+			prompted, err := collectBucketEntryValue("value", entry.name)
+			// Cancelled prompts must stop before any value is persisted.
+			if err != nil {
+				return nil, err
+			}
+			entry.value = prompted
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+// runBucketGet validates options and retrieves one secret, env, or cert entry from the selected bucket.
+func runBucketGet(cmd *cobra.Command, args []string, options bucketEntryOptions) error {
+	entryType := strings.ToLower(strings.TrimSpace(options.entryType))
+	// Restrict reads strictly to secret, env, and cert namespaces.
+	if entryType != "secret" && entryType != "env" && entryType != "cert" {
+		return fmt.Errorf("--type must be secret, env, or cert (got %q)", options.entryType)
+	}
+	// Reject assignments or invalid entry names before contacting Engine.
+	if err := validateBucketEntryNameArg("get", args); err != nil {
+		return err
+	}
+	client, bucketID, err := bucketClientAndID(options.bucket)
+	// Lookup failures must not select another bucket.
+	if err != nil {
+		return err
+	}
+	value, err := getBucketEntry(client, bucketID, entryType, args[0])
+	// Retrieval errors must never print partial or synthetic values.
+	if err != nil {
+		return err
+	}
+	// JSON is explicit value output, while mutation receipts remain metadata-only.
+	if wantsJSON(cmd) {
+		return writeJSON(cmd, map[string]string{"name": args[0], "value": value})
+	}
+	_, err = fmt.Fprint(cmd.OutOrStdout(), value)
+	return err
+}
+
+// runBucketRemove validates options and deletes a generic entry, provider credential, or service-scoped value.
+func runBucketRemove(cmd *cobra.Command, args []string, options bucketEntryOptions) error {
+	serviceSlug := strings.TrimSpace(options.service)
+	entryType := strings.ToLower(strings.TrimSpace(options.entryType))
+
+	// Service-scoped removal deletes either a provider credential (--type secret) or a service value (--type value).
+	if serviceSlug != "" {
+		return runBucketRemoveServiceEntry(cmd, args, options, serviceSlug, entryType)
+	}
+	// --type value requires a service slug to identify the service-scoped value row.
+	if entryType == "value" {
+		return fmt.Errorf("--type value requires --service")
+	}
+	// Restrict bucket-wide removals strictly to secret, env, and cert namespaces.
+	if entryType != "secret" && entryType != "env" && entryType != "cert" {
+		return fmt.Errorf("--type must be secret, env, cert, or value (got %q)", options.entryType)
+	}
+	// Reject assignments or invalid entry names before contacting Engine.
+	if err := validateBucketEntryNameArg("remove", args); err != nil {
+		return err
+	}
+	client, bucketID, err := bucketClientAndID(options.bucket)
+	// Lookup failures must not redirect removal to another bucket.
+	if err != nil {
+		return err
+	}
+	// Only confirmed deletion produces a successful receipt and audit event.
+	if err := removeBucketEntry(client, bucketID, entryType, args[0]); err != nil {
+		return err
+	}
+	recordAppliedChange(cmd.Context(), cmd.CommandPath(), "bucket_"+entryType)
+	return writeBucketEntryReceipt(cmd, bucketID, bucketDisplayName(options.bucket, bucketID), entryType, []string{args[0]}, "removed")
+}
+
+// runBucketRemoveServiceEntry deletes one provider credential (--type secret) or service value (--type value).
+func runBucketRemoveServiceEntry(cmd *cobra.Command, args []string, options bucketEntryOptions, serviceSlug, entryType string) error {
+	// Service-scoped rows live exclusively in provider credentials (secret) or service values (value).
+	if entryType != "secret" && entryType != "value" {
+		return fmt.Errorf("--service supports only --type secret (provider credential) or --type value (got %q)", options.entryType)
+	}
+	keyName := args[0]
+	// Reject assignment syntax or blank key names locally before contacting Engine.
+	if strings.TrimSpace(keyName) == "" || strings.TrimSpace(keyName) != keyName || strings.Contains(keyName, "=") {
+		return fmt.Errorf("remove requires one key name without a value")
+	}
+	client, bucketID, err := bucketClientAndID(options.bucket)
+	// Bucket lookup must succeed before issuing a destructive deletion.
+	if err != nil {
+		return err
+	}
+	serviceID, err := resolveServiceIDFromSlug(client, serviceSlug)
+	// Service lookup must succeed before issuing a destructive deletion.
+	if err != nil {
+		return err
+	}
+	// Dispatch to the exact Engine delete route for provider credentials vs non-secret service values.
+	if entryType == "secret" {
+		if err := client.DeleteSecret(serviceID, keyName, bucketID); err != nil {
+			return err
+		}
+		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "secret")
+		return writeBucketEntryReceipt(cmd, bucketID, bucketDisplayName(options.bucket, bucketID), "credential", []string{keyName}, "removed")
+	}
+	if err := client.DeleteBucketValue(bucketID, serviceID, keyName); err != nil {
+		return err
+	}
+	recordAppliedChange(cmd.Context(), cmd.CommandPath(), "bucket_value")
+	return writeBucketEntryReceipt(cmd, bucketID, bucketDisplayName(options.bucket, bucketID), "value", []string{keyName}, "removed")
 }
 
 // parseBucketEntry splits only the first equals sign so URLs, tokens, and PEM contents retain every subsequent byte.
@@ -114,40 +394,6 @@ func validateBucketEntryInput(cmd *cobra.Command, entry bucketEntry) error {
 		return fmt.Errorf("value is required; pass name=value in non-interactive mode")
 	}
 	return nil
-}
-
-// runBucketEntry resolves the selected bucket once and dispatches a single scoped operation.
-func runBucketEntry(cmd *cobra.Command, kind, action string, args []string, options bucketEntryOptions) error {
-	client, bucketID, err := bucketClientAndID(options.bucket)
-	// Lookup failures must not select another bucket or create one implicitly.
-	if err != nil {
-		return err
-	}
-	bucketName := bucketDisplayName(options.bucket, bucketID)
-	switch action { // Only set collects values; get and remove operate on names alone.
-	case "set":
-		return setBucketEntries(cmd, client, bucketID, bucketName, kind, args, options)
-	case "get":
-		value, err := getBucketEntry(client, bucketID, kind, args[0])
-		// Retrieval errors must never print partial or synthetic values.
-		if err != nil {
-			return err
-		}
-		// JSON is explicit value output, while mutation receipts remain metadata-only.
-		if wantsJSON(cmd) {
-			return writeJSON(cmd, map[string]string{"name": args[0], "value": value})
-		}
-		_, err = fmt.Fprint(cmd.OutOrStdout(), value)
-		return err
-	default:
-		err := removeBucketEntry(client, bucketID, kind, args[0])
-		// Only confirmed deletion produces a successful receipt.
-		if err != nil {
-			return err
-		}
-		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "bucket_"+kind)
-		return writeBucketEntryReceipt(cmd, bucketID, bucketName, kind, []string{args[0]}, "removed")
-	}
 }
 
 // collectBucketEntries completes validation and prompting for the batch before the first write.
@@ -357,11 +603,7 @@ func writeBucketEntryReceipt(cmd *cobra.Command, bucketID, bucketName, kind stri
 	return err
 }
 
-// init exposes environment and certificate storage alongside generic secrets.
+// init mounts the flat bucket entry verbs directly on bucketCmd.
 func init() {
-	for _, kind := range []string{"env", "cert"} {
-		group := commandGroup(kind, "Manage named bucket "+kind+" entries")
-		addBucketEntryCommands(group, kind)
-		bucketCmd.AddCommand(group)
-	}
+	bucketCmd.AddCommand(bucketSetCmd, bucketGetCmd, bucketRemoveCmd)
 }

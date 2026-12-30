@@ -14,10 +14,9 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// TestAppAuthDiagnosticSurvivesCLI proves the existing HTTP, terminal, and JSON
-// paths preserve Engine-owned explanations without a second auth formatter.
+// TestAppAuthDiagnosticSurvivesCLI proves the HTTP, terminal, and JSON paths preserve Engine-owned explanations verbatim.
 func TestAppAuthDiagnosticSurvivesCLI(t *testing.T) {
-	// This credential-free fixture mirrors the shared SDK/MCP validation envelope.
+	// This credential-free fixture mirrors Engine's structured validation envelope for Capability App planning.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -25,15 +24,12 @@ func TestAppAuthDiagnosticSurvivesCLI(t *testing.T) {
 	}))
 	defer server.Close()
 	client := cliapi.NewClient(server.URL, "fixture-key")
-	// Both commands must preserve the reviewed message rather than diagnose auth independently.
-	for _, plan := range []func(cliapi.DesiredConfigPlanIntent) (*cliapi.SDKConfigPlanResponse, error){client.PlanSDKConfig, client.PlanMCPConfig} {
-		_, err := plan(cliapi.DesiredConfigPlanIntent{Config: json.RawMessage(`{}`)})
-		assertAppAuthDiagnostic(t, fmt.Errorf("failed to plan app: %w", err))
-	}
+	// Capability App plan must preserve the reviewed Engine message without synthesizing a second formatter.
+	_, err := client.PlanUnifiedAppConfig(cliapi.DesiredConfigPlanIntent{Config: json.RawMessage(`{}`)})
+	assertAppAuthDiagnostic(t, fmt.Errorf("failed to plan app: %w", err))
 }
 
-// assertAppAuthDiagnostic checks human output and machine projection from the
-// same typed cause, including concrete scheme names and operation requirements.
+// assertAppAuthDiagnostic checks human output and machine projection from the same typed cause.
 func assertAppAuthDiagnostic(t *testing.T, err error) {
 	t.Helper()
 	var apiErr *cliapi.APIError
@@ -43,15 +39,15 @@ func assertAppAuthDiagnostic(t *testing.T, err error) {
 	}
 	// Terminal users need the selection, affected operations, and a correction in one place.
 	for _, want := range []string{`"Jira"`, `auth.name="OAuth2"`, "7 selected operation(s)", `"getUserEmail"`, `"basicAuth" (basic)`, "explicit list of compatible operations"} {
+		// Check wrapped output, not just the bare API error.
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("missing %q in %s", want, err)
-		} // Check wrapped output, not just the bare API error.
+		}
 	}
 	assertAppAuthDiagnosticJSON(t, err, apiErr)
 }
 
-// assertAppAuthDiagnosticJSON verifies agents receive the same Engine-owned
-// explanation as terminal users through the existing command error projection.
+// assertAppAuthDiagnosticJSON verifies agents receive the same Engine-owned explanation through JSON error projection.
 func assertAppAuthDiagnosticJSON(t *testing.T, err error, apiErr *cliapi.APIError) {
 	t.Helper()
 	command := &cobra.Command{Use: "plan"}

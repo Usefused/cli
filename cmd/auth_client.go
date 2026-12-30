@@ -30,14 +30,15 @@ generation step -- only the language is chosen.`,
 var authClientLanguage string
 var authClientOut string
 
+// init registers the offline built-in Fused Auth client directly under the canonical app command.
 func init() {
 	authClientCmd.Flags().StringVarP(&authClientLanguage, "language", "l", "ts", "Client language: ts or python")
 	authClientCmd.Flags().StringVarP(&authClientOut, "out", "o", ".", "Directory to write the fused-auth package into")
-	// Group under `sdk` so the built-in auth client sits beside generated SDKs;
-	// unlike other sdk commands it is local-only and needs no Engine connection.
-	sdkCmd.AddCommand(authClientCmd)
+	// Attach directly to appCmd because auth-client is local-only and needs no Engine connection.
+	appCmd.AddCommand(authClientCmd)
 }
 
+// runAuthClient validates the selected language and writes the embedded Fused Auth client tree to disk.
 func runAuthClient(cmd *cobra.Command, _ []string) error {
 	dir, ok := map[string]string{"ts": "typescript", "python": "python"}[authClientLanguage]
 	// Unknown languages fail fast rather than materializing an empty directory.
@@ -47,6 +48,7 @@ func runAuthClient(cmd *cobra.Command, _ []string) error {
 	root := "assets/fused-auth/" + dir
 	dest := filepath.Join(authClientOut, "fused-auth")
 	written, err := copyEmbeddedClientTree(FusedAuthAssets, root, dest)
+	// Surface write failures without reporting a materialized package.
 	if err != nil {
 		return err
 	}
@@ -57,7 +59,7 @@ func runAuthClient(cmd *cobra.Command, _ []string) error {
 // copyEmbeddedClientTree writes every embedded file under root into dest,
 // preserving relative paths. The Python `init.py` asset is renamed to
 // `__init__.py` on write because go:embed excludes files whose names start with
-// an underscore. It is shared by the auth and admin built-in clients.
+// an underscore. It is shared by the embedded auth and runtime clients.
 func copyEmbeddedClientTree(efs fs.FS, root, dest string) (int, error) {
 	written := 0
 	err := fs.WalkDir(efs, root, func(path string, d fs.DirEntry, walkErr error) error {

@@ -36,21 +36,18 @@ type skillSpec struct {
 }
 
 // skillSpecs is every skill this CLI ships. fused-cli is the entry point
-// (setup, access management, global config, and an index); fused-workspace/
-// fused-sdk/fused-mcp/fused-webhook/fused-bucket each own one config kind's
-// commands and shape; fused-unified-app owns hosted TypeScript apps;
-// fused-config holds cross-cutting config owned by no single kind
-// (execution policy, connection profiles, and their OpenAPI/Postman
-// equivalent); fused-notifications explains plan/apply notices. Domain skills
-// link to one another instead of duplicating details.
+// (setup, access management, global config, and an index); fused-workspace,
+// fused-unified-app, fused-grant, and fused-bucket own core resource workflows;
+// fused-config holds cross-cutting config (execution policy, connection
+// profiles, and OpenAPI/Postman connect config); fused-notifications explains
+// plan/apply notices. Domain skills link to one another instead of duplicating details.
 var skillSpecs = []skillSpec{
 	{
 		name:    "fused-cli",
-		summary: "Setup, credentials, team/user access management, and an index of the other skills",
+		summary: "Setup, credentials, team/user access management, execution grants, and an index of the other skills",
 		manifest: []string{
 			"SKILL.md",
 			"reference/access-management.md",
-			"reference/build-sdk-or-mcp.md",
 		},
 	},
 	{
@@ -61,23 +58,15 @@ var skillSpecs = []skillSpec{
 		},
 	},
 	{
-		name:    "fused-sdk",
-		summary: "Generating or calling a typed SDK: operation selection, execution REST, auth/connect scoping",
-		manifest: []string{
-			"SKILL.md",
-			"reference/engine-execution-api.md",
-		},
-	},
-	{
 		name:    "fused-unified-app",
-		summary: "Building and deploying hosted TypeScript Unified Apps with selected service operations",
+		summary: "Building and deploying Fused Apps with useFunction and fused.call",
 		manifest: []string{
 			"SKILL.md",
 		},
 	},
 	{
-		name:    "fused-mcp",
-		summary: "Deploying a Fused-hosted MCP server: operation selection and calling convention",
+		name:    "fused-grant",
+		summary: "Execution Grants: OIDC workload minting, team approvals, break-glass static tokens, and grant export",
 		manifest: []string{
 			"SKILL.md",
 		},
@@ -98,13 +87,6 @@ var skillSpecs = []skillSpec{
 			"reference/connection-profiles.md",
 			"reference/import-overlays.md",
 			"reference/openapi-postman.md",
-		},
-	},
-	{
-		name:    "fused-webhook",
-		summary: "Inbound webhook registration and SDK webhook attachments",
-		manifest: []string{
-			"SKILL.md",
 		},
 	},
 	{
@@ -137,9 +119,9 @@ func sortedSkillSpecNames() []string {
 var skillCmd = &cobra.Command{
 	Use:   "skill",
 	Short: "Print, list, or install a fused-cli skill",
-	Long: `Print, list, or install a skill that teaches an agent how to edit
-Fused workspace, SDK, MCP, bucket, execution policy, and connection profile
-configs using this CLI.
+	Long: `Print, list, or install a skill that teaches an agent how to manage
+Fused workspaces, Fused Apps, buckets, execution tokens, execution
+policies, and connection profiles using this CLI.
 
 'skill install' always requires --for <agent>: this CLI never assumes which
 agent or app you use, so nothing gets installed unless you say so explicitly.

@@ -86,6 +86,7 @@ func configureServiceSurface() {
 		serviceListFlags = workspaceServiceListFlags
 		return runServiceOperations(cmd, args[0])
 	})
+	relocateCommand(serviceOperationCmd, serviceOperationFindCmd, serviceOperationFindCmd.Use, serviceOperationFindCmd.Short)
 	for _, c := range []*cobra.Command{serviceShowCmd, serviceOperationShowCmd} {
 		c.Flags().Bool("registry", false, "Read the Registry catalog instead of enabled workspace services")
 		c.PreRunE = requireWorkspaceService
@@ -112,12 +113,6 @@ func configureServiceSurface() {
 		return err
 	}
 	relocateCommand(serviceCmd, workspaceRefreshMissingContractsCmd, "refresh-missing-contracts", workspaceRefreshMissingContractsCmd.Short)
-	// MCP catalogs belong to enabled services, independently of registry webhook definitions.
-	for _, c := range workspaceServiceCmd.Commands() {
-		if c.Name() == "mcp" {
-			relocateCommand(serviceCmd, c, c.Use, c.Short)
-		} // Preserve imported MCP workflows.
-	}
 	definitions := commandGroup("webhook", "Inspect provider webhook definitions")
 	relocateCommand(definitions, serviceWebhooksCmd, "list <service-slug>", "List Registry webhook definitions (requires --registry)")
 	serviceWebhooksCmd.Flags().Bool("registry", false, "Inspect provider definitions in the Registry")
@@ -143,28 +138,8 @@ func requireRegistryMutation(cmd *cobra.Command, _ []string) error {
 	return nil
 }
 
-// configureSecretSurface keeps provider removal under buckets while connect owns credential setup.
-func configureSecretSurface() {
-	RootCmd.RemoveCommand(secretCmd)
-	bucketCmd.RemoveCommand(bucketSecretsCmd)
-	credential := commandGroup("credential", "Manage provider authentication credentials stored in a bucket")
-	bucketCmd.AddCommand(credential)
-	relocateCommand(credential, secretDeleteCmd, secretDeleteCmd.Use, secretDeleteCmd.Short)
-	relocateCommand(bucketSecretCmd, secretListCmd, "list <bucket-name-or-id>", "List all secret and credential metadata in a bucket")
-	secretListCmd.Args = cobra.ExactArgs(1)
-	secretListCmd.RunE = func(cmd *cobra.Command, args []string) error { secretListBucketID = args[0]; return runSecretList(cmd) }
-}
-
-// configureRemainingSurface keeps registration discovery under its canonical command path.
-func configureRemainingSurface() {
-	// Only one registration-list command remains; it accepts an ordinary service reference.
-	workspaceServiceCmd.RemoveCommand(workspaceServiceWebhooksCmd)
-}
-
 // init runs after resource registration and assembles the single canonical public command tree.
 func init() {
 	configureServiceSurface()
-	configureSecretSurface()
-	configureRemainingSurface()
 	configureAppSurface()
 }

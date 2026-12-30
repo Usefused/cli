@@ -1,84 +1,110 @@
 package cmd
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/Usefused/cli/internal/api"
 	"github.com/Usefused/cli/internal/configfile"
-	"gopkg.in/yaml.v3"
 )
 
-type planReceipt struct {
-	ConfigKey  string `json:"config_key"`
-	PlanID     string `json:"plan_id"`
-	SourceHash string `json:"source_hash"`
-	EngineURL  string `json:"engine_url,omitempty"`
-	CreatedAt  string `json:"created_at,omitempty"`
-	// NoToken carries init's --no-token intent through to apply (and survives
-	// a --no-apply receipt file, so a later `fused-cli apply` still honors
-	// it): Engine must not auto-issue this app family's first execution
-	// token, because the caller intends to mint their own separately via
-	// `fused-cli app token generate`.
-	NoToken bool `json:"no_token,omitempty"`
+// plannedServiceImport binds one non-mutating Registry spec import plan to a workspace plan receipt.
+type plannedServiceImport struct {
+	Name           string `json:"name"`
+	Slug           string `json:"slug"`
+	SourceFile     string `json:"source_file"`
+	PlanID         string `json:"plan_id"`
+	ReviewHash     string `json:"review_hash"`
+	SpecSourceHash string `json:"spec_source_hash,omitempty"`
+	Action         string `json:"action"`
+	IsNewService   bool   `json:"is_new_service,omitempty"`
+	TargetVersion  string `json:"target_version,omitempty"`
+	ShouldApply    bool   `json:"should_apply,omitempty"`
+	HasAttachments bool   `json:"has_attachments,omitempty"`
 }
 
+// planReceipt binds one Engine-computed plan to the exact local config bytes, spec import hashes, and target Engine URL.
+type planReceipt struct {
+	ConfigKey             string                 `json:"config_key"`
+	PlanID                string                 `json:"plan_id"`
+	PlanRevision          int                    `json:"plan_revision,omitempty"`
+	SourceHash            string                 `json:"source_hash"`
+	RemoteSourceHash      string                 `json:"remote_source_hash,omitempty"`
+	EngineURL             string                 `json:"engine_url,omitempty"`
+	CreatedAt             string                 `json:"created_at,omitempty"`
+	ServiceImports        []plannedServiceImport `json:"service_imports,omitempty"`
+	DeferredWorkspacePlan bool                   `json:"deferred_workspace_plan,omitempty"`
+}
+
+// effectivePlanRevision returns the persisted Engine plan revision or defaults to 1 for receipts without revision metadata.
+func (r planReceipt) effectivePlanRevision() int {
+	// Default zero or negative revisions to 1 matching Engine's positive revision check.
+	if r.PlanRevision <= 0 {
+		return 1
+	}
+	return r.PlanRevision
+}
+
+// effectiveRemoteSourceHash returns Engine's canonical source_hash when recorded, falling back to the local file hash.
+func (r planReceipt) effectiveRemoteSourceHash() string {
+	// Prefer Engine's canonicalized source_hash for /unified-app-config/apply and /grant-config/apply parity.
+	if strings.TrimSpace(r.RemoteSourceHash) != "" {
+		return r.RemoteSourceHash
+	}
+	return r.SourceHash
+}
+
+// plannedConfig captures Engine's non-mutating plan response alongside its local receipt.
 type plannedConfig struct {
 	receipt             planReceipt
-	displayConfigKey    string
 	summary             map[string]interface{}
 	notifications       api.NotificationInbox
-	credentialReadiness *api.CredentialReadiness
 	requiredPermissions []api.PermissionRequirement
 }
 
+// planResultOutput formats one planned config entry for structured JSON automation output.
 type planResultOutput struct {
 	planReceipt
 	Summary             map[string]interface{}      `json:"summary"`
 	Notifications       api.NotificationInbox       `json:"notifications,omitempty"`
-	CredentialReadiness *api.CredentialReadiness    `json:"credential_readiness,omitempty"`
 	RequiredPermissions []api.PermissionRequirement `json:"required_permissions"`
 }
 
+// configKindFilter scopes plan/apply execution to a specific v1 config kind.
 type configKindFilter string
 
 const (
-	filterAll       configKindFilter = ""
-	filterSDK       configKindFilter = "sdk"
 	filterUnified   configKindFilter = "unified_app"
-	filterMCP       configKindFilter = "mcp"
 	filterWorkspace configKindFilter = "workspace"
-	filterWebhook   configKindFilter = "webhook"
+	filterGrant     configKindFilter = "grant"
 )
 
+// planOptions controls target scope, filtering, receipt output, and rendering for plan runs.
 type planOptions struct {
-	filter            configKindFilter
-	jsonOut           bool
-	receiptOut        string
-	ownerTeamSlug     string
-	interactive       bool
-	reviewCredentials bool
-	output            io.Writer
-	auditCtx          context.Context
-	auditAction       string
+	scope       configTargetScope
+	targetFile  string
+	filter      configKindFilter
+	jsonOut     bool
+	receiptOut  string
+	output      io.Writer
+	auditCtx    context.Context
+	auditAction string
 }
 
+// applyOptions controls target scope, filtering, receipt selection, and rendering for apply runs.
 type applyOptions struct {
+	scope       configTargetScope
+	targetFile  string
 	filter      configKindFilter
-	download    bool
 	jsonOut     bool
 	planID      string
 	receiptPath string
@@ -87,291 +113,91 @@ type applyOptions struct {
 	auditAction string
 }
 
-type sdkApplyOutput struct {
-	ConfigKey        string                 `json:"config_key"`
-	PlanID           string                 `json:"plan_id"`
-	Status           string                 `json:"status"`
-	SDKID            string                 `json:"sdk_id"`
-	VersionID        string                 `json:"version_id"`
-	ExecutionToken   string                 `json:"execution_token,omitempty"`
-	HostedMCP        bool                   `json:"hosted_mcp,omitempty"`
-	MCPTransportURLs *api.MCPTransportURLs  `json:"mcp_transport_urls,omitempty"`
-	Generation       sdkApplyStageOutput    `json:"generation"`
-	Download         sdkApplyDownloadOutput `json:"download"`
-}
-
-type sdkApplyStageOutput struct {
-	Status string `json:"status"`
-	JobID  string `json:"job_id,omitempty"`
-}
-
-type sdkApplyDownloadOutput struct {
-	Status string `json:"status"`
-	Path   string `json:"path,omitempty"`
-}
-
-type sdkApplyStageError struct {
-	Stage          string
-	ResourceLabel  string
-	SDKName        string
-	SDKID          string
-	VersionID      string
-	JobID          string
-	ExecutionToken string
-	Err            error
-}
-
-const (
-	// Polling uses short Engine-owned reads while leaving ample time for durable background generation.
-	sdkGenerationPollInterval = time.Second
-	sdkGenerationWaitTimeout  = 10 * time.Minute
-)
-
-// sdkApplyOutcomeUnknownError prevents a lost SDK/API apply response from being presented as a safely retryable dependency failure.
-type sdkApplyOutcomeUnknownError struct {
-	cause     error
-	planID    string
-	configKey string
-	sdkName   string
-	version   string
-	resource  string
-}
-
-// Error explains the ambiguous mutation boundary and directs the operator to an exact read-only target.
-func (err *sdkApplyOutcomeUnknownError) Error() string {
-	label := normalizedSDKResourceLabel(err.resource)
-	return fmt.Sprintf(
-		"%s apply outcome is unknown for plan %s and target %s; the response did not prove whether the version committed. Do not retry this apply until inspecting state with `%s`.",
-		label, safeWorkspaceOutcomeToken(err.planID, "unavailable"), safeSDKApplyRecoveryTarget(err.sdkName, err.version), err.recoveryCommand(),
-	)
-}
-
-// Unwrap retains the transport or HTTP cause for logs without changing the non-retryable command contract.
-func (err *sdkApplyOutcomeUnknownError) Unwrap() error {
-	return err.cause
-}
-
-// recoveryCommand builds one inert shared-lifecycle state-inspection command for the immutable candidate version.
-func (err *sdkApplyOutcomeUnknownError) recoveryCommand() string {
-	return "fused-cli app show " + shellQuoteWorkspaceServiceArg(safeSDKApplyRecoveryTarget(err.sdkName, err.version))
-}
-
-// jsonDetails preserves the reviewed plan and local config identity needed to correlate an ambiguous apply.
-func (err *sdkApplyOutcomeUnknownError) jsonDetails() map[string]any {
-	return map[string]any{
-		"plan_id": err.planID, "config_key": err.configKey,
-		"sdk": err.sdkName, "version": err.version,
-	}
-}
-
-var safeSDKApplyRecoveryPartPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-
-// safeSDKApplyRecoveryTarget admits only app identity characters that cannot alter a copied shell command or target split.
-func safeSDKApplyRecoveryTarget(name, version string) string {
-	// Both identity parts must remain exact and unambiguous before they are included in recovery output.
-	if !safeSDKApplyRecoveryPartPattern.MatchString(name) || !safeSDKApplyRecoveryPartPattern.MatchString(version) {
-		return "<sdk-name>@<version>"
-	}
-	return name + "@" + version
-}
-
-// classifySDKApplyFailure upgrades only unproven SDK/API write-boundary failures while preserving authoritative commit evidence.
-func classifySDKApplyFailure(cause error, cfg *configfile.ParsedConfig, receipt planReceipt) error {
-	var apiErr *api.APIError
-	// Non-API preparation failures happen before this classifier's known write boundary and retain their original local semantics.
-	if !errors.As(cause, &apiErr) {
-		return cause
-	}
-	// Only positive or negative commit proof is authoritative; an explicit unknown state still requires safe read-only recovery.
-	if apiErr.CommitState == "committed" || apiErr.CommitState == "not_committed" {
-		return cause
-	}
-	// A deadline, connection loss, or generic 5xx crossed the apply boundary without proving whether the immutable version exists.
-	if apiErr.CommitState != "unknown" && apiErr.Code != "request_timed_out" && apiErr.Code != "request_cancelled" && apiErr.Code != "engine_unavailable" && apiErr.Code != "sdk_apply_response_invalid" && apiErr.HTTPStatus < 500 {
-		return cause
-	}
-	return &sdkApplyOutcomeUnknownError{
-		cause: cause, planID: receipt.PlanID, configKey: cfg.ConfigKey,
-		sdkName: cfg.SDK.Name, version: cfg.SDK.Version, resource: sdkApplyResourceLabel(cfg.SDK),
-	}
-}
-
-// Error reports the failed SDK/API lifecycle stage without discarding the Engine error.
-func (err *sdkApplyStageError) Error() string {
-	return fmt.Sprintf("%s %s stage failed for %s: %v", normalizedSDKResourceLabel(err.ResourceLabel), err.Stage, err.SDKName, err.Err)
-}
-
-// Unwrap exposes the underlying Engine or local filesystem failure.
-func (err *sdkApplyStageError) Unwrap() error { return err.Err }
-
-// jsonDetails returns stable stage context for the CLI JSON error envelope.
-func (err *sdkApplyStageError) jsonDetails() map[string]any {
-	details := map[string]any{"stage": err.Stage, "sdk": err.SDKName}
-	// A post-commit JSON failure is the caller's only opportunity to recover the Engine's one-time plaintext token.
-	if err.ExecutionToken != "" {
-		details["execution_token"] = err.ExecutionToken
-	}
-	// Stable app identities let automation continue recovery without repeating the committed apply.
-	if err.SDKID != "" {
-		details["sdk_id"] = err.SDKID
-	}
-	if err.VersionID != "" {
-		details["version_id"] = err.VersionID
-	}
-	if err.JobID != "" {
-		details["job_id"] = err.JobID
-	}
-	return details
-}
-
+// workspaceApplyPayload carries apply-only resolved environment bindings, generic bucket secrets, and verified spec imports.
 type workspaceApplyPayload struct {
 	profileMaterials      map[string]api.ConnectMaterial
 	bucketSecretMaterials map[string]string
+	serviceImports        []preparedServiceSourceImport
 }
 
+// preparedConfigApply pairs one validated desired-state config with its verified plan receipt.
 type preparedConfigApply struct {
 	config           *configfile.ParsedConfig
 	receipt          planReceipt
 	workspacePayload *workspaceApplyPayload
 }
 
-// runConfigPlan loads and validates local desired state before using the shared planner and optional SDK credential remediation.
+// runConfigPlan loads and validates local desired state, requests Engine plans, and writes plan receipts.
 func runConfigPlan(opts planOptions) error {
-	run, err := configfile.LoadRun(effectiveConfigFile())
+	run, err := loadConfigRunForScope(opts.scope, opts.targetFile)
+	// Reject invalid local config files before contacting Engine.
 	if err != nil {
 		return err
 	}
 	configs := filteredConfigs(run.Configs, opts.filter)
+	// Do not silently succeed when no configs match the requested scope.
 	if len(configs) == 0 {
-		return fmt.Errorf("no %s configs found", configFilterName(opts.filter))
+		return fmt.Errorf("no %s configs found", scopeDisplayLabel(opts.scope, opts.filter))
 	}
+	// Show resolved local paths during human planning runs.
 	if !opts.jsonOut {
-		printResolvedConfigPaths(configs)
+		printResolvedConfigPaths(opts.output, run, configs)
 	}
 	client, err := getAPIClient()
+	// Planning requires valid Engine credentials.
 	if err != nil {
 		return err
 	}
 	engineURL, _ := GetEngineURL()
 	var planned []plannedConfig
 	for _, cfg := range configs {
-		result, err := planConfigWithRemediation(client, cfg, engineURL, opts)
+		result, err := planOneConfig(opts.auditCtx, client, cfg, engineURL)
+		// Abort planning on the first Engine rejection to preserve exact error context.
 		if err != nil {
 			return err
 		}
 		planned = append(planned, result)
+		// Persist the receipt so subsequent apply runs can verify source hash and Engine URL.
 		if err := maybeWritePlanReceipt(cfg, result.receipt, opts, len(configs)); err != nil {
 			return err
 		}
 	}
-	return printPlanResult(planned, opts.jsonOut)
+	return printPlanResult(planned, opts.jsonOut, opts.output)
 }
 
-// planConfigWithRemediation reviews init readiness or offers ordinary SDK-plan setup without changing automation behavior.
-func planConfigWithRemediation(client *api.Client, cfg *configfile.ParsedConfig, engineURL string, opts planOptions) (plannedConfig, error) {
-	result, err := planOneConfig(client, cfg, engineURL, opts.ownerTeamSlug)
-	// A failed plan is authoritative and cannot be reinterpreted as mutable credential absence.
-	if err != nil {
-		return plannedConfig{}, err
-	}
-	// Automation never opens a browser, prompts, or writes secrets; ready plans need no review.
-	if !opts.interactive || opts.jsonOut || result.credentialReadiness == nil || len(result.credentialReadiness.MissingCredentials) == 0 {
-		return result, nil
-	}
-	// Init shares one explicit setup/proceed/cancel choice across SDK and MCP creation.
-	if opts.reviewCredentials {
-		return reviewInitCredentialReadiness(client, cfg, engineURL, result, opts)
-	}
-	// Standalone MCP planning retains its existing non-mutating readiness output.
-	if cfg.Kind != configfile.KindSDK {
-		return result, nil
-	}
-	remediationErr := remediateSDKPlanReadiness(client, cfg, result.credentialReadiness, opts)
-	// Declining an optional convenience keeps the already-created valid plan.
-	if errors.Is(remediationErr, errCredentialStorageDeclined) {
-		fmt.Fprintln(opts.output, "Credential setup skipped; affected calls will return an actionable setup command until credentials are configured.")
-		return result, nil
-	}
-	// Collection or mutation failures are real operator-visible failures rather than silent skips.
-	if remediationErr != nil {
-		return plannedConfig{}, remediationErr
-	}
-	// One bounded retry refreshes readiness after the optional write without creating a prompt loop.
-	return planOneConfig(client, cfg, engineURL, opts.ownerTeamSlug)
-}
-
-// planOneConfig preserves each kind's Engine response, including app
-// credential readiness, without performing any mutation itself.
-func planOneConfig(client *api.Client, cfg *configfile.ParsedConfig, engineURL, ownerTeamSlug string) (plannedConfig, error) {
-	// Drafts may be incomplete locally. Publishing selected services always needs a provider bucket.
-	if app := readinessAppConfig(cfg); app != nil && len(app.Services) > 0 && strings.TrimSpace(app.Bucket) == "" {
-		return plannedConfig{}, fmt.Errorf("%s config requires a bucket when services are selected", cfg.Kind)
-	}
-	// Agent-only plans use the ordinary transport without inventing a default credential binding.
+// planOneConfig sends one validated v1 config (workspace, unified_app, or grant) to its Engine plan endpoint.
+func planOneConfig(ctx context.Context, client *api.Client, cfg *configfile.ParsedConfig, engineURL string) (plannedConfig, error) {
+	// Dispatch strictly to the three supported v1 declarative config kinds.
 	switch cfg.Kind {
 	case configfile.KindWorkspace:
-		raw, _ := json.Marshal(cfg.Workspace)
-		resp, err := client.PlanWorkspaceConfig(cfg.SourceHash, cfg.ConfigKey, raw)
-		if err != nil {
-			return plannedConfig{}, fmt.Errorf("failed to plan workspace %s: %w", cfg.ConfigKey, err)
-		}
-		return plannedConfig{
-			receipt:             newPlanReceipt(resp.PlanID, cfg.ConfigKey, cfg.SourceHash, engineURL),
-			summary:             resp.Summary,
-			notifications:       resp.Notifications,
-			requiredPermissions: resp.RequiredPermissions,
-		}, nil
-	case configfile.KindSDK:
-		raw, _ := json.Marshal(cfg.SDK)
-		resp, err := client.PlanSDKConfig(desiredConfigPlanIntent(cfg, raw, ownerTeamSlug))
-		// Package-free SDK configs are public APIs, even though they share the Engine adapter.
-		if err != nil {
-			return plannedConfig{}, fmt.Errorf("failed to plan %s %s: %w", sdkApplyResourceLabel(cfg.SDK), cfg.SDK.Name, err)
-		}
-		return plannedConfig{
-			receipt:             newPlanReceipt(resp.PlanID, cfg.ConfigKey, cfg.SourceHash, engineURL),
-			displayConfigKey:    sdkConfigDisplayKey(cfg.ConfigKey, cfg.SDK),
-			summary:             resp.Summary,
-			notifications:       resp.Notifications,
-			credentialReadiness: resp.CredentialReadiness,
-			requiredPermissions: resp.RequiredPermissions,
-		}, nil
+		return planWorkspaceConfig(client, cfg, engineURL)
 	case configfile.KindUnifiedApp:
-		// Compiler provenance travels in the same desired-state envelope under a separate route.
 		raw, _ := json.Marshal(cfg.UnifiedApp)
-		resp, err := client.PlanUnifiedAppConfig(desiredConfigPlanIntent(cfg, raw, ownerTeamSlug))
+		resp, err := client.PlanUnifiedAppConfig(desiredConfigPlanIntent(cfg, raw))
+		// Surface Engine compilation, validation, or permission rejections directly.
 		if err != nil {
-			return plannedConfig{}, fmt.Errorf("failed to plan Unified App %s: %w", cfg.UnifiedApp.Name, err)
+			return plannedConfig{}, fmt.Errorf("failed to plan Fused App %s: %w", cfg.UnifiedApp.Name, err)
 		}
 		return plannedConfig{
-			receipt: newPlanReceipt(resp.PlanID, cfg.ConfigKey, cfg.SourceHash, engineURL),
-			summary: resp.Summary, notifications: resp.Notifications,
-			credentialReadiness: resp.CredentialReadiness, requiredPermissions: resp.RequiredPermissions,
-		}, nil
-	case configfile.KindMCP:
-		raw, _ := json.Marshal(cfg.MCP)
-		resp, err := client.PlanMCPConfig(desiredConfigPlanIntent(cfg, raw, ownerTeamSlug))
-		if err != nil {
-			return plannedConfig{}, fmt.Errorf("failed to plan MCP %s: %w", cfg.MCP.Name, err)
-		}
-		return plannedConfig{
-			receipt:             newPlanReceipt(resp.PlanID, cfg.ConfigKey, cfg.SourceHash, engineURL),
-			summary:             resp.Summary,
+			receipt:             newPlanReceipt(resp.PlanID, resp.PlanRevision, cfg.ConfigKey, cfg.SourceHash, resp.SourceHash, engineURL),
+			summary:             unifiedAppPlanSummaryMap(resp),
 			notifications:       resp.Notifications,
-			credentialReadiness: resp.CredentialReadiness,
 			requiredPermissions: resp.RequiredPermissions,
 		}, nil
-	case configfile.KindWebhook:
-		raw, _ := json.Marshal(cfg.Webhook)
-		resp, err := client.PlanWebhookConfig(desiredConfigPlanIntent(cfg, raw, ownerTeamSlug))
+	case configfile.KindGrant:
+		raw, _ := json.Marshal(cfg.Grant)
+		resp, err := client.PlanGrantConfig(ctx, api.GrantConfigPlanRequest{
+			ConfigKey: cfg.ConfigKey,
+			Config:    raw,
+		})
+		// Surface Engine grant validation, anti-confused-deputy, or permission rejections directly.
 		if err != nil {
-			return plannedConfig{}, fmt.Errorf("failed to plan webhook %s: %w", cfg.Webhook.Name, err)
+			return plannedConfig{}, fmt.Errorf("failed to plan Grant %s: %w", cfg.Grant.Name, err)
 		}
-		// No notifications field -- kind: webhook never touches another
-		// app's state, unlike workspace/SDK/MCP applies.
 		return plannedConfig{
-			receipt:             newPlanReceipt(resp.PlanID, cfg.ConfigKey, cfg.SourceHash, engineURL),
-			summary:             resp.Summary,
+			receipt:             newPlanReceipt(resp.PlanID, resp.PlanRevision, cfg.ConfigKey, cfg.SourceHash, resp.SourceHash, engineURL),
+			summary:             grantPlanSummaryMap(resp),
+			notifications:       resp.Notifications,
 			requiredPermissions: resp.RequiredPermissions,
 		}, nil
 	default:
@@ -379,21 +205,372 @@ func planOneConfig(client *api.Client, cfg *configfile.ParsedConfig, engineURL, 
 	}
 }
 
-func desiredConfigPlanIntent(cfg *configfile.ParsedConfig, raw json.RawMessage, ownerTeamSlug string) api.DesiredConfigPlanIntent {
-	return api.DesiredConfigPlanIntent{SourceHash: cfg.SourceHash, ConfigKey: cfg.ConfigKey, OwnerTeamSlug: ownerTeamSlug, Config: raw}
+// planWorkspaceConfig plans any spec-backed service imports read-only and either defers workspace planning
+// for brand-new Registry services or explicitly pinned uncreated versions, or plans workspace policy alongside existing Registry services.
+func planWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, engineURL string) (plannedConfig, error) {
+	var imports []plannedServiceImport
+	deferWorkspacePlan := false
+	// Plan spec-backed service modules read-only before planning workspace services so authors review both together.
+	if len(cfg.ServiceSources) > 0 {
+		prepared, hashes, err := prepareWorkspaceServiceSourceImports(cfg.ServiceSources)
+		// Local spec path, symlink, or overlay failures abort planning before contacting Registry or Engine.
+		if err != nil {
+			return plannedConfig{}, fmt.Errorf("failed to prepare service spec imports for %s: %w", cfg.ConfigKey, err)
+		}
+		imports = make([]plannedServiceImport, 0, len(prepared))
+		for i, item := range prepared {
+			importResp, err := client.PlanSpecImport(item.req)
+			// Abort planning immediately if Registry rejects any spec import plan; plan never mutates Registry.
+			if err != nil {
+				return plannedConfig{}, fmt.Errorf("failed to plan service spec import %s: %w", item.name, err)
+			}
+			slug := strings.TrimSpace(importResp.Slug)
+			// Fall back to the prepared request slug if Registry omitted slug in its plan response.
+			if slug == "" {
+				slug = item.req.Slug
+			}
+			planned := plannedServiceImport{
+				Name:           item.name,
+				Slug:           slug,
+				SourceFile:     item.sourceFile,
+				PlanID:         importResp.PlanID,
+				ReviewHash:     importResp.ReviewHash,
+				SpecSourceHash: hashes[i],
+				Action:         importResp.Action,
+				IsNewService:   importResp.IsNewService,
+				TargetVersion:  strings.TrimSpace(importResp.TargetVersion),
+				ShouldApply:    shouldApplySpecImportPlan(importResp),
+				HasAttachments: len(item.attach) > 0,
+			}
+			// Brand-new services and explicitly pinned uncreated versions do not exist in Registry yet,
+			// so workspace config planning must wait until apply commits them.
+			if planned.ShouldApply && (planned.IsNewService || targetsUncreatedPinnedVersion(cfg.Workspace, planned)) {
+				deferWorkspacePlan = true
+			}
+			imports = append(imports, planned)
+		}
+	}
+
+	// Defer workspace/config/plan when any spec import creates a new service or an explicitly pinned version so plan stays read-only.
+	if deferWorkspacePlan {
+		receipt := newPlanReceipt(deferredWorkspacePlanID(imports), 0, cfg.ConfigKey, cfg.SourceHash, "", engineURL)
+		receipt.DeferredWorkspacePlan = true
+		receipt.ServiceImports = imports
+		summary := map[string]interface{}{
+			"service_imports":             serviceImportSummaryItems(imports),
+			"deferred_workspace_services": sortedWorkspaceServiceSlugs(cfg.Workspace),
+		}
+		return plannedConfig{
+			receipt: receipt,
+			summary: summary,
+		}, nil
+	}
+
+	raw, err := json.Marshal(cfg.Workspace)
+	// Reject serialization failures before contacting Engine's workspace plan endpoint.
+	if err != nil {
+		return plannedConfig{}, fmt.Errorf("failed to encode workspace %s: %w", cfg.ConfigKey, err)
+	}
+	resp, err := client.PlanWorkspaceConfig(cfg.SourceHash, cfg.ConfigKey, raw)
+	// Surface Engine validation or authorization failures verbatim.
+	if err != nil {
+		return plannedConfig{}, fmt.Errorf("failed to plan workspace %s: %w", cfg.ConfigKey, err)
+	}
+	receipt := newPlanReceipt(resp.PlanID, 0, cfg.ConfigKey, cfg.SourceHash, "", engineURL)
+	summary := resp.Summary
+	// Attach planned spec imports to the receipt and build a clean summary copy whenever imports or attachments will run.
+	if len(imports) > 0 {
+		receipt.ServiceImports = imports
+		// Include service_imports and post-import activation metadata whenever at least one spec or attachment will be applied.
+		if anyPlannedServiceImportAction(imports) {
+			summary = workspacePlanSummaryWithImports(resp.Summary, imports)
+		}
+	}
+	return plannedConfig{
+		receipt:             receipt,
+		summary:             summary,
+		notifications:       resp.Notifications,
+		requiredPermissions: resp.RequiredPermissions,
+	}, nil
 }
 
-func newPlanReceipt(planID, configKey, sourceHash, engineURL string) planReceipt {
+// targetsUncreatedPinnedVersion reports whether a workspace config explicitly pins the not-yet-created version
+// that a mutating spec import will create, requiring workspace planning to defer until apply commits the version.
+func targetsUncreatedPinnedVersion(ws *configfile.WorkspaceConfig, planned plannedServiceImport) bool {
+	// Skip when no workspace services exist or the planned import does not mutate Registry.
+	if ws == nil || len(ws.Services) == 0 || !planned.ShouldApply {
+		return false
+	}
+	action := strings.TrimSpace(planned.Action)
+	// Only create_version (and create_service as a safety guard) targets a version absent from Registry.
+	if action != "create_version" && action != "create_service" {
+		return false
+	}
+	targetVersion := strings.TrimSpace(planned.TargetVersion)
+	// Without a reported target version label we cannot match an explicit version pin.
+	if targetVersion == "" {
+		return false
+	}
+	// Check both the declared workspace service key and Registry slug because scoped names may normalize.
+	for _, key := range []string{strings.TrimSpace(planned.Name), strings.TrimSpace(planned.Slug)} {
+		// Skip blank lookup keys.
+		if key == "" {
+			continue
+		}
+		svc, ok := ws.Services[key]
+		// Ignore keys absent from the workspace service map.
+		if !ok {
+			continue
+		}
+		for _, v := range svc.Versions {
+			// Defer workspace planning when an explicit pin references the version that does not exist in Registry yet.
+			if strings.TrimSpace(v.Version) == targetVersion {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// workspacePlanSummaryWithImports copies Engine's summary without mutating it in place, drops confusing nil-only
+// placeholder keys (`actions: null`, `unmanaged_services: null`), and attaches planned service import metadata.
+func workspacePlanSummaryWithImports(engineSummary map[string]interface{}, imports []plannedServiceImport) map[string]interface{} {
+	summary := make(map[string]interface{}, len(engineSummary)+3)
+	for k, v := range engineSummary {
+		// Drop Engine's nil-only placeholder slices when service_imports are attached so the plan does not look like a no-op.
+		if v == nil && (k == "actions" || k == "unmanaged_services") {
+			continue
+		}
+		summary[k] = v
+	}
+	summary["service_imports"] = serviceImportSummaryItems(imports)
+	// Advertise that apply will re-plan and activate imported versions whenever at least one spec import will mutate Registry.
+	if anyPlannedServiceImportShouldApply(imports) {
+		summary["workspace_replan_after_import"] = true
+		// Include explicit `<slug>@<target_version>` entries so reviewers see exactly which service versions will activate on apply.
+		if pending := pendingWorkspaceActivationTargets(imports); len(pending) > 0 {
+			summary["pending_workspace_activation"] = pending
+		}
+	}
+	return summary
+}
+
+// anyPlannedServiceImportShouldApply reports whether at least one planned spec import will commit primary spec mutations.
+func anyPlannedServiceImportShouldApply(imports []plannedServiceImport) bool {
+	for _, imp := range imports {
+		// Primary spec mutations trigger post-import workspace re-planning and activation during apply.
+		if imp.ShouldApply {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingWorkspaceActivationTargets formats `<slug>@<target_version>` entries for mutating spec imports that apply will activate.
+func pendingWorkspaceActivationTargets(imports []plannedServiceImport) []string {
+	var targets []string
+	for _, imp := range imports {
+		// Only mutating spec imports await post-import workspace activation.
+		if !imp.ShouldApply {
+			continue
+		}
+		label := plannedImportLabel(imp)
+		// Skip entries without any usable service identifier.
+		if label == "" {
+			continue
+		}
+		// Qualify with @<target_version> whenever Registry reported the version that will be created or updated.
+		if ver := strings.TrimSpace(imp.TargetVersion); ver != "" {
+			label += "@" + ver
+		}
+		targets = append(targets, label)
+	}
+	return targets
+}
+
+// plannedImportLabel returns the canonical Registry slug for a planned spec import, falling back to its local service name.
+func plannedImportLabel(imp plannedServiceImport) string {
+	// Prefer Registry's normalized slug when present on the plan receipt.
+	if slug := strings.TrimSpace(imp.Slug); slug != "" {
+		return slug
+	}
+	return strings.TrimSpace(imp.Name)
+}
+
+// deferredWorkspacePlanID derives a deterministic non-empty synthetic receipt PlanID for deferred workspace plans.
+func deferredWorkspacePlanID(imports []plannedServiceImport) string {
+	// Anchor the deferred receipt ID to the first planned import ID when present.
+	if len(imports) > 0 && strings.TrimSpace(imports[0].PlanID) != "" {
+		return "deferred:" + strings.TrimSpace(imports[0].PlanID)
+	}
+	for _, imp := range imports {
+		// Fall back to the first non-empty import plan ID if the leading import had no ID.
+		if strings.TrimSpace(imp.PlanID) != "" {
+			return "deferred:" + strings.TrimSpace(imp.PlanID)
+		}
+	}
+	return "deferred:import"
+}
+
+// anyPlannedServiceImportAction reports whether any planned spec import requires primary apply or attachment submission.
+func anyPlannedServiceImportAction(imports []plannedServiceImport) bool {
+	for _, imp := range imports {
+		// Surface imports that mutate primary specs or carry additive A2A/MCP attachments.
+		if imp.ShouldApply || imp.HasAttachments {
+			return true
+		}
+	}
+	return false
+}
+
+// serviceImportSummaryItems projects planned spec imports into concise review summary objects.
+func serviceImportSummaryItems(imports []plannedServiceImport) []map[string]interface{} {
+	items := make([]map[string]interface{}, 0, len(imports))
+	for _, imp := range imports {
+		items = append(items, map[string]interface{}{
+			"name":            imp.Name,
+			"slug":            imp.Slug,
+			"action":          imp.Action,
+			"is_new_service":  imp.IsNewService,
+			"target_version":  imp.TargetVersion,
+			"should_apply":    imp.ShouldApply,
+			"has_attachments": imp.HasAttachments,
+		})
+	}
+	return items
+}
+
+// sortedWorkspaceServiceSlugs returns the sorted workspace service keys for deterministic deferred plan summaries.
+func sortedWorkspaceServiceSlugs(ws *configfile.WorkspaceConfig) []string {
+	// Return an empty slice when no workspace service map is present.
+	if ws == nil || len(ws.Services) == 0 {
+		return []string{}
+	}
+	slugs := make([]string, 0, len(ws.Services))
+	for slug := range ws.Services {
+		slugs = append(slugs, slug)
+	}
+	sort.Strings(slugs)
+	return slugs
+}
+
+// verifyPlannedServiceImports re-prepares local spec sources and proves they still match the reviewed plan receipt fail-closed.
+func verifyPlannedServiceImports(sources []configfile.ServiceSourceDecl, planned []plannedServiceImport) ([]preparedServiceSourceImport, error) {
+	prepared, hashes, err := prepareWorkspaceServiceSourceImports(sources)
+	// Reject missing, escaping, symlinked, or invalid local spec files before any apply mutation starts.
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify planned service spec imports: %w", err)
+	}
+	// Fail closed when the number of spec-backed service declarations changed since plan ran.
+	if len(prepared) != len(planned) {
+		return nil, fmt.Errorf("service spec sources changed since plan was created (%d vs %d); run plan again", len(prepared), len(planned))
+	}
+	for i, imp := range planned {
+		// Fail closed if service slug order or identity drifted relative to the saved receipt.
+		if prepared[i].req.Slug != imp.Slug || prepared[i].name != imp.Name {
+			return nil, fmt.Errorf("service spec source %q does not match planned import %q; run plan again", prepared[i].name, imp.Name)
+		}
+		// Fail closed if any local spec file, attachment, or overlay byte changed after plan created the receipt.
+		if strings.TrimSpace(imp.SpecSourceHash) == "" || hashes[i] != imp.SpecSourceHash {
+			return nil, fmt.Errorf("local spec content for service %q changed since plan was created; run plan again", prepared[i].name)
+		}
+		// Fail closed if attachment presence diverged from the planned receipt.
+		if (len(prepared[i].attach) > 0) != imp.HasAttachments {
+			return nil, fmt.Errorf("service attachments for %q changed since plan was created; run plan again", prepared[i].name)
+		}
+	}
+	return prepared, nil
+}
+
+// unifiedAppPlanSummaryMap returns Engine's summary map or projects v1 Fused App diff fields when summary is omitted.
+func unifiedAppPlanSummaryMap(resp *api.SDKConfigPlanResponse) map[string]any {
+	// Prefer Engine's explicit summary map when populated.
+	if len(resp.Summary) > 0 {
+		return resp.Summary
+	}
+	summary := make(map[string]any)
+	// Include immutable compiled bundle digest when returned by Engine.
+	if strings.TrimSpace(resp.BundleDigest) != "" {
+		summary["bundle_digest"] = resp.BundleDigest
+	}
+	// Include exported Fused App function entries when returned by Engine.
+	if len(resp.Entries) > 0 {
+		summary["entries"] = resp.Entries
+	}
+	// Include structured planned actions when returned directly by Engine.
+	if len(resp.Actions) > 0 {
+		summary["actions"] = resp.Actions
+	}
+	// Include warnings when returned directly by Engine.
+	if len(resp.Warnings) > 0 {
+		summary["warnings"] = resp.Warnings
+	}
+	// Include blockers when returned directly by Engine.
+	if len(resp.Blockers) > 0 {
+		summary["blockers"] = resp.Blockers
+	}
+	return summary
+}
+
+// grantPlanSummaryMap returns Engine's summary map or projects action, changes, approving teams, warnings, and blockers when summary is omitted.
+func grantPlanSummaryMap(resp *api.GrantConfigPlanResponse) map[string]any {
+	// Prefer Engine's explicit summary object when populated.
+	if len(resp.Summary) > 0 {
+		return resp.Summary
+	}
+	summary := make(map[string]any)
+	// Include the planned grant mutation action (create, update, noop, stage_widening) when provided by Engine.
+	if strings.TrimSpace(resp.Action) != "" {
+		summary["action"] = resp.Action
+	}
+	// Include human-readable planned change lines when returned by Engine.
+	if len(resp.Changes) > 0 {
+		summary["changes"] = resp.Changes
+	}
+	// Include owning teams whose approval is required before activation or promotion.
+	if len(resp.RequiresApprovalTeams) > 0 {
+		summary["requires_approval_teams"] = resp.RequiresApprovalTeams
+	}
+	// Include structured planned actions when returned directly by Engine.
+	if len(resp.Actions) > 0 {
+		summary["actions"] = resp.Actions
+	}
+	// Include warnings when returned directly by Engine.
+	if len(resp.Warnings) > 0 {
+		summary["warnings"] = resp.Warnings
+	}
+	// Include blockers when returned directly by Engine.
+	if len(resp.Blockers) > 0 {
+		summary["blockers"] = resp.Blockers
+	}
+	return summary
+}
+
+// desiredConfigPlanIntent packages config key and raw Fused App JSON for Engine's strict plan envelope.
+func desiredConfigPlanIntent(cfg *configfile.ParsedConfig, raw json.RawMessage) api.DesiredConfigPlanIntent {
+	return api.DesiredConfigPlanIntent{ConfigKey: cfg.ConfigKey, Config: raw}
+}
+
+// newPlanReceipt constructs a timestamped receipt bound to the canonicalized target Engine URL and optional remote revision/hash.
+func newPlanReceipt(planID string, planRevision int, configKey, localSourceHash, remoteSourceHash, engineURL string) planReceipt {
+	// Omit redundant remote_source_hash when identical to the local file hash.
+	if remoteSourceHash == localSourceHash {
+		remoteSourceHash = ""
+	}
 	return planReceipt{
-		ConfigKey:  configKey,
-		PlanID:     planID,
-		SourceHash: sourceHash,
-		EngineURL:  canonicalEngineURLOrRaw(engineURL),
-		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+		ConfigKey:        configKey,
+		PlanID:           planID,
+		PlanRevision:     planRevision,
+		SourceHash:       localSourceHash,
+		RemoteSourceHash: remoteSourceHash,
+		EngineURL:        canonicalEngineURLOrRaw(engineURL),
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
 	}
 }
 
+// maybeWritePlanReceipt writes either the caller-specified receipt file or the default .fused/.state receipt path.
 func maybeWritePlanReceipt(cfg *configfile.ParsedConfig, receipt planReceipt, opts planOptions, count int) error {
+	// An explicit receipt path can only bind one config deterministically.
 	if opts.receiptOut != "" {
 		if count > 1 {
 			return errors.New("--receipt-out can only be used with one config")
@@ -404,32 +581,29 @@ func maybeWritePlanReceipt(cfg *configfile.ParsedConfig, receipt planReceipt, op
 }
 
 // printPlanResult renders complete human plan guidance or the equivalent stable structured receipt array.
-func printPlanResult(planned []plannedConfig, jsonOut bool) error {
-	// Structured output preserves canonical receipt fields for automation and backward compatibility.
+func printPlanResult(planned []plannedConfig, jsonOut bool, out io.Writer) error {
+	// Default direct helper callers to stdout when no explicit writer was provided.
+	if out == nil {
+		out = os.Stdout
+	}
+	// Structured output preserves canonical receipt fields for automation.
 	if jsonOut {
-		return json.NewEncoder(os.Stdout).Encode(planResultOutputs(planned))
+		return json.NewEncoder(out).Encode(planResultOutputs(planned))
 	}
 	for _, result := range planned {
 		receipt := result.receipt
-		displayConfigKey := result.displayConfigKey
-		// Older and non-SDK planned results retain their canonical receipt identity when no presentation alias exists.
-		if displayConfigKey == "" {
-			displayConfigKey = receipt.ConfigKey
-		}
-		fmt.Printf("Plan created for %s (Plan ID: %s)\n", displayConfigKey, receipt.PlanID)
+		fmt.Fprintf(out, "Plan created for %s (Plan ID: %s)\n", receipt.ConfigKey, receipt.PlanID)
 		// Summary rendering failures stop before later guidance produces an incomplete review.
-		if err := printPlanSummary(os.Stdout, result.summary); err != nil {
+		if err := printPlanSummary(out, result.summary); err != nil {
 			return err
 		}
-		printRequiredPermissions(os.Stdout, result.requiredPermissions)
-		printCredentialReadiness(os.Stdout, displayConfigKey, result.credentialReadiness)
-		printNotificationInbox(os.Stdout, displayConfigKey, result.notifications)
+		printRequiredPermissions(out, result.requiredPermissions)
+		printNotificationInbox(out, receipt.ConfigKey, result.notifications)
 	}
 	return nil
 }
 
-// planResultOutputs keeps structured readiness beside the exact plan receipt
-// so automation can configure credentials later without blocking publication.
+// planResultOutputs projects planned configs into the stable JSON receipt array schema.
 func planResultOutputs(planned []plannedConfig) []planResultOutput {
 	results := make([]planResultOutput, 0, len(planned))
 	for _, result := range planned {
@@ -437,14 +611,15 @@ func planResultOutputs(planned []plannedConfig) []planResultOutput {
 			planReceipt:         result.receipt,
 			Summary:             result.summary,
 			Notifications:       result.notifications,
-			CredentialReadiness: result.credentialReadiness,
 			RequiredPermissions: result.requiredPermissions,
 		})
 	}
 	return results
 }
 
+// printRequiredPermissions lists human-readable permissions required to apply the reviewed plan.
 func printRequiredPermissions(out io.Writer, requirements []api.PermissionRequirement) {
+	// Omit the section entirely when Engine reported no required permissions.
 	if len(requirements) == 0 {
 		return
 	}
@@ -454,8 +629,28 @@ func printRequiredPermissions(out io.Writer, requirements []api.PermissionRequir
 	}
 }
 
-// printPlanSummary renders Engine-owned change data and treats output failure as a pre-apply stop condition.
+// reviewDiffSections defines the canonical keys and display headings for promoted-version review diffs.
+var reviewDiffSections = []struct {
+	key   string
+	label string
+}{
+	{"public_operations", "Public operations"},
+	{"internal_access", "Internal access"},
+	{"background_access", "Background access"},
+	{"policy", "Policy"},
+	{"hidden_from_direct_callers", "Hidden from direct callers"},
+	{"removals", "Removals"},
+	{"schema_breaks", "Schema breaks"},
+	{"version_pins", "Version pins"},
+}
+
+// printPlanSummary renders Engine-owned change data (using structured review diff sections when present)
+// and treats output failure as a pre-apply stop condition.
 func printPlanSummary(out io.Writer, summary map[string]interface{}) error {
+	// Render structured promoted-version review sections when Engine returns review diff fields.
+	if review := extractReviewDiffMap(summary); len(review) > 0 {
+		return printReviewDiffSummary(out, review)
+	}
 	// An empty Engine summary remains an explicit no-change statement, and writer failure must stop apply before mutation.
 	if len(summary) == 0 {
 		if _, err := fmt.Fprintln(out, "Plan summary: no changes reported."); err != nil {
@@ -468,67 +663,132 @@ func printPlanSummary(out io.Writer, summary map[string]interface{}) error {
 	if err != nil {
 		return fmt.Errorf("failed to render plan summary: %w", err)
 	}
-	// Why: the Engine owns kind-specific summary fields. Rendering its full
-	// JSON prevents new action details from being silently hidden while the
-	// CLI evolves richer kind-specific presentation independently.
+	// Render Engine's full structured summary so new action details are never silently hidden.
 	if _, err := fmt.Fprintf(out, "Plan summary:\n  %s\n", data); err != nil {
 		return fmt.Errorf("failed to render plan summary: %w", err)
 	}
 	return nil
 }
 
-// printCredentialReadiness makes successful-but-not-callable app plans visible without blocking publication.
-func printCredentialReadiness(out io.Writer, configKey string, readiness *api.CredentialReadiness) {
-	// Absence and an empty requirement list both mean there is no actionable credential warning to render.
-	if readiness == nil || len(readiness.MissingCredentials) == 0 {
-		return
+// extractReviewDiffMap selects structured review diff fields from summary["review"] or top-level summary keys.
+func extractReviewDiffMap(summary map[string]interface{}) map[string]interface{} {
+	// Prefer nested review object when Engine returns grouped review metadata.
+	if nested, ok := summary["review"].(map[string]interface{}); ok && len(nested) > 0 {
+		return nested
 	}
-	fmt.Fprintf(out, "Credential readiness for %s: %d authentication requirement(s) are missing.\n", configKey, len(readiness.MissingCredentials))
-	for _, requirement := range readiness.MissingCredentials {
-		bucket := readinessDisplayBucket(readiness, requirement)
-		fmt.Fprintf(out, "- %q · %q (%q) · bucket %q\n", credentialServiceDisplay(requirement), requirement.AuthName, requirement.AuthType, bucket.Name)
-		// Malformed remote metadata may be shown as escaped text but cannot become a copy-ready write command.
-		if safeWorkspaceServiceID(requirement.ServiceID) == workspaceServiceSafeID || safeWorkspaceServiceID(bucket.ID) == workspaceServiceSafeID || validateMissingCredentialRequirement(requirement) != nil {
+	found := make(map[string]interface{})
+	for _, sec := range reviewDiffSections {
+		// Collect recognized top-level review fields when no nested review map exists.
+		if val, ok := summary[sec.key]; ok {
+			found[sec.key] = val
+		}
+	}
+	return found
+}
+
+// printReviewDiffSummary renders promoted-version review sections in deterministic order.
+func printReviewDiffSummary(out io.Writer, review map[string]interface{}) error {
+	// Abort immediately on broken output streams so partial review diffs cannot authorize apply.
+	if _, err := fmt.Fprintln(out, "Review diff:"); err != nil {
+		return fmt.Errorf("failed to render plan summary: %w", err)
+	}
+	for _, sec := range reviewDiffSections {
+		val, ok := review[sec.key]
+		// Omit absent or nil sections to keep review diffs concise.
+		if !ok || val == nil {
 			continue
 		}
-		service := readinessCommandName(requirement.Service, requirement.ServiceID)
-		bucketName := readinessCommandName(bucket.Name, bucket.ID)
-		fmt.Fprintf(out, "  fused-cli connect %s --bucket %s --type %s", shellQuoteWorkspaceServiceArg(service), shellQuoteWorkspaceServiceArg(bucketName), shellQuoteWorkspaceServiceArg(requirement.AuthType))
-		// Named alternatives must remain exact when several schemes share one auth type.
-		if requirement.AuthName != "" {
-			fmt.Fprintf(out, " --auth-name %s", shellQuoteWorkspaceServiceArg(requirement.AuthName))
+		// Abort before printing section items when the heading cannot be written.
+		if _, err := fmt.Fprintf(out, "  %s:\n", sec.label); err != nil {
+			return fmt.Errorf("failed to render plan summary: %w", err)
 		}
-		fmt.Fprintln(out)
+		// Propagate section rendering write errors so truncated review diffs never look complete.
+		if err := printReviewSectionValue(out, val); err != nil {
+			return fmt.Errorf("failed to render plan summary: %w", err)
+		}
 	}
-	fmt.Fprintln(out, "Publication can continue, but affected calls will fail until credentials are set.")
+	return nil
 }
 
-// readinessDisplayBucket renders both current multi-bucket and legacy single-bucket metadata without inferring a write destination.
-func readinessDisplayBucket(readiness *api.CredentialReadiness, requirement api.MissingCredentialRequirement) api.MissingCredentialBucket {
-	// Current Engine metadata pins the requirement directly to its resolved bucket.
-	if requirement.BucketID != "" {
-		for _, bucket := range readiness.Buckets {
-			if bucket.ID == requirement.BucketID {
-				return bucket
+// printReviewSectionValue formats arrays, maps, and scalars cleanly beneath a review diff heading.
+func printReviewSectionValue(out io.Writer, val interface{}) error {
+	// Render list items as bullets and scalar/object values indented directly under the section label.
+	switch typed := val.(type) {
+	case []interface{}:
+		// Render an explicit empty marker so reviewers can distinguish empty sections from omitted ones.
+		if len(typed) == 0 {
+			_, err := fmt.Fprintln(out, "    (none)")
+			return err
+		}
+		for _, item := range typed {
+			// Stop immediately on broken output writers.
+			if _, err := fmt.Fprintf(out, "    - %v\n", formatCompactReviewItem(item)); err != nil {
+				return err
 			}
 		}
-		return api.MissingCredentialBucket{ID: requirement.BucketID, Name: requirement.BucketName}
+		return nil
+	default:
+		_, err := fmt.Fprintf(out, "    %v\n", formatCompactReviewItem(typed))
+		return err
 	}
-	// Older Engines supplied a single family-default bucket for every requirement.
-	if readiness.Bucket != nil {
-		return *readiness.Bucket
-	}
-	return api.MissingCredentialBucket{Name: "selected bucket"}
 }
 
-// readinessCommandName favors readable service/bucket names while rejecting terminal control characters.
-func readinessCommandName(name, fallback string) string {
-	name = strings.TrimSpace(name)
-	// Invalid display names must never split a printed shell command across terminal lines.
-	if name == "" || strings.ContainsFunc(name, func(r rune) bool { return r < 32 || r == 127 }) {
-		return fallback
+// formatCompactReviewItem renders structured items as compact JSON while formatting plain strings and internal_access rows cleanly.
+func formatCompactReviewItem(item interface{}) string {
+	// Plain strings avoid redundant JSON quoting in human-readable review output.
+	if s, ok := item.(string); ok {
+		return s
 	}
-	return name
+	// Engine internal_access rows read better as "+ entry → ops" arrows matching the documented review layout.
+	if row, ok := item.(map[string]interface{}); ok {
+		// Delegate recognized entry-access rows before falling back to compact JSON.
+		if rendered, ok := formatEntryAccessReviewItem(row); ok {
+			return rendered
+		}
+	}
+	data, err := json.Marshal(item)
+	// Fall back to Go formatting if an unexpected value cannot be marshaled.
+	if err != nil {
+		return fmt.Sprintf("%v", item)
+	}
+	return string(data)
+}
+
+// formatEntryAccessReviewItem renders one Engine planEntryAccess row (entry_id + change with added/removed
+// operation and app-export lists) as a compact arrow line; ok=false leaves other shapes to JSON rendering.
+func formatEntryAccessReviewItem(row map[string]interface{}) (string, bool) {
+	entryID, hasEntry := row["entry_id"].(string)
+	change, hasChange := row["change"].(string)
+	// Only rows carrying both identity and change kind are entry-access rows; anything else stays JSON.
+	if !hasEntry || !hasChange || entryID == "" {
+		return "", false
+	}
+	prefix := map[string]string{"added": "+", "removed": "-", "changed": "~"}[change]
+	// Unknown change kinds keep their literal name so new Engine values are never silently mislabeled.
+	if prefix == "" {
+		prefix = change
+	}
+	var targets []string
+	for _, spec := range []struct {
+		key  string
+		sign string
+		kind string
+	}{{"added_ops", "+", ""}, {"removed_ops", "-", ""}, {"added_apps", "+", "app:"}, {"removed_apps", "-", "app:"}} {
+		values, _ := row[spec.key].([]interface{})
+		for _, value := range values {
+			name := fmt.Sprintf("%s%v", spec.kind, value)
+			// Only changed rows mix additions and removals, so per-target signs are needed only there.
+			if change == "changed" {
+				name = spec.sign + name
+			}
+			targets = append(targets, name)
+		}
+	}
+	// Entries without provider or app access (pure functions, removed entries) render as the bare entry.
+	if len(targets) == 0 {
+		return fmt.Sprintf("%s %s", prefix, entryID), true
+	}
+	return fmt.Sprintf("%s %s → %s", prefix, entryID, strings.Join(targets, ", ")), true
 }
 
 // printNotificationInbox renders the Engine-filtered workspace notification set to the caller's selected output stream.
@@ -552,7 +812,9 @@ func printNotificationInbox(out io.Writer, configKey string, inbox api.Notificat
 	}
 }
 
+// notificationTarget selects the most specific affected identifier on a notification item.
 func notificationTarget(item api.NotificationItem) string {
+	// Prefer exact config key, then service@version, then service ID, falling back to event type.
 	if item.ConfigKey != "" {
 		return item.ConfigKey
 	}
@@ -565,86 +827,65 @@ func notificationTarget(item api.NotificationItem) string {
 	return item.Type
 }
 
+// runConfigApply loads, validates, prepares receipts, and commits reviewed v1 workspace, service, Fused App, or Grant plans.
 func runConfigApply(opts applyOptions) error {
-	run, err := configfile.LoadRun(effectiveConfigFile())
+	run, err := loadConfigRunForScope(opts.scope, opts.targetFile)
+	// Reject invalid local config files before reading receipts or calling Engine.
 	if err != nil {
 		return err
 	}
 	configs := filteredConfigs(run.Configs, opts.filter)
+	// Reject empty config sets or ambiguous multi-config receipt flags locally.
 	if err := validateApplyOptions(opts, len(configs)); err != nil {
 		return err
 	}
-	if err := validateDownloadableConfigs(configs, opts.download); err != nil {
-		return err
-	}
+	// Show resolved local paths during human apply runs.
 	if !opts.jsonOut {
-		printResolvedConfigPaths(configs)
+		printResolvedConfigPaths(opts.output, run, configs)
 	}
 	client, err := getAPIClient()
+	// Apply requires valid control-plane authentication.
 	if err != nil {
 		return err
 	}
 	return applyConfigs(client, configs, opts)
 }
 
+// validateApplyOptions rejects empty target sets and ambiguous single-config flags on multi-config runs.
 func validateApplyOptions(opts applyOptions, configCount int) error {
+	// Never silently succeed when zero configs match the filter.
 	if configCount == 0 {
-		return fmt.Errorf("no %s configs found", configFilterName(opts.filter))
+		return fmt.Errorf("no %s configs found", scopeDisplayLabel(opts.scope, opts.filter))
 	}
+	// Explicit plan IDs cannot safely apply across multiple distinct configs.
 	if opts.planID != "" && configCount != 1 {
 		return errors.New("--plan-id can only be used with one config")
 	}
+	// Explicit receipt paths cannot safely apply across multiple distinct configs.
 	if opts.receiptPath != "" && configCount != 1 {
 		return errors.New("--receipt can only be used with one config")
 	}
 	return nil
 }
 
-// validateDownloadableConfigs rejects --download against a config that asked
-// for no package, before anything is applied. Letting the apply through and
-// failing at the transfer would leave a published version behind a command the
-// user has to reason about twice.
-func validateDownloadableConfigs(configs []*configfile.ParsedConfig, download bool) error {
-	if !download {
-		return nil
-	}
-	for _, cfg := range configs {
-		if cfg.Kind != configfile.KindSDK || cfg.SDK == nil || sdkGeneratesPackage(cfg.SDK) {
-			continue
-		}
-		return fmt.Errorf(
-			"%s sets generate: false, so no package is built and --download has nothing to fetch; drop --download, or set generate: true and bump the version",
-			cfg.SDK.Name,
-		)
-	}
-	return nil
-}
-
-// sdkGeneratesPackage reports whether this config builds a downloadable
-// package. Absent means yes, preserving the behaviour of every config written
-// before generate: existed.
-func sdkGeneratesPackage(cfg *configfile.SDKConfig) bool {
-	return cfg.Generate == nil || *cfg.Generate
-}
-
 // applyConfigs dispatches prepared receipts by kind without replaying a failed mutation.
 func applyConfigs(client *api.Client, configs []*configfile.ParsedConfig, opts applyOptions) error {
 	prepared, err := prepareConfigApplies(configs, opts, client.BaseURL)
+	// Fail before any remote mutation if any receipt or local env binding fails validation.
 	if err != nil {
 		return err
 	}
+	// Structured JSON output is supported for Fused App and Grant applies.
 	if opts.jsonOut {
-		// Execution receipts use App identity labels rather than SDK package labels.
-		if len(prepared) > 0 && prepared[0].config.Kind == configfile.KindUnifiedApp {
-			return applyUnifiedAppConfigsJSON(client, prepared, opts)
+		// Dispatch grant-only structured apply separately from Fused App structured apply.
+		if opts.filter == filterGrant {
+			return applyGrantConfigsJSON(client, prepared, opts)
 		}
-		if len(prepared) > 0 && prepared[0].config.Kind == configfile.KindMCP {
-			return applyMCPConfigsJSON(client, prepared, opts)
-		} // MCP receipts retain transport and one-time token metadata.
-		return applySDKConfigsJSON(client, prepared, opts)
+		return applyUnifiedAppConfigsJSON(client, prepared, opts)
 	}
 	for _, item := range prepared {
-		if err := applyPreparedConfig(client, item, opts.download); err != nil {
+		// Stop immediately on failure and never auto-replay uncertain mutations.
+		if err := applyPreparedConfig(opts.auditCtx, client, item, opts.output); err != nil {
 			return err
 		}
 		recordAppliedChange(opts.auditCtx, opts.auditAction, string(item.config.Kind))
@@ -652,92 +893,12 @@ func applyConfigs(client *api.Client, configs []*configfile.ParsedConfig, opts a
 	return nil
 }
 
-// applySDKConfigsJSON applies SDK configs and emits one stable JSON result array.
-func applySDKConfigsJSON(client *api.Client, prepared []preparedConfigApply, opts applyOptions) error {
-	results := make([]sdkApplyOutput, 0, len(prepared))
-	for _, item := range prepared {
-		if item.config.Kind != configfile.KindSDK {
-			return errors.New("structured apply output is currently available only for app apply")
-		}
-		result, err := applyPreparedSDKJSON(client, item.config, item.receipt, opts.download)
-		if err != nil {
-			return err
-		}
-		results = append(results, result)
-		recordAppliedChange(opts.auditCtx, opts.auditAction, string(item.config.Kind))
-	}
-	output := opts.output
-	if output == nil {
-		output = os.Stdout
-	}
-	return json.NewEncoder(output).Encode(results)
-}
-
-// applyPreparedSDKJSON preserves apply identity and one-time token data across later stages.
-func applyPreparedSDKJSON(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt, download bool) (sdkApplyOutput, error) {
-	resp, err := client.ApplySDKConfig(receipt.PlanID, receipt.SourceHash, receipt.NoToken)
-	// SDK/API apply is a one-shot mutation boundary, so ambiguous failures need read-only recovery rather than generic retry guidance.
-	if err != nil {
-		classified := classifySDKApplyFailure(err, cfg, receipt)
-		var unknown *sdkApplyOutcomeUnknownError
-		// Returning the outcome-specific error directly keeps its plan and commit metadata at the top-level JSON boundary.
-		if errors.As(classified, &unknown) {
-			return sdkApplyOutput{}, classified
-		}
-		return sdkApplyOutput{}, &sdkApplyStageError{Stage: "apply", ResourceLabel: sdkApplyResourceLabel(cfg.SDK), SDKName: cfg.SDK.Name, Err: classified}
-	}
-	result := sdkApplyOutput{
-		ConfigKey: cfg.ConfigKey, PlanID: resp.PlanID, Status: resp.Status,
-		SDKID: resp.AppFamilyID, VersionID: resp.AppID, ExecutionToken: resp.ExecutionToken,
-		// Engine distinguishes a durable queue from an immediate cache-hit completion.
-		Generation: sdkApplyStageOutput{Status: sdkApplyGenerationStageStatus(resp, sdkGeneratesPackage(cfg.SDK)), JobID: resp.JobID},
-		Download:   sdkApplyDownloadOutput{Status: "not_requested"},
-	}
-	// Structured output binds hosted endpoints to the same immutable SDK-kind App version.
-	if resp.HostedMCP {
-		result.HostedMCP = true
-		result.MCPTransportURLs = &resp.MCPTransportURLs
-	}
-	// generate: false publishes the version without building a package, so
-	// there is no job to wait on and nothing to download. --download is already
-	// rejected for this config before apply runs.
-	if !sdkGeneratesPackage(cfg.SDK) {
-		result.Generation.Status = "skipped"
-		result.Generation.JobID = ""
-		return result, nil
-	}
-	if !download {
-		return result, nil
-	}
-	generation, err := waitForSDKGeneration(client, resp.AppID)
-	// Preserve the latest Engine job identity even when generation fails after apply committed.
-	if generation != nil && strings.TrimSpace(generation.JobID) != "" {
-		result.Generation.JobID = generation.JobID
-	}
-	// Generation is a separate post-commit stage, so its failure retains the successful app identity and one-time token response semantics.
-	if err != nil {
-		return sdkApplyOutput{}, &sdkApplyStageError{
-			Stage: "generation", ResourceLabel: sdkApplyResourceLabel(cfg.SDK), SDKName: cfg.SDK.Name, SDKID: resp.AppFamilyID,
-			VersionID: resp.AppID, JobID: result.Generation.JobID,
-			ExecutionToken: resp.ExecutionToken, Err: err,
-		}
-	}
-	result.Generation.Status = "completed"
-	if err := downloadSDKByIDQuiet(client, resp.AppID, cfg.SDK.Name, "."); err != nil {
-		return sdkApplyOutput{}, &sdkApplyStageError{
-			Stage: "download", ResourceLabel: sdkApplyResourceLabel(cfg.SDK), SDKName: cfg.SDK.Name, SDKID: resp.AppFamilyID,
-			VersionID: resp.AppID, JobID: resp.JobID,
-			ExecutionToken: resp.ExecutionToken, Err: err,
-		}
-	}
-	result.Download = sdkApplyDownloadOutput{Status: "completed", Path: filepath.Join("fused-sdks", cfg.SDK.Name)}
-	return result, nil
-}
-
+// prepareConfigApplies verifies every receipt and workspace payload before any apply mutation starts.
 func prepareConfigApplies(configs []*configfile.ParsedConfig, opts applyOptions, engineURL string) ([]preparedConfigApply, error) {
 	prepared := make([]preparedConfigApply, 0, len(configs))
 	for _, cfg := range configs {
 		item, err := prepareConfigApply(cfg, opts, engineURL)
+		// All-or-nothing local preflight prevents half-prepared batch runs from mutating Engine.
 		if err != nil {
 			return nil, err
 		}
@@ -746,24 +907,41 @@ func prepareConfigApplies(configs []*configfile.ParsedConfig, opts applyOptions,
 	return prepared, nil
 }
 
+// prepareConfigApply verifies one plan receipt and resolves apply-only workspace env material when needed.
 func prepareConfigApply(cfg *configfile.ParsedConfig, opts applyOptions, engineURL string) (preparedConfigApply, error) {
 	receipt, err := receiptForApply(cfg, opts, engineURL)
+	// Missing, stale, or cross-workspace receipts must stop apply locally.
 	if err != nil {
 		return preparedConfigApply{}, err
 	}
 	item := preparedConfigApply{config: cfg, receipt: receipt}
+	// Only workspace configs resolve out-of-band profile bindings and generic bucket secret refs.
 	if cfg.Kind != configfile.KindWorkspace {
 		return item, nil
 	}
 	payload, err := prepareWorkspaceApplyPayload(cfg)
+	// Missing local env variables must fail before Engine receives an apply call.
 	if err != nil {
 		return preparedConfigApply{}, err
+	}
+	// Reject deferred receipts that lack planned spec imports before starting any remote mutation.
+	if receipt.DeferredWorkspacePlan && len(receipt.ServiceImports) == 0 {
+		return preparedConfigApply{}, errors.New("deferred workspace plan receipt is missing planned service imports; run plan again")
+	}
+	// Re-hash local spec files against the receipt before any apply mutation starts so spec drift fails closed locally.
+	if len(receipt.ServiceImports) > 0 {
+		preparedImports, importErr := verifyPlannedServiceImports(cfg.ServiceSources, receipt.ServiceImports)
+		// Abort apply preflight on any local spec edit or service source mismatch.
+		if importErr != nil {
+			return preparedConfigApply{}, importErr
+		}
+		payload.serviceImports = preparedImports
 	}
 	item.workspacePayload = payload
 	return item, nil
 }
 
-// prepareWorkspaceApplyPayload resolves profile bindings and generic webhook-style secrets outside YAML.
+// prepareWorkspaceApplyPayload resolves profile bindings and generic bucket secrets outside YAML.
 func prepareWorkspaceApplyPayload(cfg *configfile.ParsedConfig) (*workspaceApplyPayload, error) {
 	profileMaterials, err := workspaceProfileMaterials(cfg)
 	// Binding resolution must complete before any apply request is sent.
@@ -781,56 +959,35 @@ func prepareWorkspaceApplyPayload(cfg *configfile.ParsedConfig) (*workspaceApply
 	}, nil
 }
 
-func effectiveConfigFile() string {
-	if ConfigFile == "" {
-		return ""
+// printResolvedConfigPaths prints each local desired-state file path included in the current run.
+func printResolvedConfigPaths(out io.Writer, run *configfile.Run, configs []*configfile.ParsedConfig) {
+	// Default direct helper invocations to stdout when no custom writer was supplied.
+	if out == nil {
+		out = os.Stdout
 	}
-	if _, err := os.Stat(ConfigFile); err == nil {
-		return ConfigFile
-	}
-	if resolved := resolveFusedConfigShortcut(ConfigFile); resolved != "" {
-		return resolved
-	}
-	if _, err := os.Stat(".fused"); err == nil {
-		return ""
-	}
-	return ConfigFile
-}
-
-func resolveFusedConfigShortcut(path string) string {
-	if _, err := os.Stat(".fused"); err == nil {
-		candidates := fusedConfigShortcutCandidates(path)
-		for _, candidate := range candidates {
-			if _, err := os.Stat(candidate); err == nil {
-				return candidate
+	// Print every underlying source path for multi-file merged service runs so authors see each file included.
+	if run != nil && len(run.SourcePaths) > 0 && len(configs) == 1 && configs[0].Kind == configfile.KindWorkspace {
+		for _, path := range run.SourcePaths {
+			// Skip blank entries defensively.
+			if path == "" {
+				continue
 			}
+			fmt.Fprintf(out, "Using config: %s\n", path)
 		}
+		return
 	}
-	return ""
-}
-
-func fusedConfigShortcutCandidates(path string) []string {
-	name := filepath.Base(path)
-	// A short -f value is common during local work; resolve it into the
-	// declarative .fused layout so the CLI loads exactly what the user named.
-	return []string{
-		filepath.Join(".fused", name),
-		filepath.Join(".fused", "sdks", name),
-		filepath.Join(".fused", "mcps", name),
-		filepath.Join(".fused", "webhooks", name),
-	}
-}
-
-func printResolvedConfigPaths(configs []*configfile.ParsedConfig) {
 	for _, cfg := range configs {
+		// Skip synthetic in-memory configs with no filesystem path.
 		if cfg.Path == "" {
 			continue
 		}
-		fmt.Printf("Using config: %s\n", cfg.Path)
+		fmt.Fprintf(out, "Using config: %s\n", cfg.Path)
 	}
 }
 
+// receiptForApply resolves and validates the plan receipt matching one local config and active Engine URL.
 func receiptForApply(cfg *configfile.ParsedConfig, opts applyOptions, engineURL string) (planReceipt, error) {
+	// Explicit --plan-id synthesizes a receipt directly from the active config hash and Engine target.
 	if opts.planID != "" {
 		return planReceipt{
 			ConfigKey:  cfg.ConfigKey,
@@ -840,27 +997,34 @@ func receiptForApply(cfg *configfile.ParsedConfig, opts applyOptions, engineURL 
 		}, nil
 	}
 	path := opts.receiptPath
+	// Use the deterministic .fused/.state receipt path when --receipt is omitted.
 	if path == "" {
 		path = defaultReceiptPath(cfg.ConfigKey)
 	}
 	receipt, err := readPlanReceiptFile(path)
+	// Missing or corrupted receipt files stop apply before contacting Engine.
 	if err != nil {
 		return receipt, err
 	}
+	// Prevent applying one resource's receipt to a different config identity.
 	if receipt.ConfigKey != cfg.ConfigKey {
 		return receipt, fmt.Errorf("receipt config_key %q does not match %q", receipt.ConfigKey, cfg.ConfigKey)
 	}
+	// Prevent applying a stale plan after local desired state has changed.
 	if receipt.SourceHash != cfg.SourceHash {
 		return receipt, fmt.Errorf("config changed since plan was created for %s", cfg.ConfigKey)
 	}
+	// Prevent replaying a plan receipt created against a different Engine workspace.
 	if err := validateReceiptEngineURL(receipt.EngineURL, engineURL); err != nil {
 		return receipt, fmt.Errorf("receipt target invalid for %s: %w", cfg.ConfigKey, err)
 	}
 	return receipt, nil
 }
 
+// canonicalEngineURLOrRaw returns a normalized http(s) Engine URL or falls back to trimmed raw text.
 func canonicalEngineURLOrRaw(raw string) string {
 	canonical, err := canonicalEngineURL(raw)
+	// Preserve trimmed input when callers supply a synthetic non-HTTP URL in tests.
 	if err != nil {
 		return strings.TrimSpace(raw)
 	}
@@ -897,10 +1061,12 @@ func validateReceiptEngineURL(receiptURL, engineURL string) error {
 		return errors.New("receipt has no engine_url; run plan again against the intended Fused workspace")
 	}
 	receiptTarget, err := canonicalEngineURL(receiptURL)
+	// Reject malformed persisted receipt URLs fail-closed.
 	if err != nil {
 		return err
 	}
 	activeTarget, err := canonicalEngineURL(engineURL)
+	// Reject malformed active Engine URLs fail-closed.
 	if err != nil {
 		return err
 	}
@@ -911,204 +1077,221 @@ func validateReceiptEngineURL(receiptURL, engineURL string) error {
 	return nil
 }
 
-func applyPreparedConfig(client *api.Client, item preparedConfigApply, download bool) error {
+// applyPreparedConfig commits one verified workspace, Fused App, or Grant plan receipt.
+func applyPreparedConfig(ctx context.Context, client *api.Client, item preparedConfigApply, out io.Writer) error {
 	cfg, receipt := item.config, item.receipt
+	// Route strictly to the three supported v1 declarative config kinds.
 	switch cfg.Kind {
 	case configfile.KindWorkspace:
-		return applyWorkspaceConfig(client, cfg, receipt, item.workspacePayload)
-	case configfile.KindSDK:
-		return applyPreparedSDK(client, cfg, receipt, download)
+		return applyWorkspaceConfig(client, cfg, receipt, item.workspacePayload, out)
 	case configfile.KindUnifiedApp:
 		return applyPreparedExecution(client, cfg, receipt)
-	case configfile.KindMCP:
-		return applyPreparedMCP(client, cfg, receipt)
-	case configfile.KindWebhook:
-		return applyPreparedWebhook(client, cfg, receipt)
+	case configfile.KindGrant:
+		return applyPreparedGrant(ctx, client, cfg, receipt, out)
+	default:
+		return fmt.Errorf("unsupported config kind %q", cfg.Kind)
 	}
-	return nil
 }
 
-// applyPreparedSDK publishes one immutable SDK/API version through the shared lifecycle and preserves the existing error-only caller contract.
-func applyPreparedSDK(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt, download bool) error {
-	_, err := applyPreparedSDKWithResult(client, cfg, receipt, download)
-	return err
+// grantApplyOutput reports structured grant apply results for `grant apply --json`.
+type grantApplyOutput struct {
+	ConfigKey       string                  `json:"config_key"`
+	PlanID          string                  `json:"plan_id"`
+	Status          string                  `json:"status"`
+	Staged          bool                    `json:"staged,omitempty"`
+	PendingApproval bool                    `json:"pending_approval,omitempty"`
+	Grant           *api.ExecutionGrant     `json:"grant,omitempty"`
+	ChangeRequest   *api.GrantChangeRequest `json:"change_request,omitempty"`
 }
 
-// applyPreparedSDKWithResult publishes one immutable SDK/API version while retaining apply-returned identity for composed workflows.
-func applyPreparedSDKWithResult(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt, download bool) (sdkApplyOutput, error) {
-	resp, err := client.ApplySDKConfig(receipt.PlanID, receipt.SourceHash, receipt.NoToken)
-	// Human apply output shares the same ambiguity classifier as structured automation.
+// applyGrantVersion commits one planned Execution Grant and preserves both immediate apply and staged widening responses.
+func applyGrantVersion(ctx context.Context, client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt) (grantApplyOutput, error) {
+	resp, err := client.ApplyGrantConfig(ctx, api.GrantConfigApplyRequest{
+		PlanID:       receipt.PlanID,
+		PlanRevision: receipt.effectivePlanRevision(),
+		SourceHash:   receipt.effectiveRemoteSourceHash(),
+	})
+	// Propagate apply rejections without retrying an uncertain mutation.
 	if err != nil {
-		return sdkApplyOutput{}, fmt.Errorf("failed to apply %s %s: %w", sdkApplyResourceLabel(cfg.SDK), cfg.SDK.Name, classifySDKApplyFailure(err, cfg, receipt))
+		return grantApplyOutput{}, fmt.Errorf("failed to apply Grant %s: %w", cfg.Grant.Name, err)
 	}
-	result := sdkApplyOutput{
-		ConfigKey: cfg.ConfigKey, PlanID: resp.PlanID, Status: resp.Status,
-		SDKID: resp.AppFamilyID, VersionID: resp.AppID, ExecutionToken: resp.ExecutionToken,
-		Generation: sdkApplyStageOutput{Status: sdkApplyGenerationStageStatus(resp, sdkGeneratesPackage(cfg.SDK)), JobID: resp.JobID},
-		Download:   sdkApplyDownloadOutput{Status: "not_requested"},
+	planID := resp.PlanID
+	// Engine's /grant-config/apply omits plan_id, so preserve the applied receipt's PlanID in structured output.
+	if planID == "" {
+		planID = receipt.PlanID
 	}
-	// One apply receipt carries all delivery endpoints and one family token.
-	if resp.HostedMCP {
-		result.HostedMCP = true
-		result.MCPTransportURLs = &resp.MCPTransportURLs
-	}
-	label := sdkApplyResourceLabel(cfg.SDK)
-	fmt.Printf("Successfully applied %s %s\n", label, cfg.SDK.Name)
-	fmt.Printf("  %s ID: %s\n  Version ID: %s\n", label, resp.AppFamilyID, resp.AppID)
-	// Engine cannot recover the plaintext token later, so surface it on the
-	// successful response path without copying it into CLI state or logs.
-	if resp.ExecutionToken != "" {
-		fmt.Printf("  %s token (shown once): %s\n", label, resp.ExecutionToken)
-	} else if receipt.NoToken {
-		fmt.Printf("  Token creation skipped (--no-token); run 'fused-cli app token generate %s <token-name>' to create one.\n", cfg.SDK.Name)
-	}
-	// The stable route is advertised now and becomes callable when generation completes.
-	if resp.HostedMCP {
-		fmt.Printf("  MCP stable URL: %s\n  MCP version URL: %s\n", resp.MCPTransportURLs.StreamableHTTP, resp.MCPTransportURLs.VersionedStreamableHTTP)
-		fmt.Printf("  REST and MCP use the same App ID and execution token.\n")
-	}
-	// A direct API has no package job or download stage, but its exact identity remains useful to unified init.
-	if !sdkGeneratesPackage(cfg.SDK) {
-		result.Generation.JobID = ""
-		fmt.Printf("  Package: not built (generate: false) -- call it over REST, or describe it with 'fused-cli app openapi %s@%s'\n", cfg.SDK.Name, cfg.SDK.Version)
-		return result, nil
-	}
-	// A normal apply returns after durable publication and reports whether generation queued or completed immediately.
-	if !download {
-		fmt.Printf("  Package generation: %s\n", sdkApplyGenerationStageStatus(resp, true))
-		return result, nil
-	}
-	generation, err := waitForSDKGeneration(client, resp.AppID)
-	// Polling may return a more precise durable job identity than the initial apply response.
-	if generation != nil && strings.TrimSpace(generation.JobID) != "" {
-		result.Generation.JobID = generation.JobID
-	}
-	// Package transfer starts only after Engine reports the immutable version ready.
+	return grantApplyOutput{
+		ConfigKey:       cfg.ConfigKey,
+		PlanID:          planID,
+		Status:          resp.Status,
+		Staged:          resp.Staged,
+		PendingApproval: resp.PendingApproval,
+		Grant:           resp.Grant,
+		ChangeRequest:   resp.ChangeRequest,
+	}, nil
+}
+
+// applyPreparedGrant prints human confirmation or staged team-approval guidance after committing a Grant plan.
+func applyPreparedGrant(ctx context.Context, client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt, out io.Writer) error {
+	result, err := applyGrantVersion(ctx, client, cfg, receipt)
+	// Abort before printing confirmation when Engine rejected the apply.
 	if err != nil {
-		return sdkApplyOutput{}, fmt.Errorf("failed to generate SDK %s: %w", cfg.SDK.Name, err)
+		return err
 	}
-	result.Generation.Status = "completed"
-	// A completed generation is not a completed apply workflow until the requested package transfer also succeeds.
-	if err := downloadSDKByID(client, resp.AppID, cfg.SDK.Name, "."); err != nil {
-		return sdkApplyOutput{}, err
+	// Default direct helper invocations to stdout when no custom writer was supplied.
+	if out == nil {
+		out = os.Stdout
 	}
-	result.Download = sdkApplyDownloadOutput{Status: "completed", Path: filepath.Join("fused-sdks", cfg.SDK.Name)}
-	return result, nil
-}
-
-// sdkApplyResourceLabel presents package-free SDK configs as APIs without creating a competing lifecycle kind.
-func sdkApplyResourceLabel(cfg *configfile.SDKConfig) string {
-	// The generate flag is the single authored distinction between a direct API and a downloadable SDK.
-	if !sdkGeneratesPackage(cfg) {
-		return "API"
-	}
-	return "SDK"
-}
-
-// normalizedSDKResourceLabel keeps legacy constructed errors SDK-labelled
-// while allowing generate:false workflows to identify themselves as APIs.
-func normalizedSDKResourceLabel(label string) string {
-	// API is the only public alias for the shared SDK lifecycle.
-	if label == "API" {
-		return label
-	}
-	return "SDK"
-}
-
-// sdkConfigDisplayKey aliases only package-free SDK keys for human output;
-// receipts and Engine requests continue to use the canonical sdk prefix.
-func sdkConfigDisplayKey(configKey string, cfg *configfile.SDKConfig) string {
-	// Generated SDKs and malformed nil fixtures retain the canonical key.
-	if cfg == nil || sdkGeneratesPackage(cfg) {
-		return configKey
-	}
-	suffix, found := strings.CutPrefix(configKey, string(configfile.KindSDK)+":")
-	// An unexpected key cannot be safely rewritten as a related API identity.
-	if !found {
-		return configKey
-	}
-	return "api:" + suffix
-}
-
-// sdkApplyGenerationStageStatus maps Engine lifecycle state into stable CLI stage vocabulary while preserving older Engine compatibility.
-func sdkApplyGenerationStageStatus(resp *api.SDKConfigApplyResponse, generatesPackage bool) string {
-	// A package-free SDK has no asynchronous work regardless of response version.
-	if !generatesPackage {
-		return "skipped"
-	}
-	// Current Engines explicitly report the Registry-owned terminal or pending state.
-	switch strings.TrimSpace(resp.GenerationStatus) {
-	case "complete":
-		return "completed"
-	case "skipped":
-		return "skipped"
-	case "pending":
-		return "queued"
-	}
-	// Older Engines used top-level pending for queued work and applied only after generation completed.
-	if strings.TrimSpace(resp.Status) == "pending" {
-		return "queued"
-	}
-	return "completed"
-}
-
-// applyPreparedMCP publishes one immutable version and surfaces its stable and pinned connection routes.
-func applyPreparedMCP(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt) error {
-	// Receipt-based apply must disclose remote processing even when planning happened in another invocation.
-	if cfg.MCP.FusedIntelligentClassifier {
-		fmt.Fprintln(os.Stderr, "Intelligent search sends search intent and authorized operation names and descriptions to AI providers through Fused. No additional API key is required.")
-	}
-	resp, err := client.ApplyMCPConfig(receipt.PlanID, receipt.SourceHash, receipt.NoToken)
-	if err != nil {
-		return fmt.Errorf("failed to apply MCP %s: %w", cfg.MCP.Name, err)
-	}
-	fmt.Printf("Successfully applied MCP %s@%s\n", cfg.MCP.Name, cfg.MCP.Version)
-	// Engine owns public URL projection so reverse-proxy origins and transport
-	// recommendations stay identical across apply, GraphQL, UI, and CLI.
-	fmt.Printf("  MCP ID: %s\n  Version ID: %s\n  Default transport: %s\n", resp.AppFamilyID, resp.AppID, resp.DefaultTransport)
-	fmt.Printf("  Streamable HTTP (stable, recommended): %s\n", resp.TransportURLs.StreamableHTTP)
-	fmt.Printf("  Streamable HTTP (version-pinned): %s\n", resp.TransportURLs.VersionedStreamableHTTP)
-	fmt.Printf("  SSE (stable, legacy): %s\n  SSE (version-pinned, legacy): %s\n", resp.TransportURLs.SSE, resp.TransportURLs.VersionedSSE)
-	if resp.ExecutionToken != "" {
-		fmt.Printf("  Token (shown once): %s\n", resp.ExecutionToken)
-	} else if receipt.NoToken {
-		fmt.Printf("  Token creation skipped (--no-token); run 'fused-cli app token generate %s <token-name>' to create one.\n", cfg.MCP.Name)
-	}
-	return nil
-}
-
-func applyPreparedWebhook(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt) error {
-	resp, err := client.ApplyWebhookConfig(receipt.PlanID, receipt.SourceHash)
-	if err != nil {
-		return fmt.Errorf("failed to apply webhook %s: %w", cfg.Webhook.Name, err)
-	}
-	fmt.Printf("Successfully applied webhook %s\n", resp.Name)
-	printAppliedWebhookRegistrations(client.BaseURL, resp.Name, resp.Registrations)
-	return nil
-}
-
-// printAppliedWebhookRegistrations prints each reconciled webhook's authoritative public URL from Engine when returned, falling back to baseURL reconstruction for older Engines.
-func printAppliedWebhookRegistrations(baseURL, label string, registrations []api.WebhookConfigRegistration) {
-	for _, reg := range registrations {
-		destination := reg.CallbackURL
-		// Older Engines or deployments without a configured public URL omit callback_url and fall back to CLI baseURL reconstruction.
-		if destination == "" {
-			destination = webhookRegistrationURL(baseURL, label, reg.Service, reg.Slug)
+	// Surface zero-downtime staged widening approval guidance clearly on HTTP 202 / pending_approval.
+	if result.PendingApproval {
+		fmt.Fprintf(out, "Grant %s staged for team approval (status: %s).\n", cfg.Grant.Name, result.Status)
+		// Print change request ID and exact approval command when Engine supplied a staged change request.
+		if result.ChangeRequest != nil {
+			fmt.Fprintf(out, "  Change request ID: %s\n", result.ChangeRequest.ID)
+			fmt.Fprintf(out, "  Approve with 'fused-cli grant approve %s --change-request %s'.\n", cfg.Grant.Name, result.ChangeRequest.ID)
+		} else {
+			fmt.Fprintf(out, "  Inspect pending gates with 'fused-cli grant approvals %s'.\n", cfg.Grant.Name)
 		}
-		fmt.Printf("  webhook %q service %q -> %s\n", label, reg.Service, destination)
+		return nil
 	}
+	fmt.Fprintf(out, "Applied Execution Grant %s (status: %s).\n", cfg.Grant.Name, result.Status)
+	// Print durable Grant identity and revision when returned by Engine.
+	if result.Grant != nil {
+		fmt.Fprintf(out, "  Grant ID: %s\n  Revision: %d\n", result.Grant.ID, result.Grant.GrantRev)
+	}
+	fmt.Fprintf(out, "  Mint a short-lived runtime JWT with 'fused-cli grant mint %s'.\n", cfg.Grant.Name)
+	return nil
 }
 
-// applyWorkspaceConfig sends apply-only materials out of band and distinguishes partial receipts from completed applies.
-func applyWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt, payload *workspaceApplyPayload) error {
+// applyGrantConfigsJSON emits a structured deployment receipt array for `grant apply --json`.
+func applyGrantConfigsJSON(client *api.Client, prepared []preparedConfigApply, opts applyOptions) error {
+	results := make([]grantApplyOutput, 0, len(prepared))
+	for _, item := range prepared {
+		// Reject mixed config kinds rather than emitting mismatched JSON schemas.
+		if item.config.Kind != configfile.KindGrant {
+			return fmt.Errorf("structured grant apply requires only grant configs")
+		}
+		result, err := applyGrantVersion(opts.auditCtx, client, item.config, item.receipt)
+		// Abort immediately on failed apply so prior audit events reflect only confirmed mutations.
+		if err != nil {
+			return err
+		}
+		results = append(results, result)
+		recordAppliedChange(opts.auditCtx, opts.auditAction, string(item.config.Kind))
+	}
+	output := opts.output
+	// Default direct helper invocations to stdout when no custom writer was supplied.
+	if output == nil {
+		output = os.Stdout
+	}
+	return json.NewEncoder(output).Encode(results)
+}
+
+// applyWorkspaceConfig commits any planned spec imports, refreshes deferred or post-import workspace plans,
+// sends apply-only materials out of band, prints concise phase progress, and distinguishes partial receipts from completed applies.
+func applyWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, receipt planReceipt, payload *workspaceApplyPayload, out io.Writer) error {
+	// Default direct helper invocations to stdout when no custom writer was supplied.
+	if out == nil {
+		out = os.Stdout
+	}
 	// A missing prepared payload is a local invariant failure, so it must not be
 	// presented as an Engine rejection with remote recovery metadata.
 	if payload == nil {
 		return errors.New("workspace apply payload was not prepared")
 	}
+	// Reject deferred receipts that carry no planned service imports to commit.
+	if receipt.DeferredWorkspacePlan && len(receipt.ServiceImports) == 0 {
+		return errors.New("deferred workspace plan receipt is missing planned service imports; run plan again")
+	}
+
+	appliedAnyImport := false
+	// Verify and commit planned Registry spec imports before applying workspace policy referencing those services.
+	if len(receipt.ServiceImports) > 0 {
+		preparedImports := payload.serviceImports
+		// Re-verify spec hashes when applyWorkspaceConfig is invoked directly without prepareConfigApply preflight.
+		if len(preparedImports) != len(receipt.ServiceImports) {
+			var verifyErr error
+			preparedImports, verifyErr = verifyPlannedServiceImports(cfg.ServiceSources, receipt.ServiceImports)
+			// Stop before sending any import apply request if local spec contents drifted since plan.
+			if verifyErr != nil {
+				return verifyErr
+			}
+		}
+		for i, imp := range receipt.ServiceImports {
+			serviceLabel := safeWorkspaceRecoveryValue(plannedImportLabel(imp))
+			targetVersion := strings.TrimSpace(imp.TargetVersion)
+			// Commit primary spec changes only when Registry's import plan carried mutations.
+			if imp.ShouldApply {
+				// Announce the primary spec import before calling Registry so multi-second specs never look hung.
+				if targetVersion != "" {
+					fmt.Fprintf(out, "Importing service spec %s (%s)...\n", serviceLabel, safeWorkspaceRecoveryValue(targetVersion))
+				} else {
+					fmt.Fprintf(out, "Importing service spec %s...\n", serviceLabel)
+				}
+				applyResp, err := client.ApplySpecImport(imp.PlanID, imp.ReviewHash)
+				// Abort immediately on spec import commit failure so workspace policy never targets missing services.
+				if err != nil {
+					return fmt.Errorf("failed to apply service spec import %s: %w", imp.Name, err)
+				}
+				appliedAnyImport = true
+				// Prefer Registry's exact committed version over the planned target version when attaching surfaces.
+				if applyResp != nil && strings.TrimSpace(applyResp.Version) != "" {
+					targetVersion = strings.TrimSpace(applyResp.Version)
+				}
+				// Confirm completion of the committed service version immediately before any attachment or replan phase.
+				if targetVersion != "" {
+					fmt.Fprintf(out, "Imported service %s@%s.\n", serviceLabel, safeWorkspaceRecoveryValue(targetVersion))
+				} else {
+					fmt.Fprintf(out, "Imported service %s.\n", serviceLabel)
+				}
+			}
+			// Attach any declared A2A/MCP surfaces onto the exact committed or existing primary target version.
+			if imp.HasAttachments {
+				fmt.Fprintf(out, "Attaching surfaces to %s...\n", serviceLabel)
+				attached, err := submitServiceSourceAttachments(client, preparedImports[i], &api.SpecImportPlanResponse{
+					TargetVersion: targetVersion,
+				})
+				// Surface attachment failures immediately without proceeding to workspace policy apply.
+				if err != nil {
+					return fmt.Errorf("failed to apply service spec attachments for %s: %w", imp.Name, err)
+				}
+				// Mark import mutation when any attachment actually changed Registry state.
+				if len(attached) > 0 {
+					appliedAnyImport = true
+				}
+			}
+		}
+	}
+
+	planID := receipt.PlanID
+	sourceHash := receipt.SourceHash
+	// Re-plan workspace policy whenever planning was deferred for a brand-new service/version or an import mutated Registry.
+	if receipt.DeferredWorkspacePlan || appliedAnyImport {
+		fmt.Fprintln(out, "Planning workspace changes after service import...")
+		raw, err := json.Marshal(cfg.Workspace)
+		// Reject workspace serialization errors before calling Engine's plan endpoint.
+		if err != nil {
+			return fmt.Errorf("failed to encode workspace %s: %w", cfg.ConfigKey, err)
+		}
+		// Prefer the active parsed config hash when available so plan and apply share identical source hashes.
+		if strings.TrimSpace(cfg.SourceHash) != "" {
+			sourceHash = cfg.SourceHash
+		}
+		wsPlan, err := client.PlanWorkspaceConfig(sourceHash, cfg.ConfigKey, raw)
+		// Abort apply if Engine rejects workspace policy against the newly committed Registry services.
+		if err != nil {
+			return fmt.Errorf("failed to plan workspace %s after spec import: %w", cfg.ConfigKey, err)
+		}
+		planID = wsPlan.PlanID
+	}
+
+	// Print the workspace apply transition when spec imports ran so multi-phase progress stays continuous.
+	if len(receipt.ServiceImports) > 0 {
+		fmt.Fprintln(out, "Applying workspace configuration...")
+	}
 	resp, err := client.ApplyWorkspaceConfig(
-		receipt.PlanID,
-		receipt.SourceHash,
+		planID,
+		sourceHash,
 		payload.profileMaterials,
 		payload.bucketSecretMaterials,
 	)
@@ -1119,17 +1302,17 @@ func applyWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, rece
 	// The Engine owns per-service completion; a decoded HTTP result is not itself proof of full success.
 	if resp.Status == "partially_applied" {
 		// Local rollbacks can resume with the current receipt unless the Registry step needs intervention.
-		recovery := "rerun workspace apply with the same receipt to resume"
+		recovery := "rerun service apply with the same receipt to resume"
 		for _, service := range resp.Services {
-			fmt.Printf("  %s: %s", safeWorkspaceRecoveryValue(service.Key), safeWorkspaceOutcomeToken(service.Status, "unknown"))
+			fmt.Fprintf(out, "  %s: %s", safeWorkspaceRecoveryValue(service.Key), safeWorkspaceOutcomeToken(service.Status, "unknown"))
 			// Recovery codes distinguish a retryable local failure from an uncertain external write.
 			if service.ErrorCode != "" {
-				fmt.Printf(" (%s)", safeWorkspaceOutcomeToken(service.ErrorCode, "unknown"))
+				fmt.Fprintf(out, " (%s)", safeWorkspaceOutcomeToken(service.ErrorCode, "unknown"))
 			}
-			fmt.Println()
+			fmt.Fprintln(out)
 			// A rejected visibility change can be replanned, while an ambiguous dispatch needs verification first.
 			if service.Key == "registry" && service.Status == "failed" && service.ErrorCode == "visibility_rejected" {
-				recovery = "correct the Registry rejection and run workspace plan again"
+				recovery = "correct the Registry rejection and run service plan again"
 			} else if service.Key == "registry" && service.Status == "running" {
 				// Old Engines also report this state, so avoid promising an automatic retry.
 				recovery = "verify the reviewed Registry changes before resuming with the same receipt"
@@ -1138,28 +1321,28 @@ func applyWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, rece
 		// Display bounded machine fields only, never upstream error prose or a response body.
 		if failure := resp.Error; failure != nil && failure.Phase != "" {
 			phase, reason, requestID := failure.DiagnosticTokens()
-			fmt.Printf("  Registry action %s failed (%s)\n", safeWorkspaceOutcomeToken(phase, "unknown"), safeWorkspaceOutcomeToken(reason, "unknown"))
+			fmt.Fprintf(out, "  Registry action %s failed (%s)\n", safeWorkspaceOutcomeToken(phase, "unknown"), safeWorkspaceOutcomeToken(reason, "unknown"))
 			// Link the partial response to its audit entry when the Engine supplies a safe identifier.
 			if requestID != "" {
-				fmt.Printf("  Request %s\n", requestID)
+				fmt.Fprintf(out, "  Request %s\n", requestID)
 			}
 			// UUIDs identify the exact reviewed service even in a large batch.
 			if failure.Details.ServiceID != "" {
-				fmt.Printf("  Service %s\n", safeWorkspaceServiceID(failure.Details.ServiceID))
+				fmt.Fprintf(out, "  Service %s\n", safeWorkspaceServiceID(failure.Details.ServiceID))
 			}
 			// A version-specific failure has its own immutable identity.
 			if failure.Details.ServiceVersionID != "" {
-				fmt.Printf("  Version %s\n", safeWorkspaceServiceID(failure.Details.ServiceVersionID))
+				fmt.Fprintf(out, "  Version %s\n", safeWorkspaceServiceID(failure.Details.ServiceVersionID))
 			}
 		}
-		return fmt.Errorf("workspace partially applied (plan %s). %s", receipt.PlanID, recovery)
+		return fmt.Errorf("workspace partially applied (plan %s). %s", planID, recovery)
 	}
 	// Unknown success shapes must not be mistaken for a completed plan.
 	if resp.Status != "applied" {
 		return fmt.Errorf("workspace apply returned unconfirmed status %q", safeWorkspaceOutcomeToken(resp.Status, "unknown"))
 	}
-	fmt.Printf("Successfully applied workspace config\n")
-	printAppliedWebhooks(client.BaseURL, resp.Webhooks)
+	fmt.Fprintf(out, "Successfully applied workspace config\n")
+	printAppliedWebhooks(out, client.BaseURL, resp.Webhooks)
 	return nil
 }
 
@@ -1167,6 +1350,7 @@ func applyWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, rece
 // workspace YAML because profiles are service-scoped policy rather than credentials.
 func workspaceProfileMaterials(cfg *configfile.ParsedConfig) (map[string]api.ConnectMaterial, error) {
 	materials, err := cfg.WorkspaceProfileMaterials()
+	// Propagate missing local env reference errors before apply starts.
 	if err != nil {
 		return nil, err
 	}
@@ -1177,19 +1361,18 @@ func workspaceProfileMaterials(cfg *configfile.ParsedConfig) (map[string]api.Con
 	return out, nil
 }
 
-// printAppliedWebhooks surfaces each webhook registration's URL right after
-// a workspace apply so a user setting one up for the first time doesn't need
-// a separate lookup command just to find the address they have to paste into
-// the provider's dashboard. baseURL is the Engine host the CLI just talked
-// to; the server only returns the opaque slug and service key, not a full
-// URL, since it has no reason to know which host-facing address the caller
-// used to reach it.
-func printAppliedWebhooks(baseURL string, webhooks []api.AppliedWebhookConfig) {
+// printAppliedWebhooks prints webhook ingress URLs returned by Engine after a workspace apply.
+func printAppliedWebhooks(out io.Writer, baseURL string, webhooks []api.AppliedWebhookConfig) {
+	// Default direct helper invocations to stdout when no custom writer was supplied.
+	if out == nil {
+		out = os.Stdout
+	}
 	for _, w := range webhooks {
-		fmt.Printf("  webhook %q -> %s\n", w.Label, appliedWebhookURL(baseURL, w))
+		fmt.Fprintf(out, "  webhook %q -> %s\n", w.Label, appliedWebhookURL(baseURL, w))
 	}
 }
 
+// appliedWebhookURL constructs the callback display URL for one applied webhook entry.
 func appliedWebhookURL(baseURL string, w api.AppliedWebhookConfig) string {
 	return webhookRegistrationURL(baseURL, w.Label, w.ServiceKey, w.Slug)
 }
@@ -1197,283 +1380,20 @@ func appliedWebhookURL(baseURL string, w api.AppliedWebhookConfig) string {
 // defaultWebhookName is the reserved label whose registration uses the predictable /webhook/svc/{service} route.
 const defaultWebhookName = "default"
 
-// webhookRegistrationURL reconstructs the full display URL from the opaque slug
-// and label. The reserved default label maps to the predictable
-// /webhook/svc/{service} URL; every other label keeps the opaque token form.
+// webhookRegistrationURL reconstructs the full display URL from the opaque slug and label.
 func webhookRegistrationURL(baseURL, label, service, slug string) string {
+	// The reserved default label maps to /webhook/svc/{service}; named labels include their opaque slug.
 	if label == defaultWebhookName {
 		return strings.TrimRight(baseURL, "/") + "/webhook/svc/" + service
 	}
 	return strings.TrimRight(baseURL, "/") + "/webhook/" + slug + "-" + service
 }
 
-// waitForSDKGeneration follows Engine-owned generation state for one immutable SDK version.
-func waitForSDKGeneration(client *api.Client, appID string) (*api.SDKGenerationStatusResponse, error) {
-	return waitForSDKGenerationWithTiming(client, appID, sdkGenerationPollInterval, sdkGenerationWaitTimeout)
-}
-
-// waitForSDKGenerationWithTiming keeps polling deterministic and independently testable without exposing timing flags to users.
-func waitForSDKGenerationWithTiming(client *api.Client, appID string, pollInterval, timeout time.Duration) (*api.SDKGenerationStatusResponse, error) {
-	appID = strings.TrimSpace(appID)
-	// Apply must return an immutable version identity before CLI can safely observe its background work.
-	if appID == "" {
-		return nil, errors.New("SDK apply response omitted the Version ID required to follow generation")
-	}
-	// Non-positive test or caller timing would otherwise create a tight polling loop.
-	if pollInterval <= 0 {
-		return nil, errors.New("SDK generation poll interval must be positive")
-	}
-	// A bounded wait keeps --download interruptible even if a background worker is unavailable.
-	if timeout <= 0 {
-		return nil, errors.New("SDK generation wait timeout must be positive")
-	}
-	return pollSDKGeneration(client, appID, pollInterval, timeout)
-}
-
-// pollSDKGeneration performs immediate and interval reads until Engine proves one terminal version state.
-func pollSDKGeneration(client *api.Client, appID string, pollInterval, timeout time.Duration) (*api.SDKGenerationStatusResponse, error) {
-	pollTimer := time.NewTicker(pollInterval)
-	defer pollTimer.Stop()
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		status, err := client.GetSDKGenerationStatus(appID)
-		// Transient status-read failures do not prove generation failure, so retry them without replaying apply.
-		if err != nil {
-			// Authoritative client and authorization errors cannot improve by polling the same target.
-			if !retryableSDKGenerationStatusRead(err) {
-				return nil, err
-			}
-			select {
-			// A later local read may observe progress after a proxy or restart interruption.
-			case <-pollTimer.C:
-				continue
-			// The bounded timeout reports the last read failure without changing committed app state.
-			case <-deadline.C:
-				return nil, fmt.Errorf("timed out reading SDK generation status: %w", err)
-			}
-		}
-		// Engine must echo the exact immutable identity to prevent readiness from crossing versions.
-		if strings.TrimSpace(status.AppID) != appID {
-			return status, fmt.Errorf("Fused returned SDK generation status for unexpected Version ID %q", status.AppID)
-		}
-		switch status.Status {
-		// Pending work remains durable in Engine; wait before the next bounded read.
-		case "pending":
-			select {
-			// The next read occurs only after the configured interval to avoid busy-polling Engine.
-			case <-pollTimer.C:
-				continue
-			// Timing out never replays apply because its commit already succeeded.
-			case <-deadline.C:
-				return status, fmt.Errorf("timed out waiting for SDK generation; inspect `%s`", "fused-cli app show "+appID)
-			}
-		// Complete and skipped are the only terminal states safe for the download stage to consume.
-		case "complete", "skipped":
-			return status, nil
-		// Failed is terminal but Engine deliberately exposes no upstream error prose at this boundary.
-		case "failed":
-			return status, fmt.Errorf("Fused reported SDK generation failed; inspect `%s` before retrying package download", "fused-cli app show "+appID)
-		// Unknown states fail closed so CLI never downloads a package whose readiness it cannot prove.
-		default:
-			return status, fmt.Errorf("Fused returned invalid SDK generation status %q", status.Status)
-		}
-	}
-}
-
-// retryableSDKGenerationStatusRead distinguishes transient Engine availability from authoritative request rejection.
-func retryableSDKGenerationStatusRead(err error) bool {
-	var apiErr *api.APIError
-	// Network and malformed-success errors have no authoritative 4xx proof and may recover on the next local read.
-	if !errors.As(err, &apiErr) {
-		return true
-	}
-	// Explicit retryability and server failures are safe to poll because apply is never replayed.
-	return apiErr.Retryable || apiErr.HTTPStatus == 0 || apiErr.HTTPStatus >= http.StatusInternalServerError
-}
-
-func downloadSDKByID(client *api.Client, appID, sdkName, outDir string) error {
-	if err := downloadSDKByIDQuiet(client, appID, sdkName, outDir); err != nil {
-		return err
-	}
-	extractDir := filepath.Join(outDir, "fused-sdks", sdkName)
-	fmt.Printf("Downloaded and extracted sdk:%s to %s\n", sdkName, extractDir)
-	return nil
-}
-
-// downloadSDKByIDQuiet downloads and extracts an exact SDK version without human output.
-func downloadSDKByIDQuiet(client *api.Client, appID, sdkName, outDir string) error {
-	if strings.TrimSpace(appID) == "" {
-		return fmt.Errorf("sdk ID is required for download")
-	}
-	data, err := client.DownloadSDK(appID)
-	if err != nil {
-		return fmt.Errorf("failed to download sdk:%s: %w", sdkName, err)
-	}
-	extractDir := filepath.Join(outDir, "fused-sdks", sdkName)
-	if err := extractSDKZip(data, extractDir); err != nil {
-		return fmt.Errorf("failed to extract sdk:%s: %w", sdkName, err)
-	}
-	return nil
-}
-
-func extractSDKZip(zipData []byte, outDir string) error {
-	zipReader, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
-	if err != nil {
-		return fmt.Errorf("read zip: %w", err)
-	}
-	skillName, hasRootSkill, err := generatedSDKSkillName(zipReader)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(outDir, 0755); err != nil {
-		return fmt.Errorf("create extract dir: %w", err)
-	}
-
-	for _, f := range zipReader.File {
-		fpath := filepath.Join(outDir, f.Name)
-
-		if !strings.HasPrefix(fpath, filepath.Clean(outDir)+string(os.PathSeparator)) {
-			continue
-		}
-
-		if f.FileInfo().IsDir() {
-			os.MkdirAll(fpath, os.ModePerm)
-			continue
-		}
-
-		if err := os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
-			return err
-		}
-
-		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
-		if err != nil {
-			return err
-		}
-
-		rc, err := f.Open()
-		if err != nil {
-			outFile.Close()
-			return err
-		}
-
-		_, err = io.Copy(outFile, rc)
-		outFile.Close()
-		rc.Close()
-		if err != nil {
-			return err
-		}
-	}
-	if hasRootSkill {
-		if err := installExtractedSDKSkill(outDir, skillName); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-const maxGeneratedSDKSkillBytes = 1 << 20
-
-var generatedSDKSkillNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
-
-// generatedSDKSkillName validates the package-root Agent Skill before any
-// archive content is extracted. This prevents malformed frontmatter from
-// selecting a path outside the shared SDK skill directory.
-func generatedSDKSkillName(reader *zip.Reader) (string, bool, error) {
-	var foundName string
-	found := false
-	for _, file := range reader.File {
-		name := strings.TrimPrefix(path.Clean(filepath.ToSlash(file.Name)), "/")
-		if name != "SKILL.md" || file.FileInfo().IsDir() {
-			continue
-		}
-		if found {
-			return "", true, errors.New("generated SDK archive contains multiple root SKILL.md files")
-		}
-		found = true
-		if file.UncompressedSize64 > maxGeneratedSDKSkillBytes {
-			return "", true, fmt.Errorf("generated SDK SKILL.md exceeds %d bytes", maxGeneratedSDKSkillBytes)
-		}
-		rc, err := file.Open()
-		if err != nil {
-			return "", true, fmt.Errorf("open generated SDK SKILL.md: %w", err)
-		}
-		content, readErr := io.ReadAll(io.LimitReader(rc, maxGeneratedSDKSkillBytes+1))
-		closeErr := rc.Close()
-		if readErr != nil {
-			return "", true, fmt.Errorf("read generated SDK SKILL.md: %w", readErr)
-		}
-		if closeErr != nil {
-			return "", true, fmt.Errorf("close generated SDK SKILL.md: %w", closeErr)
-		}
-		if len(content) > maxGeneratedSDKSkillBytes {
-			return "", true, fmt.Errorf("generated SDK SKILL.md exceeds %d bytes", maxGeneratedSDKSkillBytes)
-		}
-		skillName, err := parseGeneratedSDKSkillName(content)
-		if err != nil {
-			return "", true, err
-		}
-		foundName = skillName
-	}
-	return foundName, found, nil
-}
-
-func parseGeneratedSDKSkillName(content []byte) (string, error) {
-	normalized := strings.ReplaceAll(string(content), "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-	if len(lines) < 3 || lines[0] != "---" {
-		return "", errors.New("generated SDK SKILL.md is missing YAML frontmatter")
-	}
-	closing := -1
-	for i := 1; i < len(lines); i++ {
-		if lines[i] == "---" {
-			closing = i
-			break
-		}
-	}
-	if closing < 2 {
-		return "", errors.New("generated SDK SKILL.md has malformed YAML frontmatter")
-	}
-	var frontmatter struct {
-		Name string `yaml:"name"`
-	}
-	if err := yaml.Unmarshal([]byte(strings.Join(lines[1:closing], "\n")), &frontmatter); err != nil {
-		return "", fmt.Errorf("parse generated SDK SKILL.md frontmatter: %w", err)
-	}
-	name := frontmatter.Name
-	if name != strings.TrimSpace(name) || len(name) == 0 || len(name) > 64 || !generatedSDKSkillNamePattern.MatchString(name) {
-		return "", fmt.Errorf("generated SDK SKILL.md has unsafe name %q", name)
-	}
-	return name, nil
-}
-
-func installExtractedSDKSkill(sdkDir, skillName string) error {
-	source := filepath.Join(sdkDir, "SKILL.md")
-	info, err := os.Stat(source)
-	if err != nil {
-		return fmt.Errorf("locate extracted generated SDK Agent Skill: %w", err)
-	}
-	content, err := os.ReadFile(source)
-	if err != nil {
-		return fmt.Errorf("read extracted generated SDK Agent Skill: %w", err)
-	}
-	skillDir := filepath.Join(filepath.Dir(sdkDir), ".agents", "skills", skillName)
-	if err := os.MkdirAll(skillDir, 0755); err != nil {
-		return fmt.Errorf("create generated SDK Agent Skill directory: %w", err)
-	}
-	destination := filepath.Join(skillDir, "SKILL.md")
-	if err := atomicWriteFile(destination, content, info.Mode().Perm(), nil); err != nil {
-		return fmt.Errorf("install generated SDK Agent Skill: %w", err)
-	}
-	if err := os.Remove(source); err != nil {
-		return fmt.Errorf("remove package-root generated SDK Agent Skill: %w", err)
-	}
-	return nil
-}
-
+// filteredConfigs selects only configs matching filter, or all configs when filter is empty.
 func filteredConfigs(configs []*configfile.ParsedConfig, filter configKindFilter) []*configfile.ParsedConfig {
 	var out []*configfile.ParsedConfig
 	for _, cfg := range configs {
+		// Admit either unfiltered runs or exact kind matches.
 		if filter == "" || string(cfg.Kind) == string(filter) {
 			out = append(out, cfg)
 		}
@@ -1481,28 +1401,32 @@ func filteredConfigs(configs []*configfile.ParsedConfig, filter configKindFilter
 	return out
 }
 
+// configFilterName returns a human-readable resource label for empty-filter diagnostics.
 func configFilterName(filter configKindFilter) string {
+	// Report generic "fused" when no specific kind filter was active.
 	if filter == "" {
 		return "fused"
 	}
 	return string(filter)
 }
 
+// defaultReceiptPath maps a config key to its deterministic .fused/.state receipt path.
 func defaultReceiptPath(configKey string) string {
 	name := strings.ReplaceAll(configKey, ":", ".")
 	return filepath.Join(".fused", ".state", name+".plan.json")
 }
 
-// writePlanReceiptFile atomically publishes the canonical bytes shared by normal plan and unified-init rollback tracking.
+// writePlanReceiptFile atomically publishes the canonical plan receipt JSON bytes.
 func writePlanReceiptFile(path string, receipt planReceipt) error {
 	data, err := marshalPlanReceipt(receipt)
+	// Do not write to disk if receipt marshaling fails.
 	if err != nil {
 		return err
 	}
 	return atomicWriteFile(path, data, 0644, validateJSONContent)
 }
 
-// marshalPlanReceipt produces one deterministic representation so rollback can prove ownership of the receipt it is about to replace.
+// marshalPlanReceipt produces deterministic indented JSON for receipt files.
 func marshalPlanReceipt(receipt planReceipt) ([]byte, error) {
 	data, err := json.MarshalIndent(receipt, "", "  ")
 	// Serialization failure must occur before any receipt path is changed.
@@ -1516,32 +1440,34 @@ func marshalPlanReceipt(receipt planReceipt) ([]byte, error) {
 func readPlanReceiptFile(path string) (planReceipt, error) {
 	var receipt planReceipt
 	data, err := os.ReadFile(path)
+	// Missing or unreadable receipts cannot authorize an Engine apply.
 	if err != nil {
 		return receipt, fmt.Errorf("failed to read plan receipt %s: %w", path, err)
 	}
+	// Reject malformed JSON receipts fail-closed.
 	if err := json.Unmarshal(data, &receipt); err != nil {
 		return receipt, fmt.Errorf("failed to parse plan receipt %s: %w", path, err)
 	}
 	return receipt, nil
 }
 
-// applyMCPConfigsJSON emits structured MCP receipts without losing one-time token or connection metadata.
-func applyMCPConfigsJSON(client *api.Client, prepared []preparedConfigApply, opts applyOptions) error {
-	results := make([]interface{}, 0, len(prepared))
-	for _, item := range prepared {
-		if item.config.Kind != configfile.KindMCP {
-			return fmt.Errorf("structured MCP apply requires only MCP configs")
-		} // Never mutate a different resource type.
-		response, err := client.ApplyMCPConfig(item.receipt.PlanID, item.receipt.SourceHash, item.receipt.NoToken)
-		if err != nil {
-			return err
-		} // An uncertain apply is not retried.
-		results = append(results, response)
-		recordAppliedChange(opts.auditCtx, opts.auditAction, string(item.config.Kind))
+// validateSDKInvokeEngineURL rejects authority credentials and request-specific URL components on runtime calls.
+func validateSDKInvokeEngineURL(raw string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	// Execution targets must not carry credentials or ambiguous URL suffixes.
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", errors.New("Fused URL must be an absolute http or https URL without credentials, query, or fragment")
 	}
-	output := opts.output
-	if output == nil {
-		output = os.Stdout
-	} // Direct callers use the process output stream.
-	return json.NewEncoder(output).Encode(results)
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
+	return strings.TrimRight(parsed.String(), "/"), nil
+}
+
+// optionalTokenTimeDisplay formats an optional token timestamp or returns "never" when unset.
+func optionalTokenTimeDisplay(value *time.Time) string {
+	// A missing usage timestamp means the credential has never executed an operation.
+	if value == nil {
+		return "never"
+	}
+	return value.Format(time.RFC3339)
 }
