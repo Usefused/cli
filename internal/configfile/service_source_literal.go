@@ -185,6 +185,9 @@ var oidcEndpointFieldAliases = []string{
 type serviceModuleImports struct {
 	serviceIdents   map[string]bool
 	authIdents      map[string]bool
+	rateLimitIdents map[string]bool
+	retryIdents     map[string]bool
+	paginateIdents  map[string]bool
 	namespaceIdents map[string]bool
 }
 
@@ -808,6 +811,9 @@ func resolveServiceModuleImports(stripped, codeOnly string) serviceModuleImports
 	imports := serviceModuleImports{
 		serviceIdents:   map[string]bool{"service": true},
 		authIdents:      make(map[string]bool),
+		rateLimitIdents: make(map[string]bool),
+		retryIdents:     make(map[string]bool),
+		paginateIdents:  make(map[string]bool),
 		namespaceIdents: make(map[string]bool),
 	}
 	n := len(codeOnly)
@@ -950,9 +956,18 @@ func recordNamedImportSpecifier(spec, moduleSpec string, imports *serviceModuleI
 	if !isValidJSIdent(exported) || !isValidJSIdent(local) {
 		return
 	}
-	// Bind `auth` strictly from `@fused/services`; bind `service` from `@fused/services` or `@fused/runtime`.
-	if moduleSpec == "@fused/services" && exported == "auth" {
-		imports.authIdents[local] = true
+	// Bind auth and execution-policy builders strictly from `@fused/services`; bind `service` from `@fused/services` or `@fused/runtime`.
+	if moduleSpec == "@fused/services" {
+		switch exported {
+		case "auth":
+			imports.authIdents[local] = true
+		case "rateLimit":
+			imports.rateLimitIdents[local] = true
+		case "retry":
+			imports.retryIdents[local] = true
+		case "paginate":
+			imports.paginateIdents[local] = true
+		}
 	}
 	if exported == "service" {
 		imports.serviceIdents[local] = true
@@ -1613,6 +1628,26 @@ func parseOneServiceSourceSpecField(p *tsLiteralParser, key string, decl *Servic
 		decl.RawAuthSpec = canonical.String()
 		return nil
 	}
+	// Parse `executionPolicy` directly so `rateLimit.*`, `retry.*`, `paginate.*` builders and `timeout` durations lower statically.
+	if key == "executionPolicy" {
+		policy, err := parseServiceExecutionPolicyValue(p, 1, imports)
+		// Propagate strict policy builder and contract errors fail-closed.
+		if err != nil {
+			return fmt.Errorf("executionPolicy: %w", err)
+		}
+		decl.ExecutionPolicy = policy
+		return nil
+	}
+	// Parse `versions` directly so per-version `executionPolicy` blocks admit the same declarative policy builders.
+	if key == "versions" {
+		versions, err := parseServiceVersionsArray(p, 1, imports)
+		// Propagate version string, object, or per-version executionPolicy errors fail-closed.
+		if err != nil {
+			return err
+		}
+		decl.Versions = versions
+		return nil
+	}
 
 	valStart := p.pos
 	val, err := p.parseValue(1)
@@ -1669,22 +1704,6 @@ func parseOneServiceSourceSpecField(p *tsLiteralParser, key string, decl *Servic
 			return fmt.Errorf("invalid Service version %q: must be a non-empty version without whitespace (max %d chars)", verStr, maxServiceVersionLength)
 		}
 		decl.Version = verStr
-		return nil
-	case "versions":
-		versions, err := parseServiceVersionsValue(val)
-		// Propagate version string/object validation errors fail-closed.
-		if err != nil {
-			return err
-		}
-		decl.Versions = versions
-		return nil
-	case "executionPolicy":
-		policy, err := lowerTSExecutionPolicy(val)
-		// Propagate strict transport policy schema errors fail-closed.
-		if err != nil {
-			return fmt.Errorf("executionPolicy: %w", err)
-		}
-		decl.ExecutionPolicy = policy
 		return nil
 	case "connectionProfiles":
 		profiles, err := lowerTSConnectionProfiles(val)
@@ -2712,49 +2731,89 @@ func (p *tsLiteralParser) parsePrimary(depth int) (any, error) {
 	}
 }
 
-// parseNumber parses a finite JSON-compatible decimal number literal without allowing trailing identifier characters.
+// parseNumber parses a finite decimal number literal supporting ECMAScript numeric separators (e.g. `10_000`)
+// while rejecting malformed underscores and trailing identifier suffixes fail-closed.
 func (p *tsLiteralParser) parseNumber() (float64, error) {
 	start := p.pos
+	var clean strings.Builder
 	// Allow a single leading minus sign so callers can explicitly validate positivity.
 	if p.pos < len(p.src) && p.src[p.pos] == '-' {
+		clean.WriteByte('-')
 		p.pos++
 	}
-	for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
-		p.pos++
+	intDigits, err := p.consumeSeparatedDigits()
+	// Require at least one valid integer digit before optional decimal or exponent parts.
+	if err != nil || intDigits == "" {
+		return 0, fmt.Errorf("invalid numeric literal starting at %q", truncateSnippet(p.src[start:]))
 	}
-	// Allow an optional fractional decimal part.
+	clean.WriteString(intDigits)
+	// Allow an optional fractional decimal part with strict digit-bounded underscores.
 	if p.pos < len(p.src) && p.src[p.pos] == '.' {
+		clean.WriteByte('.')
 		p.pos++
-		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
-			p.pos++
+		fracDigits, fracErr := p.consumeSeparatedDigits()
+		// Reject dangling decimal points or separators immediately following `.` (such as `1._2`).
+		if fracErr != nil || fracDigits == "" {
+			return 0, fmt.Errorf("invalid numeric literal starting at %q", truncateSnippet(p.src[start:]))
 		}
+		clean.WriteString(fracDigits)
 	}
 	// Allow an optional JSON-compatible decimal exponent (`e`/`E` with optional `+`/`-` and digits).
 	if p.pos < len(p.src) && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+		clean.WriteByte(p.src[p.pos])
 		p.pos++
 		if p.pos < len(p.src) && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+			clean.WriteByte(p.src[p.pos])
 			p.pos++
 		}
-		expStart := p.pos
-		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
-			p.pos++
-		}
-		// Reject malformed exponents with zero digits such as `1e`.
-		if p.pos == expStart {
+		expDigits, expErr := p.consumeSeparatedDigits()
+		// Reject malformed exponents with zero digits or stray separators such as `1e` or `1e_2`.
+		if expErr != nil || expDigits == "" {
 			return 0, fmt.Errorf("invalid numeric literal starting at %q", truncateSnippet(p.src[start:]))
 		}
+		clean.WriteString(expDigits)
 	}
-	// Reject identifier suffixes attached to numeric tokens (such as `123abc`).
+	// Reject identifier suffixes attached to numeric tokens (such as `123abc` or trailing `10_`).
 	if p.pos < len(p.src) && isJSIdentPart(p.src[p.pos]) {
 		return 0, fmt.Errorf("invalid numeric literal starting at %q", truncateSnippet(p.src[start:]))
 	}
-	raw := p.src[start:p.pos]
-	val, err := strconv.ParseFloat(raw, 64)
+	val, err := strconv.ParseFloat(clean.String(), 64)
 	// Reject non-finite or unparseable numeric tokens fail-closed.
 	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
-		return 0, fmt.Errorf("invalid numeric literal %q", raw)
+		return 0, fmt.Errorf("invalid numeric literal %q", p.src[start:p.pos])
 	}
 	return val, nil
+}
+
+// consumeSeparatedDigits reads decimal digits allowing single `_` separators strictly between two digits.
+func (p *tsLiteralParser) consumeSeparatedDigits() (string, error) {
+	var digits strings.Builder
+	prevUnderscore := false
+	for p.pos < len(p.src) {
+		ch := p.src[p.pos]
+		// Accumulate decimal digits directly into the normalized number string.
+		if ch >= '0' && ch <= '9' {
+			digits.WriteByte(ch)
+			prevUnderscore = false
+			p.pos++
+			continue
+		}
+		// Admit a single `_` separator only between digits; reject leading, consecutive, or trailing underscores.
+		if ch == '_' {
+			if digits.Len() == 0 || prevUnderscore {
+				return "", errors.New("invalid numeric separator")
+			}
+			prevUnderscore = true
+			p.pos++
+			continue
+		}
+		break
+	}
+	// Fail closed when a numeric literal ends directly with a dangling underscore (such as `10_`).
+	if prevUnderscore {
+		return "", errors.New("trailing numeric separator")
+	}
+	return digits.String(), nil
 }
 
 // consumeOptionalAsConst skips zero or more trailing `as const` assertions on a static value.

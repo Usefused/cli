@@ -27,65 +27,6 @@ func isValidOpaqueServiceID(value string) bool {
 	return true
 }
 
-// parseServiceVersionsValue lowers a static `versions: [...]` array of version strings or version config objects.
-func parseServiceVersionsValue(val any) ([]WorkspaceServiceVersion, error) {
-	items, ok := val.([]any)
-	// Require a static array literal for multi-version service declarations.
-	if !ok {
-		return nil, errors.New(`option "versions" must be a static array of version strings or version objects`)
-	}
-	out := make([]WorkspaceServiceVersion, 0, len(items))
-	for i, item := range items {
-		// Admit concise string shorthand alongside full per-version config objects.
-		switch typed := item.(type) {
-		case string:
-			// Validate bare version strings against Fused's bounded whitespace-free version grammar.
-			if !isValidServiceVersion(typed) {
-				return nil, fmt.Errorf("versions[%d]: invalid Service version %q", i, typed)
-			}
-			out = append(out, WorkspaceServiceVersion{Version: typed})
-		case TSObject:
-			entry, err := parseServiceVersionObject(typed)
-			// Prefix per-entry errors with the array index for actionable diagnostics.
-			if err != nil {
-				return nil, fmt.Errorf("versions[%d]: %w", i, err)
-			}
-			out = append(out, entry)
-		default:
-			return nil, fmt.Errorf("versions[%d] must be a version string or object literal", i)
-		}
-	}
-	return out, nil
-}
-
-// parseServiceVersionObject lowers one `{ version, serviceVersionId?, public?, executionPolicy?, connectionProfiles? }` entry.
-func parseServiceVersionObject(obj TSObject) (WorkspaceServiceVersion, error) {
-	var entry WorkspaceServiceVersion
-	seenCanonical := make(map[string]string, len(obj.Fields))
-	for _, field := range obj.Fields {
-		// Normalize camelCase and snake_case aliases onto canonical version entry keys.
-		canon, err := canonicalVersionFieldKey(field.Key)
-		// Reject unknown properties fail-closed so typos never silently drop policy or identity.
-		if err != nil {
-			return WorkspaceServiceVersion{}, err
-		}
-		// Reject competing camelCase and snake_case spellings on the same version entry.
-		if prev, dup := seenCanonical[canon]; dup {
-			return WorkspaceServiceVersion{}, fmt.Errorf("conflicting fields %q and %q on version entry", prev, field.Key)
-		}
-		seenCanonical[canon] = field.Key
-		// Apply the validated value onto the matching WorkspaceServiceVersion field.
-		if err := applyServiceVersionField(&entry, canon, field.Value); err != nil {
-			return WorkspaceServiceVersion{}, err
-		}
-	}
-	// Require a non-empty version label on every object-form entry.
-	if strings.TrimSpace(entry.Version) == "" {
-		return WorkspaceServiceVersion{}, errors.New(`version entry requires a non-empty "version" string`)
-	}
-	return entry, nil
-}
-
 // canonicalVersionFieldKey maps admitted version entry property spellings onto canonical snake_case field names.
 func canonicalVersionFieldKey(key string) (string, error) {
 	// Admit canonical camelCase primary names and snake_case aliases strictly within the closed version schema.
@@ -133,14 +74,6 @@ func applyServiceVersionField(entry *WorkspaceServiceVersion, canon string, val 
 		}
 		entry.Public = &pub
 		return nil
-	case "execution_policy":
-		ep, err := lowerTSExecutionPolicy(val)
-		// Propagate strict transport policy validation failures immediately.
-		if err != nil {
-			return fmt.Errorf("executionPolicy: %w", err)
-		}
-		entry.ExecutionPolicy = ep
-		return nil
 	case "connection_profiles":
 		profiles, err := lowerTSConnectionProfiles(val)
 		// Propagate profile shape or alias conflict errors immediately.
@@ -152,34 +85,6 @@ func applyServiceVersionField(entry *WorkspaceServiceVersion, canon string, val 
 	default:
 		return fmt.Errorf("unsupported property %q in versions entry", canon)
 	}
-}
-
-// lowerTSExecutionPolicy lowers a static TS `executionPolicy` object (camelCase or snake_case) into configfile.ExecutionPolicy.
-func lowerTSExecutionPolicy(val any) (*ExecutionPolicy, error) {
-	obj, ok := val.(TSObject)
-	// Require a plain static object literal for executionPolicy declarations.
-	if !ok {
-		return nil, errors.New("must be a static object literal")
-	}
-	policy := &ExecutionPolicy{}
-	seenCanonical := make(map[string]string, len(obj.Fields))
-	for _, field := range obj.Fields {
-		canon, err := canonicalExecutionPolicyKey(field.Key)
-		// Reject unknown executionPolicy properties fail-closed so typos never silently drop controls.
-		if err != nil {
-			return nil, err
-		}
-		// Reject duplicate camelCase and snake_case spellings for the same policy property.
-		if prev, dup := seenCanonical[canon]; dup {
-			return nil, fmt.Errorf("conflicting fields %q and %q in executionPolicy", prev, field.Key)
-		}
-		seenCanonical[canon] = field.Key
-		// Decode and assign each policy field strictly by type and contract schema.
-		if err := applyExecutionPolicyField(policy, canon, field.Value); err != nil {
-			return nil, err
-		}
-	}
-	return policy, nil
 }
 
 // canonicalExecutionPolicyKey maps admitted camelCase and snake_case executionPolicy keys onto canonical wire names.
@@ -194,7 +99,7 @@ func canonicalExecutionPolicyKey(key string) (string, error) {
 		return "retry", nil
 	case "retryConfig", "retry_config":
 		return "retry_config", nil
-	case "timeoutMs", "timeout_ms":
+	case "timeout", "timeoutMs", "timeout_ms":
 		return "timeout_ms", nil
 	case "pagination":
 		return "pagination", nil
@@ -252,12 +157,15 @@ func applyExecutionPolicyField(policy *ExecutionPolicy, canon string, val any) e
 		policy.RetryConfig = cfg
 		return nil
 	case "timeout_ms":
-		num, ok := val.(float64)
-		// Require a finite whole-number millisecond timeout without fractional truncation.
-		if !ok || math.IsNaN(num) || math.IsInf(num, 0) || math.Trunc(num) != num {
-			return errors.New(`field "timeoutMs" must be an integer`)
+		ms64, err := parseTSDurationMs(val, "timeout", false)
+		// Reject negative, zero, fractional, or oversized durations before narrowing to int milliseconds.
+		if err != nil {
+			return err
 		}
-		ms := int(num)
+		if ms64 > math.MaxInt32 {
+			return errors.New(`field "timeout" exceeds maximum supported duration`)
+		}
+		ms := int(ms64)
 		policy.TimeoutMs = &ms
 		return nil
 	case "pagination":
