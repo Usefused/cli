@@ -1,33 +1,33 @@
 # Connection profiles
 
-A connection profile declares credential-free OAuth/OIDC discovery and routing
+A connection profile declares non-secret OAuth/OIDC discovery and routing
 behavior, including how a selected provider resource's fields bind into a
-request. It may come from the imported OpenAPI/Postman contract or a workspace
-service-version `connection_profiles` attachment. Bucket credentials and
-SDK/MCP auth references are separate concerns.
+request. It may come from the imported OpenAPI/Postman contract or a
+`connectionProfiles` attachment inside `fused/services/<slug>.ts`. Bucket
+credentials and Execution Grant bindings are separate concerns.
 
 ## Auth vs. connect vs. profile
 
 Three related but distinct things use different owners:
 
-- SDK/MCP `services.<target>.auth` selects the target scheme. `type` selects the
-  public credential type; `name` selects the exact Registry-declared scheme.
-  OAuth/OIDC targets may set a complete-pair `ref` to application credentials
-  stored for another service in the same selected app bucket:
+- Service auth selection (`auth: auth.<scheme>(...)` on spec-backed
+  `fused/services/*.ts` modules, or `fused-cli connect --type ... --auth-name ...`)
+  chooses the target scheme:
+  `type` selects the public credential type, and `name` selects the exact
+  Registry-declared scheme. OAuth/OIDC flows may pass a complete-pair
+  `--auth-ref "${bucket.auth.<source-service>.<source-auth-name>}"` to reuse
+  application credentials stored for another enabled service in the same bucket:
 
-  ```yaml
-  auth:
-    type: oauth
-    name: calendarOAuth
-    ref: "${bucket.auth.gmail.gmailOAuth}"
-  connect:
-    scopes: ["https://www.googleapis.com/auth/calendar.readonly"]
+  ```shell
+  fused-cli service connect calendar --bucket default --user-ref user_123 \
+    --type oauth --auth-name calendarOAuth \
+    --auth-ref '${bucket.auth.gmail.gmailOAuth}' \
+    --scope https://www.googleapis.com/auth/calendar.readonly
   ```
 
-  The source service need not be selected by the app, but it must be enabled in
-  the workspace with that named pair stored in the selected bucket. Engine
-  validates the exact source scheme, completeness, compatibility, and
-  non-chaining invariant.
+  The source service must be enabled in the workspace with that named pair
+  stored in the selected bucket. Engine validates the exact source scheme,
+  completeness, compatibility, and non-chaining invariant.
   Credential fields depend on the selected type:
 
   | `type` | required bucket fields |
@@ -38,11 +38,12 @@ Three related but distinct things use different owners:
   | `bearer` | `token` |
   | `oauth` / `oidc` | application `client_id`/`client_secret` pair plus an interactive connected-user grant |
 
-  Credential values themselves belong in a bucket secret, never in workspace
-  or app YAML (see `fused-bucket`).
-- SDK/MCP `services.<target>.connect.scopes` is the service-specific consent
-  ceiling for the interactive per-user OAuth/OIDC flow. Store the application's
-  complete `client_id`/`client_secret` pair atomically with `fused-cli connect <service-slug> --bucket <bucket> --type oauth|oidc --auth-name <scheme>`. Omit values for interactive setup or supply one
+  Credential values themselves belong in a bucket secret, never in workspace,
+  service, app, or grant source files (see `fused-bucket`).
+- Consent scopes are the service-specific consent ceiling for the interactive
+  per-user OAuth/OIDC flow (`--scope` on `service connect` or the connect
+  session request). Store the application's complete `client_id`/`client_secret`
+  pair atomically with `fused-cli connect <service-slug> --bucket <bucket> --type oauth|oidc --auth-name <scheme>`. Omit values for interactive setup or supply one
   `"client_id=value, client_secret=value"` argument with `--no-input`. The pair uses deterministic encrypted bucket
   secret rows and is distinct from connected-user access, refresh, and ID
   tokens. Blank, partial, extra, token, and `redirect_uri` fields are rejected.
@@ -51,7 +52,7 @@ Three related but distinct things use different owners:
   persists it with the consent session; neither credential input nor an HTTP
   Host header can select the redirect. A target service may reuse a compatible
   source application through `${bucket.auth.<source-service>.<authName>}`.
-  Consent, callback exchange, managed refresh, SDK readiness, and MCP readiness
+  Consent, callback exchange, managed refresh, and runtime execution readiness
   use that same exact resolver.
 
   Registering the app is separate from any one user connecting: start an
@@ -89,42 +90,69 @@ Three related but distinct things use different owners:
   `auth_name` identify provider contract metadata; they are not credentials or
   an app bucket selection.
 
-This same `basic | api_key | mtls | bearer | oauth | oidc` vocabulary is also
-what `auth.type` in an SDK or MCP server config accepts (see `fused-sdk` /
-`fused-mcp`) — it's one shared type list across every layer, not a
-per-context set.
+This same `basic | api_key | mtls | bearer | oauth | oidc` vocabulary is shared
+across connection profiles and `fused-cli connect --type` — it's one shared type
+list across every layer, not a per-context set.
 
 ## Canonical profile shape
 
-```yaml
-auth_type: oauth
-auth_name: primaryOAuth # required when another named OAuth scheme exists
-oauth2_flow: authorizationCode # required when the scheme declares several flows
-resource_discovery:
-  version: 1
-  stage: post_auth
-  operation_id: getAccessibleResources
-  server: api
-  id_path: "$[*].id"
-  name_path: "$[*].name"
-  base_url_path: "$[*].url"
-  scopes_path: "$[*].scopes"
-  resource_type: jira_site
-  auto_run: after_oauth_callback
-  lifecycle: authoritative
-  allowed_hosts:
-    - api.atlassian.com
-metadata:
-  account_id: "$[*].accountId"
-bindings:
-  - value: "${resource.base_url}"
-    location: base_url
-    mode: force
-  - value: "${resource.metadata.account_id}"
-    location: header
-    name: X-Account-ID
-    mode: force
-    operations: [getAccount, listAccountUsers]
+Attach profiles under `connectionProfiles` on a service or per-version entry in
+`fused/services/<slug>.ts` (camelCase and snake_case keys are both accepted on
+the profile contract; OpenAPI `x-fused-connect` uses the snake_case wire form
+shown in [OpenAPI/Postman](openapi-postman.md)):
+
+```ts
+import { service } from "@fused/services";
+
+export default service("jira", {
+  versions: [
+    {
+      version: "2026-07-01",
+      connectionProfiles: [
+        {
+          authType: "oauth",
+          authName: "primaryOAuth", // required when another named OAuth scheme exists
+          profile: {
+            authType: "oauth",
+            authName: "primaryOAuth",
+            oauth2Flow: "authorizationCode", // required when the scheme declares several flows
+            resourceDiscovery: {
+              version: 1,
+              stage: "post_auth",
+              operation_id: "getAccessibleResources",
+              server: "api",
+              id_path: "$[*].id",
+              name_path: "$[*].name",
+              base_url_path: "$[*].url",
+              scopes_path: "$[*].scopes",
+              resource_type: "jira_site",
+              auto_run: "after_oauth_callback",
+              lifecycle: "authoritative",
+              allowed_hosts: ["api.atlassian.com"],
+            },
+            metadata: {
+              account_id: "$[*].accountId",
+            },
+            bindings: [
+              {
+                value: "${resource.base_url}",
+                location: "base_url",
+                mode: "force",
+              },
+              {
+                value: "${resource.metadata.account_id}",
+                location: "header",
+                name: "X-Account-ID",
+                mode: "force",
+                operations: ["getAccount", "listAccountUsers"],
+              },
+            ],
+          },
+        },
+      ],
+    },
+  ],
+});
 ```
 
 `oauth2_flow` is one of `implicit`, `password`, `clientCredentials`, or
@@ -135,8 +163,8 @@ unknown selection for a multi-flow scheme instead of choosing a preferred flow.
 
 `resource_discovery.version` is `1` and `stage` is `post_auth`; Registry may
 normalize older omitted ingress values, but new config should always state both.
-Discovery is an Engine-owned OAuth callback workflow, not an SDK/MCP method:
-generated clients select an opaque `resourceId` after discovery and never call
+Discovery is an Engine-owned OAuth callback workflow, not a runtime client method:
+`@fused/runtime` callers select an opaque `resourceId` after discovery and never call
 the discovery operation or parse its provider response themselves.
 
 `resource_discovery.operation_id` must be a `GET` on the pinned service
@@ -152,30 +180,36 @@ instead.
 Resource input fields collect non-secret strings only. `type` accepts
 `text` or `select`; an omitted type means `text`:
 
-```yaml
-resource_input:
-  fields:
-    - name: subdomain
-      label: Zendesk subdomain
-      type: text
-      placeholder: acme
-      description: Enter the part before .zendesk.com.
-      required: true
-      pattern: "^[a-z0-9-]+$"
-    - name: region
-      label: Data region
-      type: select
-      description: Choose the provider region for this account.
-      options:
-        - value: eu
-          label: Europe
-        - value: us
-          label: United States
-  base_url_template: "https://{subdomain}.{region}.zendesk.example.com"
-  resource_type: zendesk_subdomain
-  allowed_hosts:
-    - "*.eu.zendesk.example.com"
-    - "*.us.zendesk.example.com"
+```ts
+resourceInput: {
+  fields: [
+    {
+      name: "subdomain",
+      label: "Zendesk subdomain",
+      type: "text",
+      placeholder: "acme",
+      description: "Enter the part before .zendesk.com.",
+      required: true,
+      pattern: "^[a-z0-9-]+$",
+    },
+    {
+      name: "region",
+      label: "Data region",
+      type: "select",
+      description: "Choose the provider region for this account.",
+      options: [
+        { value: "eu", label: "Europe" },
+        { value: "us", label: "United States" },
+      ],
+    },
+  ],
+  base_url_template: "https://{subdomain}.{region}.zendesk.example.com",
+  resource_type: "zendesk_subdomain",
+  allowed_hosts: [
+    "*.eu.zendesk.example.com",
+    "*.us.zendesk.example.com",
+  ],
+},
 ```
 
 `placeholder` is display-only and never supplies a missing value.
@@ -202,22 +236,22 @@ This is how a selected connection resource's fields actually reach a
 request. `bindings[].value` is a small closed grammar, not a general
 template language — the whole value must be one expression:
 
-```yaml
-value: "2026-01"                            # literal
-value: "${resource.provider_resource_id}"   # the selected resource's Fused ID
-value: "${resource.base_url}"               # its routing URL
-value: "${resource.metadata.portal_id}"     # a declared metadata key
+```ts
+value: "2026-01"                            // literal
+value: "${resource.provider_resource_id}"   // the selected resource's Fused ID
+value: "${resource.base_url}"               // its routing URL
+value: "${resource.metadata.portal_id}"     // a declared metadata key
 ```
 
 For a literal sourced dynamically rather than hardcoded, set it as a bucket
-value (`fused-cli bucket value set ...` -- see `fused-bucket`) instead of writing it
+value (`fused-cli bucket set ... --service <slug> --location <location>` -- see `fused-bucket`) instead of writing it
 inline here.
 
 `prefix-${resource.base_url}` is rejected — build URLs with
 `base_url_template` instead. `location` is one of `base_url`, `header`,
 `query`, `path`, or literal-only `body` (dynamic values can't target
 `body`). `mode` is `default` or `force`. Runtime precedence: service
-defaults → default bindings → SDK parameters → forced literal bindings →
+defaults → default bindings → runtime parameters → forced literal bindings →
 forced resource bindings → provider authentication. Forced query values
 replace rather than append; `Authorization`, `Proxy-Authorization`, `Host`,
 and other protected/hop-by-hop headers can never be targeted.

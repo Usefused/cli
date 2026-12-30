@@ -67,28 +67,28 @@ Registry persists the effective server for every operation using OpenAPI
 precedence: operation-level `servers`, then path-level, then document-root.
 Variable declarations retain their default, enum, description, and required
 state; actual tenant values never enter Registry metadata. Workspace execution
-uses `execution_policy.server_variables`; an SDK/MCP app can instead use a
-validated non-secret `server_variable` injection from its own bucket.
+uses `executionPolicy.serverVariables` (in `fused/services/*.ts`) or a validated non-secret bucket value
+in the bucket bound to the caller's Execution Grant.
 
 Parameters retain all five locations (`path`, `query`, `querystring`, `header`,
 `cookie`) plus
 their schema or content form, style, explode, allow-reserved/empty flags,
 examples, defaults, and deprecation state. Explicit `false` remains distinct
-from an absent option. Generated SDKs expose schema-derived TypeScript/Python
-types and pass typed values to Engine; Engine alone applies OpenAPI wire
-serialization. Cookie style and location/style-aware `allowReserved` stay
-explicit rather than using generated-client URL conventions. Standard methods
-such as `CONNECT`, `OPTIONS`, and `TRACE` are
-imported as operations rather than dropped.
+from an absent option. `fused-cli grant sync` and `fused-cli app sync` generate schema-derived TypeScript,
+Python, and Go catalog types for `@fused/runtime` callers, which pass typed
+values to Engine; Engine alone applies OpenAPI wire serialization. Cookie style
+and location/style-aware `allowReserved` stay explicit rather than using
+client-side URL conventions. Standard methods such as `CONNECT`, `OPTIONS`, and
+`TRACE` are imported as operations rather than dropped.
 
 OpenAPI 3.2 also retains `QUERY` and the exact token of custom
 `additionalOperations`, named servers, a single whole-query content parameter,
 OAuth device-authorization metadata, response summaries, and sequential or
 positional media encodings. Tag summary/parent/kind remains documentation-only.
-Generated callers pass the whole-query value once
-to Engine and do not apply its media-type serialization or stream framing.
-Registry resolves reusable `components.mediaTypes` into the ordinary canonical
-representations instead of exposing a second reference shape.
+Runtime callers (`@fused/runtime` / `POST /v1/execute`) pass the whole-query
+value once to Engine and do not apply its media-type serialization or stream
+framing. Registry resolves reusable `components.mediaTypes` into the ordinary
+canonical representations instead of exposing a second reference shape.
 Device Authorization remains non-executable and blocks public admission; its
 retained source fields are diagnostic evidence, not a selectable auth flow.
 
@@ -98,8 +98,9 @@ composition, unions/null, constraints, cycles, and absent/false/true/schema
 `additionalProperties` states. Request bodies preserve ordered media choices,
 their reviewed default, and complete form/multipart property encodings.
 Responses preserve exact/default/range status keys, descriptions, headers,
-vendor JSON/text/XML/binary representations, examples, and links. CLI and SDK
-code must consume the Registry projection rather than parsing raw schema again.
+vendor JSON/text/XML/binary representations, examples, and links. CLI catalog
+sync (`fused-cli grant sync` / `fused-cli app sync`) and runtime clients must consume the Registry
+projection rather than parsing raw schema again.
 
 OAuth2 imports retain every declared flow, refresh URL, and scope description;
 no preferred flow is inferred when several exist. Reviewed OAuth1 signing and
@@ -148,30 +149,17 @@ A nested host such as `https://api-{{app_id}}.sendbird.com` becomes canonical
 tenant default. Postman URL variable arrays can mix host and path variables;
 only names referenced by the request path become operation parameters. The
 host `app_id` remains Engine routing metadata, while a path such as
-`/v3/users/{user_id}` exposes only `user_id` to generated SDK methods or MCP
-tools. Top-level `fused-cli init` and `fused-cli extend` use one batched Engine
-lookup to add only missing required `server_variable`
-bucket-value bindings. It preserves explicit injections and skips variables
-already owned by workspace policy or native `x-fused-connect` routing. Read the
-service, variable, and key from the written config, which never contains the
-value. Configure each key once:
+`/v3/users/{user_id}` exposes only `user_id` to runtime callers. Configure
+required tenant server variables through `executionPolicy.serverVariables` (in `fused/services/*.ts`),
+native `x-fused-connect` routing, or bucket non-secret values:
 
 ```shell
-fused-cli bucket value set sendbird-bucket sendbird env SENDBIRD_APP_ID your-app-id
+fused-cli bucket set SENDBIRD_APP_ID=your-app-id --bucket sendbird-bucket --service sendbird --location env
 ```
 
-```yaml
-bucket: sendbird-bucket
-services:
-  sendbird:
-    injections:
-      - {location: server_variable, name: app_id, value: "${bucket.env.SENDBIRD_APP_ID}", mode: force}
-```
-
-The command's `env` argument writes the bucket's non-secret value namespace;
-it is not an operating-system environment variable.
-`server_variable` accepts only a complete `${bucket.env.KEY}` reference; literals, interpolation, and secrets fail. (`${bucket.values.KEY}` remains an accepted alias, but prefer `env` -- it is what `init` generates and what every example here uses.) Set `name` to a variable declared by the selected service or operation server; it configures server routing rather than an operation argument. Required provider variables still fail closed at execution when unresolved.
-Omitted mode means `force`; `default` yields to connection-resource/workspace values but precedes the provider fallback, while `force` also overrides connection-resource input. Workspace policy is final.
+The `--location env` flag writes the bucket's non-secret value namespace;
+it is not an operating-system environment variable. Required provider variables
+still fail closed at execution when unresolved.
 Runtime checks variable syntax/enum and the final URL. Hostnames must retain a fixed registrable anchor (`.sendbird.com` passes); whole-host/public-suffix templates fail closed. Resource routing still uses reviewed `allowed_hosts`.
 
 The same object sits as a collection-root sibling of `info`, `item`,

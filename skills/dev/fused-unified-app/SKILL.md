@@ -1,174 +1,134 @@
 ---
 name: fused-unified-app
-description: "Build, configure, deploy, or call a hosted Fused Unified App. Use for `kind: unified_app`, `buildUnifiedApp`, `.fused/unified_app/`, `fused-cli app`, selected operations, webhook events, connected-user routing, and Unified App OAuth. For generated SDK packages use fused-sdk; for credential setup use fused-bucket."
+description: "Build, configure, deploy, or call a Fused App (`kind: unified_app`). Use for `useFunction`, `fused.call`, `fused/apps/`, `ownerTeam`, `fused-cli app init`, `fused-cli app`, and authorizing functions via Execution Grants (`fused-cli grant init` / `fused-cli grant` / `fused/grants/*.ts`). For Grant management use fused-grant; for credential setup use fused-bucket."
 ---
 
-# Unified Apps
+# Fused Apps (`kind: unified_app`)
 
-A Unified App is hosted TypeScript that calls selected provider operations through Engine. Keep its metadata and default-exported `buildUnifiedApp` in one `.ts` or `.tsx` file under `.fused/unified_app/`. Use `fused-cli app --help` to check the installed command surface.
-
-When service auth is omitted, Engine planning selects a unique compatible scheme
-with complete credentials in that service's bucket. Multiple ready schemes require
-`services.<service>.auth.type` and `auth.name`; none ready produces the ordinary
-missing-credentials warning. Review the resolved auth in the plan summary. It is
-saved with the immutable version and does not change when bucket credentials change.
-Explicit auth and managed references always take precedence.
+A Fused App is a TypeScript module hosted inside Fused Engine that defines
+reusable functions (`useFunction`) composing workspace operations via
+`fused.call(...)`, and runs through Engine's single `POST /v1/execute` and
+`/mcp` surfaces. Credentials and caller access are assigned via Execution
+Grants. Use `fused-cli app --help` to confirm the installed command surface.
 
 ## Create and deploy
 
-Use `fused-cli describe '<goal>' --kind unified` to draft a new app from exact Registry operations and webhook events. When the goal needs inbound provider events, describe reuses a compatible registration or provisions one before deploying the app. Review the generated source, event scope, and registration before confirmation. To write one directly, create `.fused/unified_app/customer-app.tsx`:
+Scaffold a starter TypeScript app at `fused/apps/<name>.ts` (pass optional `--owner-team <team-slug>` to emit `ownerTeam` directly in `export default app(...)`):
+
+```sh
+fused-cli app init customer-brief --version 1.0.0 --owner-team team-crm --description "Summarize customer account and invoices"
+```
+
+Example source (`fused/apps/customer-brief.ts`):
 
 ```ts
 import * as z from "zod/mini";
-import { buildUnifiedApp } from "@fused/unified-app";
-import { fused } from "@fused/operations";
+import { app, useFunction } from "@fused/unified-app";
 
-export default buildUnifiedApp({
-  config: {
-    "name": "customer-app",
-    "version": "1.0.0",
-    "bucket": "default",
-    "services": {
-      "crm": { "version": "2026-01-01", "operations": ["createCustomer"] }
-    }
-  },
-  input: z.object({ name: z.string() }),
-  output: z.object({ customerId: z.string() }),
-  async execute({ input }) {
-    const customer = await fused.crm.createCustomer({ name: input.name });
-    return { customerId: customer.id };
-  },
+export default app("customer-brief", { version: "1.0.0" }, () => {
+  const summarize = useFunction({
+    description: "Find a customer in CRM and return recent invoices.",
+    input: z.object({ email: z.string() }),
+    output: z.object({ customerId: z.string() }),
+    idempotency: "off",
+    async execute(input, { fused }) {
+      const customer = await fused.call("crm:getCustomer", { email: input.email });
+      return { customerId: customer.id };
+    },
+  });
+  return { summarize };
 });
 ```
 
-`config` must be a literal JSON object, which is valid TypeScript syntax. The CLI adds `apiVersion`, `kind`, and source bytes to the Engine plan. Select at least one exact operation or webhook event; operation `select_all` is invalid. `config.bucket` supplies default credentials; `services.<name>.bucket` overrides it for one service. Do not put provider secrets in source. Each source change needs a new immutable version.
-
-For provider events, set `config.webhook_attachment` to the registration name and `webhooks: [<exact-event-name>]` under each selected service. An event-only app can use `operations: []`. The hosted `execute({ input })` receives the normalized envelope `{body, headers, query, path:{urlSlug,eventName}}`; validate the selected `eventName` and payload before effects. Register ingress first when authoring config directly with `fused-cli webhook apply -f <webhook-config>`; the Unified App plan checks attachment coverage. The browser Unified App editor also lets you select events and name an existing registration.
+Discover workspace service operations interactively (`fused-cli service operation find`) and sync exact IDE autocomplete types for `@fused/unified-app` (`fused.call(...)`) from your app file or explicit operation IDs:
 
 ```sh
-fused-cli app plan -f .fused/unified_app/customer-app.tsx --json
-fused-cli app apply -f .fused/unified_app/customer-app.tsx --json
+fused-cli service operation find
+fused-cli app sync fused/apps/customer-brief.ts
+fused-cli app sync --operation crm:getCustomer
 ```
 
-Engine compiles the TypeScript during plan and hosts it on apply. Save the returned `app_family_id` and one-time execution token securely. Use the returned `execution_url`, which defaults to `POST /v1/apps/{url_encoded_app_name}/executions`; the family UUID remains accepted in the same path. Call it with that token and `{"operation":"execute","input":{...}}`. The response exposes `appFamilyId` and the executed `version`; exact version IDs stay in internal receipts and version management. Unified App YAML declarations are no longer accepted by the CLI.
-
-
-## Schedule runs
-
-Use the ordinary Engine management login to create workspace-owned schedules.
-No execution token is required. Read the installed command surface with
-`fused-cli app schedule --help`; older CLI/Engine releases do not support it.
+Validate, plan, and apply:
 
 ```sh
-fused-cli app schedule create "Customer lookup" --name "Morning check" --cron '0 9 * * 1-5' --timezone Europe/London --input-file ./input.json
-fused-cli app schedule create "Customer lookup" --name "One time" --at '2026-12-01T09:00:00Z' --input-file ./input.json
-fused-cli app schedule list "Customer lookup" --json
-fused-cli app schedule update "Customer lookup" --id SCHEDULE_ID --input-file ./revised.json
-fused-cli app schedule pause "Customer lookup" --id SCHEDULE_ID
-fused-cli app schedule resume "Customer lookup" --id SCHEDULE_ID
-fused-cli app schedule delete "Customer lookup" --id SCHEDULE_ID
+fused-cli app validate customer-brief
+fused-cli app plan customer-brief --json
+fused-cli app apply customer-brief --json
 ```
 
-Schedules require `app.unified_app.manage`, follow active traffic, and persist
-independently of creator sign-in. Saved input is private; prefer `--input-file`
-over inline values and do not print JSON lists unnecessarily. Updates preserve
-omitted fields and reject stale revisions. Do not blindly retry an uncertain
-creation; inspect the reported schedule ID with list first. Engine must be
-running. Missed recurring times coalesce into one catch-up run; resuming skips
-paused occurrences. Failed runs are not automatically retried, and uncertain
-outcomes pause for review before more provider effects. Never create or resume
-a schedule without user authorization for its app, input, and timing.
+Engine compiles the TypeScript source during `app plan` and commits the immutable
+app version on `app apply`, returning `app_family_id`, `app_id`, and
+`execution_url` (`<engine-url>/v1/execute`). Every source change requires a new
+immutable SemVer `version`. Set `ownerTeam: "<team-slug>"` in the `app(...)`
+options object when a workspace team owns the Fused App and must approve
+Execution Grants referencing it (see the `fused-grant` skill). Do not hardcode
+buckets, credentials, or delivery wrappers in Fused App source files.
 
-## Switch traffic to an existing version
+## Authorize and execute (privilege attenuation)
 
-Use the app's exact name and a human-readable version label:
+Create an Execution Grant (declaratively via `fused-cli grant init` / `fused/grants/*.ts` with optional OIDC workload trust rules, or imperatively via `fused-cli grant create`) granting
+**only** the Fused App function plus the target credential bucket. Do
+**not** grant raw downstream service operations (such as `crm:getCustomer`) to
+the caller's Grant—internal `fused.call(...)` invocations stay private to the
+compiled Fused App manifest:
 
 ```sh
-fused-cli app promote "Customer lookup" --version 1.0.0
-# Alternatively, read the app name from its TypeScript declaration.
-fused-cli app promote -f .fused/unified_app/customer-app.tsx --version 1.0.0
+fused-cli grant init brief-caller \
+  --bucket default \
+  --allow customer-brief:summarize \
+  --json
+fused-cli grant plan brief-caller --json
+fused-cli grant apply brief-caller --json
 ```
 
-An explicit app name takes precedence over config selection and needs no local file. Without a name, the CLI reads `name` from the selected `config`. Config discovery must select exactly one Unified App; use `-f` to disambiguate. Always pass `--version`; the declared `version` does not select the traffic destination. Promotion leaves the TypeScript unchanged and does not rebuild the app.
+Or create it directly without a local file:
 
-Only a retained, runnable version can receive traffic. Promotion requires `app.unified_app.read` and `app.unified_app.manage`. It switches new executions while preserving historical results. The stable REST family URL and token follow each traffic switch without client changes; exact Unified App version IDs are rejected as runtime URLs. Historical reads use that family URL and their original read handle. Rerun/replay require the source version to remain current; the hosted MCP family URL follows the active version, and previous-version MCP sessions must reconnect. If another deployment changes traffic concurrently, inspect the current destination before retrying; do not blindly repeat a failed mutation. Add `--json` for a receipt containing `name`, `version`, `app_family_id`, and `active_app_id`.
+```sh
+fused-cli grant create brief-caller \
+  --bucket default \
+  --allow customer-brief:summarize \
+  --allow-developer-mint \
+  --json
+```
 
-## OAuth and user references
+If the Fused App sets `ownerTeam: "<team-slug>"`, an active member of that
+team must approve the Grant (`fused-cli grant approve brief-caller --app
+customer-brief`) before tokens can be minted. Mint short-lived local dev JWTs
+with `fused-cli grant mint brief-caller` (or pass `--static --name <label>` only
+when break-glass static tokens are explicitly enabled on the Grant).
 
-Connect a user to each provider service in the app's selected bucket before calling that service. Pass a stable user reference in the request input, then use `fused.forUserRef(input.userRef).serviceName.operationName(input)` in TypeScript. For a person with different references across services, use `fused.forServiceUserRefs({ crm: input.crmUserRef, billing: input.billingUserRef })`. The references route through existing bucket connections; the app does not receive provider tokens. Use `fused-bucket` for OAuth application credentials and connecting users, and `fused-config` for auth selection. A fixed reference can be held in app code or config when all executions intentionally use the same connected user.
+Generate typed local catalog declarations for `@fused/runtime` directly from the
+Grant with zero static tokens, and materialize the zero-dependency HTTP runtime
+package:
+
+```sh
+fused-cli grant sync brief-caller --language typescript --types-out ./fused/generated/index.d.ts
+fused-cli app runtime-client --out ./vendor
+```
+
+Use `@fused/runtime` with `auth: oidc({ grant: "brief-caller" })` in production
+and local dev. See the `fused-grant` skill for declarative `fused/grants/*.ts`,
+OIDC provider setup, owning-team approvals, and programmatic agent token
+narrowing.
+
+## Inspect and deactivate versions
+
+```sh
+fused-cli app list --json
+fused-cli app versions list customer-brief --json
+fused-cli app show customer-brief@1.0.0 --json
+fused-cli app deactivate customer-brief@1.0.0 --json
+```
+
+Exact version inspection and deactivation require `name@version` or an immutable
+version UUID; floating names are rejected locally.
 
 ## Permissions and team access
 
-Creating and applying an app requires `app.unified_app.create` or `app.unified_app.manage` as appropriate, plus `service.consume` for selected services and `bucket.use` for each selected bucket. Reading an app requires `app.unified_app.read`; token administration requires `app.unified_app.tokens.manage`. Check `fused-cli workspace team eligible-owners`, `workspace team build-access`, and `workspace team access app` when ownership or access is unclear. Follow `fused-cli`'s `reference/access-management.md` for the exact resource and missing permission reported by a denial. Never self-grant access.
-
-## Use from an SDK or MCP server
-
-Declare the hosted app by name and exact version in the consumer config. The map key is its callable alias:
-
-```yaml
-apiVersion: fused/v1
-kind: sdk
-name: customer-portal
-version: "1.0.0"
-language: typescript
-bucket: default
-unified_apps:
-  customer_lookup:
-    name: customer-app
-    version: "1.0.0"
-```
-
-Apply through the normal consumer workflow:
-
-```bash
-fused-cli app plan -f .fused/sdks/customer-portal.yaml --json
-fused-cli app apply -f .fused/sdks/customer-portal.yaml --json
-```
-
-For an existing SDK or MCP, keep its existing config and add `unified_apps`, then increment the consumer's `version`. For MCP, use `kind: mcp`, omit SDK-only `language`, provide the server's `description`, and use `fused-cli app plan` / `fused-cli app apply`. Physical `services` can remain alongside these references; they are optional for a consumer containing only hosted apps.
-
-Plan resolves each name and version to an immutable app ID and public schemas. The actor and owner need `app.unified_app.use` on the target, in addition to ordinary consumer permissions. Execution uses the consumer token; never copy the Unified App's token into the config. The hosted code uses its own configured credential buckets. Restricted consumer tokens must allow `unified_app:customer_lookup`.
-
-The generated TypeScript client exposes `sdk.unifiedApps.customer_lookup(input)`. Pass the Engine HTTP origin as `engineUrl` and the consumer execution token as `token` to `FusedSDK`. Python exposes `await sdk.unified_apps.customer_lookup(input)` and `sdk.unified_apps.customer_lookup_sync(input)` with `engine_url` and `token` in its config. Calls return the Unified App execution envelope, including `status` and `output`; check `status` before consuming output. These calls execute synchronously and do not retry automatically.
-
-MCP advertises the attachment through the existing `execute` tool with its authored input schema:
-
-```json
-{
-  "name": "execute",
-  "arguments": {
-    "operation": "unified_app:customer_lookup",
-    "input": { "name": "Jane" }
-  }
-}
-```
-
-For REST, POST the same `operation` and `input` to `/v1/apps/<consumer-version-id>/executions` using the consumer token. Execution records belong to the hosted Unified App and retain the consumer token ID for attribution. Reading historical results requires the Unified App's normal result-access authority; an attachment does not grant access to unrelated execution history.
-
-References do not follow traffic changes. The selected Unified App version must be receiving traffic during plan, apply, and execution. After promotion, publish a new consumer version selecting the new target, or promote the pinned target back. At most 16 attachments are allowed. Aliases use lowercase letters, digits, and underscores, start with a letter, and cannot be reserved language names or collide with another alias's `_sync` method. Unified Apps may declare the same `unified_apps` references.
-
-## Call another Unified App
-
-Add `unified_apps: { child: { name: Child, version: "1.0.0" } }` to a `kind: unified_app` config, then call `await fused.callApp("child", input)` from `@fused/unified-app` or `@fused/operations`. Check the returned `status` before reading `output`. Provider services are optional when the app has a hosted dependency.
-
-The same app-use permissions, exact-version checks and token alias grants apply. Each child uses its own bucket, schemas, data and execution record. Pass connected-user references explicitly in its input. Calls are synchronous, are not automatically retried, and replay uses recorded child responses without executing the child again.
-
-Recursive family calls are rejected. A root execution allows at most 32 nested calls and eight app levels including itself. Each waiting parent retains a worker slot; configure enough `engine.unified_apps.max_concurrency` for the chain. A child fails immediately when no slot is available. Parent cancellation and deadlines also bound child work.
-
-## Private execution diagnostics
-
-In the Unified App's **Requests** tab, open an execution and expand **Private diagnostics**. This shows the original app input, captured output, detailed exceptions, stack traces, and recorded provider-operation requests and responses, including failed provider bodies. New Engine-compiled versions include inline source maps for TypeScript line numbers; older bundles retain their available JavaScript frames. An output that fails validation is retained privately even though it is not returned as a successful public result.
-
-Access requires `app.unified_app.diagnostics.read`, granted through a custom role on the app family or workspace. Ordinary app read/manage access does not include this permission. The built-in Owner role retains all permissions. Opening Requests also requires the existing `app.unified_app.read` and workspace `audit.read` permissions. Engine checks ownership and the diagnostic grant on every management API read; execution tokens do not authorize this endpoint:
-
-```text
-GET /apps/{app_id}/executions/{execution_id}/diagnostics
-```
-
-Detailed exceptions and provider evidence are encrypted on the retained result and expire with it (currently 24 hours after completion). Diagnostics are never embedded in ordinary activity, public errors, logs, or trace attributes. App inputs and validated outputs use the existing result storage and limits. Captured strings are bounded to 64 KiB and the combined diagnostic record to 1 MiB; the UI labels truncated or incomplete evidence. Provider requests are the operation inputs supplied by the app, not credential-injected HTTP headers. Missing historical evidence is reported as unavailable and never reconstructed by executing the app again.
-
-Live and rerun executions publish one logical receipt through the existing execution-event worker, including failures before any provider call. Unified App analytics count those logical runs; service/provider usage continues to count physical calls.
-
-### User-visible execution traces
-
-The Requests inspector shows real worker phase timings (preparation, initialization, input validation, TypeScript execution, output validation). These measurements also emit OTEL spans through the Engine-owned provider and are stored on the canonical execution receipt, so the UI does not query an external trace backend or depend on sampling. Stages that did not run are omitted. Provider calls remain separately inspectable; awaited provider time is included in TypeScript duration. Ordinary app/activity permissions cover timing metadata, while raw bodies and stack traces require the private-diagnostics grant. This is automatic runtime instrumentation, not an authored custom-span API.
+Creating and applying a Fused App requires `app.unified_app.create` or
+`app.unified_app.manage` as appropriate, plus `service.consume` for referenced
+services. Reading an app requires `app.unified_app.read`. Check
+`fused-cli workspace team eligible-owners`, `workspace team build-access`, and
+`workspace team access app` when ownership or access is unclear. Follow
+`fused-cli`'s `reference/access-management.md` for the exact resource and
+missing permission reported by a denial. Never self-grant access.

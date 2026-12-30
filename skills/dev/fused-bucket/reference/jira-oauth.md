@@ -1,7 +1,7 @@
 # Bucket-scoped Jira OAuth
 
 Use one visible bucket consistently for Jira OAuth application credentials,
-user connections, and the immutable SDK. `bucket list`
+user connections, and Execution Grants. `bucket list`
 does not prove `bucket.use`; stop on denial and never create or select a
 fallback bucket. This example uses `default`:
 
@@ -18,7 +18,7 @@ Configure the Engine canonical public URL separately. Engine appends
 Fetch Jira's official OpenAPI document from
 `https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json`.
 Do not hand-author replacements for the Jira operations. The full document is
-currently too broad for a focused SDK import, so derive a reviewed slice that:
+currently too broad for a focused service import, so derive a reviewed slice that:
 
 - retains the exact official path items for `searchProjects`,
   `getCreateIssueMetaIssueTypes`, `getCreateIssueMetaIssueTypeId`, and
@@ -45,7 +45,7 @@ Declare `x-fused-token-request-media-type: application/json`,
 `auth.oauth2.token_request_media.v1`.
 
 Keep `offline_access` in the consent request. Engine uses that rotating Jira
-refresh grant in its managed startup/hourly refresh pool, and the normal SDK
+refresh grant in its managed startup/hourly refresh pool, and the normal runtime
 request path refreshes only as a missed-work fallback. Jira access-token expiry
 does not require another browser login while the refresh grant remains valid.
 When Atlassian rejects or expires the refresh grant, Engine marks the exact
@@ -81,33 +81,30 @@ profile ID, `provenance: provider`, no workspace override, and `is_public:
 false`; that last field is workspace publication state, not Registry
 visibility.
 
-## Select and execute
+## Authorize and execute
 
-The SDK config selects the official operation IDs and exact OAuth scheme:
+Create an Execution Grant (or declare `fused/grants/jira-notifications.ts`
+with OIDC workload trust rules; see the `fused-grant` skill) scoped to the
+`default` bucket and the exact Jira operations needed, then sync types directly
+from the Grant and mint a short-lived local dev JWT:
 
-```yaml
-apiVersion: fused/v1
-kind: sdk
-name: jira-notifications
-version: "1.0.0"
-language: typescript
-bucket: default
-services:
-  jira:
-    version: "<official-jira-version>"
-    operations: [searchProjects, getCreateIssueMetaIssueTypes, getCreateIssueMetaIssueTypeId, createIssue]
-    auth:
-      type: oauth
-      name: OAuth2
-      ref: "${bucket.auth.jira.OAuth2}"
-    connect:
-      scopes: ["read:jira-work", "write:jira-work", offline_access]
+```shell
+fused-cli grant create jira-notifications --bucket default \
+  --allow jira:searchProjects \
+  --allow jira:getCreateIssueMetaIssueTypes \
+  --allow jira:getCreateIssueMetaIssueTypeId \
+  --allow jira:createIssue \
+  --allow-developer-mint \
+  --json
+fused-cli grant sync jira-notifications --language typescript
+fused-cli grant mint jira-notifications
 ```
 
 After consent, select only an opaque Engine resource UUID. Discover visible
 projects, then issue types for the selected project, then required field
 metadata; do not fan out across projects. Pass the chosen project key and issue
-type ID as runtime input and route Jira with the exact selector:
+type ID as runtime input to `@fused/runtime` (`createFused({ engineUrl, auth: oidc({ grant: "jira-notifications" }) })`)
+and route Jira with the exact selector:
 
 ```typescript
 selectors: {
@@ -120,9 +117,10 @@ selectors: {
 }
 ```
 
-An authorization-only diagnostic may plan the full SDK and use a throwaway
-generated client solely for `auth.startConnectSession`. Prove zero app
-execution receipts, then remove the private URL, Engine connection, static
-credentials, and SDK token. This local cleanup does not revoke the external
-Atlassian grant; successful mutation tests also leave their Jira issue and
-email at the explicitly approved destinations.
+For an authorization-only diagnostic, start consent via `fused-cli service
+connect jira` or the built-in Fused Auth client (`fused-cli app auth-client`).
+Verify zero unintended executions, then revoke the Execution Grant
+(`fused-cli grant revoke jira-notifications`) and remove any test connection or
+credentials. Local cleanup does not revoke the external Atlassian grant;
+successful mutation tests also leave their Jira issue at the explicitly approved
+destination.

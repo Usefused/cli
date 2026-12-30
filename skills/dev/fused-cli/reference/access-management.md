@@ -14,7 +14,7 @@ Engine reports that state changed.
 - [Manage people and membership](#manage-people-and-membership)
 - [Manage team access](#manage-team-access)
 - [Share a resource across the workspace](#share-a-resource-across-the-workspace)
-- [Choose an owner for SDKs, MCP servers, and webhooks](#choose-an-owner-for-sdks-mcp-servers-and-webhooks)
+- [Choose an owner for services, Fused Apps, and Execution Grants](#choose-an-owner-for-services-fused-apps-and-execution-grants)
 - [When permission is denied](#when-permission-is-denied)
 
 ## Permission model
@@ -36,8 +36,8 @@ Resource roles add narrower access:
 - Bucket `use` includes `bucket.read` and `bucket.use`; `manage` also includes
   `bucket.manage`, `bucket.values.read`, `credentials.metadata.read`,
   `credentials.manage`, `connection.read`, and `connection.manage`.
-- SDK/MCP roles are cumulative: `read`, `use`, then `manage`; `manage` also
-  includes `app.<type>.tokens.manage`.
+- Fused App roles are cumulative: `read`, `use`, then `manage` (scoped
+  under `app.unified_app.*`).
 
 Workspace service lists and searches are access-filtered. If a service is
 absent, do not claim it is disabled until an authorised caller confirms that;
@@ -56,12 +56,12 @@ most 20 ranked matches and has no next-page flag.
 | Workspace service list/search | `service.read` for each returned service |
 | Workspace service plan | `workspace.read` and `service.manage` for every changed service; `bucket.manage` for bucket changes |
 | Workspace service apply | `workspace.update` plus the plan's `service.manage`/`bucket.manage` requirements; credential material can also require `credentials.manage` |
-| New SDK/MCP/webhook plan | `app.<type>.create`, `service.read`, and `bucket.read` for selected dependencies |
-| Existing SDK/MCP/webhook plan | `app.<type>.manage`, `service.read`, and `bucket.read` |
-| SDK/MCP/webhook apply | `app.<type>.create` for new or `app.<type>.manage` for existing resources, plus `service.consume` and `bucket.use` for selected/referenced dependencies |
-| SDK download / MCP list | `app.<type>.read` |
-| SDK/MCP execution-token management | `app.<type>.tokens.manage` |
-| MCP remove | `app.<type>.manage` |
+| New Fused App plan | `app.unified_app.create` and `service.read` for referenced services |
+| Existing Fused App plan | `app.unified_app.manage` and `service.read` for referenced services |
+| Fused App apply | `app.unified_app.create` for new or `app.unified_app.manage` for existing apps, plus `service.consume` for referenced services |
+| Fused App inspection (`app list`/`show`/`versions`) | `app.unified_app.read` |
+| Execution Grant & static token management (`grant create`/`plan`/`apply`/`mint`/`tokens`/`revoke`) | `token.manage` plus `bucket.use` for bound outbound buckets (and `bucket.webhooks.subscribe` for webhook buckets/events); `token.read` to list/get/export; approving team membership for `grant approve`/`reject`/`revoke-approval`; `access.manage` (`access.read` to inspect) for `grant provider` |
+| Fused App deactivate | `app.unified_app.manage` |
 | Bucket queries | `bucket.read`; values need `bucket.values.read`; secret metadata needs `credentials.metadata.read`; connections need `connection.read` |
 | Bucket/value/secret mutations | Workspace `bucket.manage` to create; `bucket.manage` for values; `credentials.manage` for secrets |
 | Connect app registration | `credentials.manage` and `service.consume` |
@@ -69,6 +69,7 @@ most 20 ranked matches and has no next-page flag.
 | Registry connection-profile publication | `service.manage` and `credentials.manage` |
 | Workspace connection-profile set/reset | `service.manage` |
 | Notifications | `workspace.read` to read; `notification.update` to acknowledge or dismiss |
+| Per-operation team grants (`workspace team access operation ...`) | `access.read` to list or preview impact; `access.manage` to grant or revoke (team grants also require SSO entitlement) |
 | Access inspection/mutation | `access.read` to inspect; `access.manage` to change; assigning Owner also requires `account.manage` |
 
 Treat plan output as authoritative when it names a more specific resource. A
@@ -135,13 +136,25 @@ fused-cli workspace team access bucket grant platform <bucket> manage
 fused-cli workspace team access bucket revoke platform <bucket> manage
 fused-cli workspace team access app grant platform <app-id> use
 fused-cli workspace team access app revoke platform <app-id> use
+
+# Narrow per-operation grants (one stable operation key instead of service-wide use):
+fused-cli workspace team access operation grant platform billing rest:POST:/v1/charges [--service-version-id <uuid>]
+fused-cli workspace team access operation list [--team platform] [--subject <subject-id>] [--service billing] [--operation-key <key>] [--include-revoked]
+fused-cli workspace team access operation impact <grant-id>
+fused-cli workspace team access operation revoke <grant-id>
 ```
+
+Use `workspace team access operation impact <grant-id>` before revoking an
+operation grant to preview which Execution Grants and deployed Fused App
+versions and entries rely on it. Revoking blocks future plan/apply runs; revoke
+affected Execution Grants or static tokens, or deactivate affected Fused App
+versions, for immediate traffic cutoff.
 
 Use only the canonical values exposed by command help:
 
 - Workspace: `owner`, `admin`, `builder`, `viewer`
 - Service/bucket: `use`, `manage`
-- SDK or MCP server permission scope: `read`, `use`, `manage`
+- Fused App permission scope: `read`, `use`, `manage`
 - Membership: `member`, `manager`
 
 Reading teams, users, and bindings requires `access.read`. Creating or changing
@@ -151,20 +164,18 @@ teams, users, memberships, credentials, roles, and grants requires
 as remediation here. Run them only when the user explicitly asks and the
 current identity is authorised.
 
-Before archiving a team, remove or transfer its bindings and owned SDKs, MCP
-servers, and webhook registrations.
+Before archiving a team, remove or transfer its bindings and owned services,
+Fused Apps, and Execution Grants.
 
 ## Share a resource across the workspace
 
-Use this only for a bucket, SDK, or MCP server intended for everyone in the
-local workspace. All app types share the `app` lifecycle commands. There is no
-team ID and no selectable access level: workspace access always means bounded
-`use`, while the owning person or team keeps management of configuration,
-secrets, and tokens.
+Use this only for a bucket or Fused App intended for everyone in the
+local workspace. There is no team ID and no selectable access level: workspace
+access always means bounded `use`, while the owning person or team keeps
+management of configuration, secrets, and Execution Grants.
 
 Generic `workspace team access app` / `workspace access app` mutations require the `APP_ID`
-shown by the corresponding list command. This avoids ambiguity when an SDK and
-MCP server share a name.
+shown by `fused-cli app list`.
 
 ```shell
 fused-cli workspace access list [--resource bucket|app]
@@ -174,34 +185,39 @@ fused-cli workspace access app grant <app-id>
 fused-cli workspace access app revoke <app-id>
 ```
 
-A workspace-shared bucket is eligible when any team builds an SDK or deploys an MCP server, so a
-platform team can maintain one company credential container without granting
-every application team `bucket.manage`. A workspace-shared SDK/MCP scope is
-visible and usable workspace-wide, but runtime calls still authenticate with
-the SDK or MCP server's own token; sharing does not print, mint, or distribute
-that token. These generic access commands require the stable SDK or MCP ID,
-which also avoids ambiguity when an SDK and MCP server share a display name.
+A workspace-shared bucket is eligible when any team creates an Execution Grant
+or runs a Fused App against that bucket, so a platform team can maintain
+one company credential container without granting every application team
+`bucket.manage`. A workspace-shared Fused App scope is visible and usable
+workspace-wide, but runtime calls still authenticate with an Execution Grant's
+minted JWT or static token; sharing does not mint or distribute runtime tokens.
 
 Use `workspace team access ...` instead when only selected teams need the resource or
 when a team needs management rights.
 
-## Choose an owner for SDKs, MCP servers, and webhooks
+## Choose an owner for services, Fused Apps, and Execution Grants
 
-SDKs, MCP servers, and webhook registrations belong to the authenticated person
-by default. Choose a team when that team should own and manage the resource;
+Workspace services (`fused/services/*.ts`), Fused Apps (`fused/apps/*.ts`),
+and Execution Grants (`fused/grants/*.ts`) belong to the authenticated person by
+default. Declare team ownership directly in source using `ownerTeam: "<team-slug>"`
+when a team should own, manage, and approve Grants targeting the resource;
 workspace-wide use is a separate binding and never changes the owner:
 
 ```shell
 fused-cli workspace team eligible-owners
 fused-cli workspace team build-access platform --resource service
-fused-cli app plan --owner-team <team-slug>
-fused-cli app plan --owner-team <team-slug>
-fused-cli webhook plan --owner-team <team-slug>
+
+# Scaffold a team-owned service module:
+fused-cli service init acme-billing --openapi fused/specs/acme-billing.yaml --owner-team platform
+
+# Or declare ownerTeam directly in source:
+# - fused/services/<name>.ts: export default service("...", { version: "1.0.0", ownerTeam: "platform" }, ...)
+# - fused/apps/<name>.ts:     export default app("...", { version: "1.0.0", ownerTeam: "platform" }, ...)
+# - fused/grants/<name>.ts:   export default grant("...", { ownerTeam: "platform", ... })
+# (Imperative `fused-cli grant create` also accepts `--owner-team <team-slug>`.)
 ```
 
-Use the kind-specific `plan --owner-team <team-slug>` only when every newly
-created resource in that run should have the same team owner. Omit it for
-personal ownership. Plan output lists required
+Omit `ownerTeam` for personal ownership. Plan output lists required
 permissions in human-readable output and as `required_permissions` with
 `--json`; inspect those requirements before apply rather than discovering an
 authorization failure during mutation.
@@ -244,4 +260,4 @@ with guessed authority. Access changes are a separate user-authorised action;
 if no resource-scoped grant exists (for example `workspace.update` or
 `notification.update`), say that a suitable workspace role is required.
 
-App permission identifiers include an explicit type: replace `<type>` with `sdk`, `mcp`, `api`, or `webhook`. REST APIs use `api` even though their configuration uses `kind: sdk` with `generate: false`. Webhook permissions support `create`, `read`, and `manage`; execution-token permissions apply to SDK, MCP, and API apps. OAuth clients must request each concrete scope explicitly; there is no broad app scope.
+App permission identifiers scope Fused Apps under `app.unified_app.*` (`create`, `read`, `manage`). OAuth clients must request each concrete scope explicitly; there is no broad wildcard app scope.

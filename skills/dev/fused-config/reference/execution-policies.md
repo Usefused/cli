@@ -1,79 +1,113 @@
 # Execution policy
 
-`execution_policy`, nested under a service (as the default for
-every version) or under one of its own `versions[]` entries (an override for
-just that version). Controls rate limiting, retries, pagination, and
-outbound webhook verification -- and, as of the local-override work, always
-has a real local effect in this workspace the moment it's applied, whether
-or not `public` is set:
+`executionPolicy` inside `export default service("<slug>", { ... })` in
+`fused/services/<slug>.ts`—either at the service level (as the default for
+every version) or under one of its `versions` object entries (an override for
+just that version)—controls rate limiting, retries, timeouts, pagination, base
+URL overrides, server variables, and outbound webhook verification. Both
+camelCase primary keys (`executionPolicy`, `rateLimit`, `timeoutMs`, `baseUrl`,
+`serverVariables`, `eventExtractionPath`, `incomingWebhookConfig`) and
+snake_case wire keys are accepted (never mix both spellings on the same object).
+As of the local-override work, `executionPolicy` always has a real local effect
+in this workspace the moment it is applied, whether or not `public` is set:
 
-```yaml
-execution_policy:
-  public: false
-  rate_limit:
-    version: 3
-    policies:
-      - name: minute_requests
-        mode: enforce               # enforce | observe
-        unit: requests              # requests | points | complexity | quota_units
-        identity:
-          inputs: [{kind: connection}]
-        cost:
-          default: 1
-          rules: []
-        algorithm: fixed_window
-        fixed_window:
-          limit: 300
-          duration_ms: 60000
-        response_signals:
-          remaining: {source: header, name: X-RateLimit-Remaining}
-          reset: {signal: {source: header, name: X-RateLimit-Reset}, format: unix_seconds}
-    cooldown:
-      statuses: [{min: 429, max: 429}]
-      headers: [{name: Retry-After, formats: [delta_seconds, http_date], max_delay_ms: 60000}]
-  retry:
-    version: 3
-    rules:
-      - predicates:
-          methods: [POST]
-          operation_kinds: [write]
-          statuses: [{min: 429, max: 429}, {min: 500, max: 599}]
-          body_replayability: replayable
-          idempotency_key: {requirement: required, header: Idempotency-Key}
-          required_provider_headers: []
-        action:
-          max_attempts: 3
-          max_elapsed_ms: 30000
-          backoff: {strategy: exponential, base_delay_ms: 250, max_delay_ms: 5000, jitter_ms: 100}
-          retry_after_headers: [{name: Retry-After, formats: [delta_seconds, http_date], max_delay_ms: 10000}]
-  pagination:
-    version: 3
-    request:
-      - {state: cursor, target: {location: query, name: cursor}, value_type: string, apply: subsequent}
-    response:
-      items: {path: "$.items"}
-      values:
-        - {name: next_cursor, source: {location: body, path: "$.metadata.next_cursor", value_type: string}}
-    continuation:
-      - {kind: token, state: cursor, response_value: next_cursor}
-    termination:
-      stop_on_empty_items: true
-      stop_on_missing_values: [next_cursor]
-      repeated_value: error
-    limits:
-      max_pages: 100
-      max_items: 10000
-      max_bytes: 16777216
-      max_duration_ms: 120000
-  base_url: "https://api.example.com/current"
-  server_variables:
-    tenant: acme
-    region: eu1
-  event_extraction_path: "body.eventType"
-  incoming_webhook_config:
-    auth_type: "hmac_sha256"
-    signature_header: "X-Signature"
-    verification_headers: ["X-Timestamp"]
+```ts
+import { service } from "@fused/services";
+
+export default service("example-api", {
+  executionPolicy: {
+    public: false,
+    timeoutMs: 30000,
+    rateLimit: {
+      version: 3,
+      policies: [
+        {
+          name: "minute_requests",
+          mode: "enforce", // "enforce" | "observe"
+          unit: "requests", // "requests" | "points" | "complexity" | "quota_units"
+          identity: {
+            inputs: [{ kind: "connection" }],
+          },
+          cost: {
+            default: 1,
+            rules: [],
+          },
+          algorithm: "fixed_window",
+          fixed_window: {
+            limit: 300,
+            duration_ms: 60000,
+          },
+          response_signals: {
+            remaining: { source: "header", name: "X-RateLimit-Remaining" },
+            reset: { signal: { source: "header", name: "X-RateLimit-Reset" }, format: "unix_seconds" },
+          },
+        },
+      ],
+      cooldown: {
+        statuses: [{ min: 429, max: 429 }],
+        headers: [{ name: "Retry-After", formats: ["delta_seconds", "http_date"], max_delay_ms: 60000 }],
+      },
+    },
+    retry: {
+      version: 3,
+      rules: [
+        {
+          predicates: {
+            methods: ["POST"],
+            operation_kinds: ["write"],
+            statuses: [{ min: 429, max: 429 }, { min: 500, max: 599 }],
+            body_replayability: "replayable",
+            idempotency_key: { requirement: "required", header: "Idempotency-Key" },
+            required_provider_headers: [],
+          },
+          action: {
+            max_attempts: 3,
+            max_elapsed_ms: 30000,
+            backoff: { strategy: "exponential", base_delay_ms: 250, max_delay_ms: 5000, jitter_ms: 100 },
+            retry_after_headers: [{ name: "Retry-After", formats: ["delta_seconds", "http_date"], max_delay_ms: 10000 }],
+          },
+        },
+      ],
+    },
+    pagination: {
+      version: 3,
+      request: [
+        { state: "cursor", target: { location: "query", name: "cursor" }, value_type: "string", apply: "subsequent" },
+      ],
+      response: {
+        items: { path: "$.items" },
+        values: [
+          { name: "next_cursor", source: { location: "body", path: "$.metadata.next_cursor", value_type: "string" } },
+        ],
+      },
+      continuation: [
+        { kind: "token", state: "cursor", response_value: "next_cursor" },
+      ],
+      termination: {
+        stop_on_empty_items: true,
+        stop_on_missing_values: ["next_cursor"],
+        repeated_value: "error",
+      },
+      limits: {
+        max_pages: 100,
+        max_items: 10000,
+        max_bytes: 16777216,
+        max_duration_ms: 120000,
+      },
+    },
+    baseUrl: "https://api.example.com/current",
+    serverVariables: {
+      tenant: "acme",
+      region: "eu1",
+    },
+    eventExtractionPath: "body.eventType",
+    incomingWebhookConfig: {
+      authType: "hmac_sha256",
+      signatureHeader: "X-Signature",
+      verificationHeaders: ["X-Timestamp"],
+    },
+  },
+});
 ```
 
 Quota and concurrency v3 is an ordered set of simultaneous dimensions. Every
@@ -95,8 +129,8 @@ malformed exact policy. Vendor and fuzzy extensions remain inert evidence
 until curation translates them into an exact Fused contract.
 
 The CLI strictly preserves this shape but does not interpret it. Engine is the
-sole enforcement, coordination, and provider-retry authority. Generated
-TypeScript and Python SDKs contain no local window, bucket, semaphore, retry
+sole enforcement, coordination, and provider-retry authority. `@fused/runtime`
+and other runtime clients contain no local window, bucket, semaphore, retry
 loop, jitter, sleep, or acquire step.
 
 Pagination v3 is an ordered request/response/continuation contract. Request
@@ -112,10 +146,10 @@ policy because a provider response must not redirect Engine toward an
 unreviewed credential-bearing origin. All live config and import ingress accepts
 only the canonical v3 policy shape; older strategy objects are rejected.
 
-Do not repeat pagination in SDK or MCP config. Engine resolves endpoint policy
-first, then the effective version/service fallback. Generated clients submit
+Do not repeat pagination in Fused App or Execution Grant config. Engine resolves endpoint policy
+first, then the effective version/service fallback. `@fused/runtime` callers submit
 one logical Engine call and receive one aggregate JSON document after every
-successful page completes. A generated SDK caller may set only a maximum-page
+successful page completes. A runtime caller may set only a maximum-page
 invocation bound; Engine rejects invalid bounds and never accepts caller-owned
 continuation strategy, tokens, paths, templates, or next URLs.
 
@@ -123,38 +157,37 @@ continuation strategy, tokens, paths, templates, or next URLs.
 same canonical v3 shape. Setting both is rejected so one policy cannot mask a
 different policy during apply.
 
-`base_url` overrides a wrong or missing spec-derived base URL for this
-service (or, on one `versions[]` entry's own `execution_policy`, just that
+`baseUrl` (`base_url`) overrides a wrong or missing spec-derived base URL for this
+service (or, on one `versions` entry's own `executionPolicy`, just that
 version) -- it *is*
-workspace-settable via `execution_policy`, both locally and, with
+workspace-settable via `executionPolicy`, both locally and, with
 `public: true`, as a value every other consumer of the service inherits
 too. This is a plain string, not published/local in some restricted sense:
 the same two-tier behavior (local effect always, publish only with
 `public: true` and only for the owning account) applies to it exactly like
-`rate_limit`/`retry`/`pagination` below. It's a separate value from
+`rateLimit`/`retry`/`pagination` below. It's a separate value from
 whatever the original OpenAPI/Postman/AsyncAPI spec declared as the
 server URL -- that spec-derived value stays intact and inspectable on its
 own; this is purely the override layered on top when the spec was wrong or
-silent. There's no equivalent field for `default_headers` -- it has no
-owner-editable path in workspace.yaml at all today, under `execution_policy`
-or anywhere else; it's still Registry/import-derived only (see
+silent. There is no `default_headers` override inside `executionPolicy` --
+static default headers belong on spec-backed service imports via top-level
+`headers` in `export default service("<slug>", { from: ..., headers: ... })`,
+while existing Registry services keep their imported header contract (see
 `fused-workspace`).
 
-`server_variables` binds imported OpenAPI server-template variables for this
+`serverVariables` (`server_variables`) binds imported OpenAPI server-template variables for this
 workspace. Keys must name variables declared on the effective operation server
 (operation, then path, then document root); values use URL-unreserved characters
 only. Engine owns enum, host, and final URL validation because those checks need
 the selected operation's contract. These bindings are deliberately independent
 of provider authentication and remain local even when `public: true`: CLI never
-publishes tenant routing values to Registry, and `workspace sync` preserves the
+publishes tenant routing values to Registry, and `fused-cli service sync` preserves the
 local map. A forced `${resource.base_url}` connection binding remains the more
 specific routing decision.
 
 `event_extraction_path` and `incoming_webhook_config` describe *this
 service's own* outbound webhook signing/verification recipe (how the
-provider signs events it sends) -- not this workspace's own webhook
-*registrations*, which are their own `kind: webhook` config files (see
-`fused-webhook`) and are never published. `incoming_webhook_config` never
+provider signs events it sends). `incoming_webhook_config` never
 carries a secret, only the verification mechanism (`auth_type`,
 `auth_location`, `auth_key_name`, `signature_header`,
 `verification_headers`).
@@ -174,7 +207,7 @@ Every field above takes effect **locally, in this workspace, immediately on
 apply** -- regardless of `public`, and regardless of whether this workspace
 owns the service. This mirrors how a workspace connection profile override
 works: declare it, it's enforced for this workspace's own dispatch and proxy
-traffic (SDK calls and the HTTP execution path both read it), and -- for
+traffic (`POST /v1/execute`, `/mcp`, and Fused App host calls all read it), and -- for
 `event_extraction_path`/`incoming_webhook_config` specifically -- real
 inbound webhook verification at this workspace's own registered slugs too.
 `rate_limit`/`retry`/`pagination`/`base_url`/`server_variables` are resolved per request at
@@ -191,7 +224,7 @@ a way to override a live connection's routing.
 `public: true` is a *separate*, additional action: it also publishes
 `rate_limit`/`retry`/`pagination`/`base_url`/`event_extraction_path`/
 `incoming_webhook_config` to the Registry via `UpdateServiceConfig`, so every
-other SDK/MCP consumer of the service inherits these same provider-declared
+other workspace consuming the service inherits these same provider-declared
 values -- not just this workspace. **Only the owning account can set
 `public: true`; the Engine rejects it from a non-owner at apply.** This is a
 distinct concept from a *service's* own top-level `public` (Registry
@@ -222,15 +255,23 @@ publish). `reset` has no documented restriction against combining it with
 other fields in the same block, but there's no reason to -- pair it with
 nothing else.
 
-A `versions[]` entry's own `execution_policy` lets that specific version
+A `versions` entry's own `executionPolicy` lets that specific version
 override the service-level policy, resolved independently at both the
 local-effect and publish layers. A version-tier local override wins over the
 service-default local override for that version; the publish side follows the
 same precedence as a separate mechanism:
 
-```yaml
-versions:
-  - version: "2026-08-01"
-    execution_policy:
-      rate_limit: {...}
+```ts
+import { service } from "@fused/services";
+
+export default service("example-api", {
+  versions: [
+    {
+      version: "2026-08-01",
+      executionPolicy: {
+        rateLimit: { /* ... */ },
+      },
+    },
+  ],
+});
 ```

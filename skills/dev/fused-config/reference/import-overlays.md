@@ -14,7 +14,7 @@ schema_version: 1
 declared_version: v1       # optional
 base_url: https://api.example.com
 servers: []                # optional canonical Fused Server objects
-auth_configs:              # optional named, credential-free scheme corrections
+auth_configs:              # optional named, non-secret scheme corrections
   - name: basicAuth
     basic_password_mode: empty
   - name: browserOAuth
@@ -58,7 +58,7 @@ pagination:                # optional service default
   continuation: [{kind: token, state: cursor, response_value: next_cursor}]
   termination: {stop_on_missing_values: [next_cursor], repeated_value: error}
   limits: {max_pages: 100, max_items: 10000, max_bytes: 16777216, max_duration_ms: 120000}
-connect: {}                # optional credential-free connection profile
+connect: {}                # optional non-secret connection profile
 operations:
   - operation_id: listWidgets
     # Or use the complete method + path pair. If both forms are supplied,
@@ -77,16 +77,23 @@ operations:
       limits: {max_pages: 100, max_items: 10000, max_bytes: 16777216, max_duration_ms: 120000}
 ```
 
-Run `fused-cli import plan <spec> --overlay <local-file> ...`. The CLI sends
-the file bytes without interpreting them. Registry validates and canonicalizes
+For docs-based discovery, pass `--overlay <local-json-file>` to `fused-cli service import discover`. For static specifications, declare `auth`, `security`, and `headers` directly inside `fused/services/<slug>.ts` and run `fused-cli service plan` / `fused-cli service apply`. The CLI sends
+the overlay bytes without interpreting them. Registry validates and canonicalizes
 the overlay, pins the detected source format and adapter version, and returns
 an opaque `review_hash`. Apply uses only the receipt's `plan_id` and
-`review_hash`; it does not reread the spec or overlay. Source and overlay
+`review_hash`; it does not reread the source or overlay. Source and overlay
 hashes are audit information, never substitutes for the combined review hash.
 
 Never place tokens, passwords, signing secrets, default authorization headers,
 or literal connection binding values in an overlay. Put credential material in
 a bucket secret and keep overlays limited to contract metadata.
+
+TypeScript service modules (`fused/services/*.ts`) can declare static `auth`
+overlays using compile-time `auth.*` builders imported from `@fused/services`
+(`auth.bearer`, `auth.basic`, `auth.apiKey`, `auth.oauth2`, `auth.oidc`,
+`auth.mtls` — single call or array) or plain-object syntax (`{ oidc: { ... } }`);
+`fused-cli` statically lowers both without executing JavaScript into the same
+canonical ImportOverlay v2 `auth_configs` and `security_requirements` JSON.
 
 Phase 7 execution metadata remains provider-neutral: inbound signature recipes
 contain ordered components and bucket `secret_ref` references, upload workflows

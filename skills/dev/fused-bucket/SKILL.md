@@ -5,10 +5,11 @@ description: "Manage Fused bucket credentials and user connections with fused-cl
 
 # Buckets, secrets, and connections
 
-A bucket is the credential container a service, SDK, or MCP app
-points at. It owns runtime credential material keyed by service --
-services declare what's *enabled*, buckets declare what credentials a
-selected app/runtime *uses*.
+A bucket is the concrete environment/tenant credential container an Execution
+Grant points at. It owns runtime credential material keyed by service, static
+values, end-user OAuth/OIDC connections, and bucket-owned inbound webhook
+registrations -- services declare what's *enabled*, buckets declare what
+credentials and webhook ingress a selected Execution Grant *uses*.
 
 A workspace can have more than one bucket for the same service when an explicit
 environment, tenant, or enterprise isolation boundary requires separate
@@ -23,7 +24,7 @@ Choose a bucket before writing configuration or credentials:
    `bucket.read`; a listed bucket is not necessarily usable.
 2. Choose visible `default` as the candidate when it fits the requested work,
    or choose another visible candidate when it fits better. Use `bucket show`
-   or `bucket services` when the name alone is insufficient.
+   or `bucket show <bucket> --services` when the name alone is insufficient.
 3. Run the intended plan, apply, or connect action with that exact candidate.
    A successful `bucket.use` check permits selection. On denial, stop and report
    the candidate and missing permission; never create a fallback bucket.
@@ -36,77 +37,46 @@ Never create a bucket merely because a guide or copied example names one.
 
 Ownership and access are separate. A team can manage a bucket while a platform
 administrator grants everyone bounded use with `fused-cli workspace access
-bucket grant <bucket-name>`. That workspace share lets any eligible owning team
-select the bucket for an SDK or MCP server, but does not let workspace members
+bucket grant <bucket-name>`. That workspace share lets any eligible team
+bind the bucket in an Execution Grant, but does not let workspace members
 read values, change secrets, or manage connections. Use `workspace access
 bucket revoke <bucket-name>` to remove only that global use binding.
 
-A bucket is selected by `bucket:` in each `kind: sdk` or `kind: mcp` file; it
-is not configured inside `workspace.yaml`. A service's OAuth/OIDC application
-credential pair is likewise never a workspace field. Use `fused-cli connect
-<slug> --bucket <bucket> --type oauth|oidc` directly, or let a terminal SDK
-plan invoke that same atomic secure write from the successful plan's exact
-YAML-selected `credential_readiness`. `--json`, `--no-input`, and CI planning
-remain read-only and still receive the valid plan.
+A bucket is bound on an Execution Grant (`fused-cli grant create --bucket <bucket>`
+or `fused/grants/*.ts`, with optional `--service-bucket` and `--webhook-bucket`
+per-service overrides; see the `fused-grant` skill); it is not configured inside
+`fused/services/*.ts` or inside Fused Apps. Inbound webhook
+registrations are also bucket-owned (`bucket.webhooks.subscribe` authorizes a
+Grant to subscribe to a bucket's webhook events). A service's OAuth/OIDC
+application credential pair is likewise never a workspace field. Use
+`fused-cli connect <slug> --bucket <bucket> --type oauth|oidc` directly to store
+provider credentials.
 
 Every command list below may be behind the CLI's actual flags/subcommands --
-run `fused-cli <command> --help` (e.g. `fused-cli bucket --help`, `fused-cli bucket credential --help`, `fused-cli workspace connection resources --help`) to confirm before
+run `fused-cli <command> --help` (e.g. `fused-cli bucket --help`, `fused-cli bucket show --help`, `fused-cli workspace connection resources --help`) to confirm before
 relying on one (see `fused-cli` skill).
 
 ## `${bucket...}` reference syntax across contexts
 
-The same `${bucket...}` tag shape is used in three places with different
-rules -- easy to conflate since they look alike:
+The same `${bucket...}` / `${resource...}` tag shapes are used in distinct
+contexts with strict rules:
 
-| Context | Form | Bucket name | Can merge with surrounding text? |
+| Context | Form | Scope | Can merge with surrounding text? |
 |---|---|---|---|
-| Ordinary SDK/MCP `injections[].value` (`fused-sdk`/`fused-mcp`) | `${bucket.env\|values\|secrets.<key>}` | Always that SDK or MCP server's own `bucket:` -- cannot name another | Yes (e.g. `"Bearer ${bucket.secrets.KEY}"`) |
-| SDK/MCP service `auth.ref` | `${bucket.auth.<service>.<authName>}` | Always that app's selected `bucket:` | No -- must be the entire `ref` value |
-| SDK/MCP service `auth.ref`, Fused Managed App | `${fused.bucket.auth.<service>.<authName>}` | N/A -- resolves against Fused's managed-auth broker, not any bucket | No -- must be the entire `ref` value |
-| `kind: webhook` `services.<slug>.secret` (`fused-webhook`) | `${bucket.<name>.env\|secret.<key>}` or `${bucket.env\|secret.<key>}` (default bucket) | Explicit (or defaults to `default`) -- webhook verification has no app/dispatch context to fall back on | No -- must be the entire field value |
-| Connection profile `${resource.*}` (`fused-config`) | `${resource.provider_resource_id\|base_url\|metadata.<key>}` | N/A -- not a bucket reference at all, resolves against the selected connection's resource | No -- must be the entire field value |
+| Reusable OAuth/OIDC application pair (`--auth-ref`) | `${bucket.auth.<service>.<authName>}` | Selected `--bucket` | No -- must be the entire `auth-ref` value |
+| Fused Managed App (`--auth-ref`) | `${fused.bucket.auth.<service>.<authName>}` | Resolves against Fused's managed-auth broker, not any bucket | No -- must be the entire `auth-ref` value |
+| Connection profile `${resource.*}` (`fused-config`) | `${resource.provider_resource_id\|base_url\|metadata.<key>}` | Resolves against the selected connection's resource | No -- must be the entire field value |
 
-A service in an SDK or MCP config can reuse one complete application pair
-without copying its fields:
-
-```yaml
-kind: sdk
-bucket: default
-services:
-  google-calendar:
-    auth:
-      type: oauth
-      name: calendarOAuth
-      ref: "${bucket.auth.gmail.gmailOAuth}"
-    connect:
-      scopes: ["https://www.googleapis.com/auth/calendar.readonly"]
-```
-
-The target `type` and `name` select the exact destination scheme;
-`gmail.gmailOAuth` selects the exact source service and scheme in that app's
-bucket. Both source segments are non-empty and dot-free. Source and destination
-names need not match, but Engine requires compatible OAuth/OIDC credential
-families. References are one level only: the source must contain credential
-material rather than another reference. The source service does not need to be
-selected by the app, but it must be enabled in the workspace with that named
-pair stored in the app's bucket. Engine resolves it from the bucket, so rotating
-the source pair changes every consumer on its next request without another app
-apply.
-References reuse only the source application's client pair; each target keeps
-its own scopes and connected-user grants.
-
-Engine validates the exact source and destination auth metadata, compatible
-OAuth/OIDC types, complete pair, and non-chaining invariant during app planning and at
-runtime. Removing or changing `auth.ref` changes immutable app-version content;
-it never deletes independently stored source credentials.
+A standalone consent command can reuse one complete application pair without
+copying its fields by passing `--auth-ref '${bucket.auth.<source-service>.<source-auth-name>}'`.
+Both source segments are non-empty and dot-free. Source and destination names
+need not match, but Engine requires compatible OAuth/OIDC credential families.
+References are one level only: the source must contain credential material
+rather than another reference. Rotating the source pair updates every consumer
+on its next request.
 
 The Engine alone derives OAuth/OIDC redirect URIs from its canonical public
-URL. Credential input and SDK/MCP auth references never contain one.
-
-Using the wrong form in the wrong place is rejected with an explicit error
-naming the unsupported reference -- e.g. a webhook-style named-bucket
-reference (`${bucket.<name>.secrets.<key>}`) inside an SDK/MCP injection
-value at dispatch time.
+URL. Credential input and auth references never contain one.
 
 ## Managed service or your own provider app
 
@@ -117,27 +87,20 @@ a replacement for service activation, bucket permissions, consent, or other
 required credential schemes. Preserve an explicit choice to use their own app.
 
 A managed service selects a **Fused Managed App** through the reserved reference
-`${fused.bucket.auth.<service>.<authName>}`. For an available Slack offering whose
-scheme is named `oauth2`, the app fragment is:
+`${fused.bucket.auth.<service>.<authName>}`:
 
-```yaml
-services:
-  slack:
-    auth:
-      type: oauth
-      name: oauth2
-      ref: "${fused.bucket.auth.slack.oauth2}"
+```shell
+fused-cli service connect slack --bucket default --user-ref user_123 \
+  --type oauth --auth-name oauth2 \
+  --auth-ref '${fused.bucket.auth.slack.oauth2}'
 ```
 
-This is explicit-only: it activates *only* when `auth.ref` names this exact
+This is explicit-only: it activates *only* when `--auth-ref` names this exact
 form. A missing local credential never falls back to it, and a normal
-`${bucket.auth...}` reference never resolves against the broker. The `service`
-segment identifies the connecting service itself. Keep its real enabled version,
-operation IDs, exact auth name, and scopes. No local client pair is required;
-the application's client secret stays on Fused's broker. The consumer Engine
-stores encrypted user tokens and delegates exchange/refresh to the broker,
-which processes those tokens transiently. This is not arbitrary bucket access:
-regular Fused API keys and signing secrets cannot be read through the reference.
+`${bucket.auth...}` reference never resolves against the broker. No local client
+pair is required; the application's client secret stays on Fused's broker. The
+consumer Engine stores encrypted user tokens and delegates exchange/refresh to
+the broker, which processes those tokens transiently.
 
 Check `fused-cli workspace managed-auth status`. Registry announces the broker
 and Engine enrolls in the background when available. `ready` permits use;
@@ -149,44 +112,36 @@ announces no broker, operator configuration is required; do not invent a
 consumer broker-URL setting. `workspace managed-auth disable` saves opt-out,
 retries remote revocation if needed, and preserves local provider connections.
 
-SDK/MCP consent uses the applied app reference; standalone CLI consent needs
-`--auth-ref '${fused.bucket.auth.<service>.<authName>}'` explicitly. The current
-callback is the consumer's canonical public URL plus `/workspace/connect/callback`;
-the managed provider app must allow it, including for self-hosted deployments.
-Add the reference before publishing (use `init --no-apply` while preparing it),
-or publish a new immutable version when changing an existing app. There is no
-implicit managed selection or `--managed` flag to suggest.
-
-For managed provider events, read `fused-webhook`: the consumer uses an explicit
-`relay.source` with its connection and the operator-supplied broker registration.
-OAuth availability alone does not guarantee webhook support. Never ask consumers
-to copy Fused's signing secret into their bucket.
+The current callback is the consumer's canonical public URL plus
+`/workspace/connect/callback`; the managed provider app must allow it,
+including for self-hosted deployments. There is no implicit managed selection
+or `--managed` flag to suggest.
 
 ## Bucket commands
 
 ```shell
 fused-cli bucket list                    # NAME, ID, secret count, value count
-fused-cli bucket create <bucket-name>
+fused-cli bucket init <bucket-name>      # creates a bucket directly on Engine
 fused-cli bucket delete <bucket-name>
-fused-cli bucket show <bucket-name-or-id>             # + created_at
-fused-cli bucket services <bucket-name-or-id>         # per-service breakdown: secrets/values/OAuth application families/connected-user counts
-fused-cli bucket secret list <bucket-name-or-id>          # metadata only; never values
-fused-cli bucket secret set <secret-name>[=<value>] --bucket <bucket-name-or-id> # masked prompt when no value is given
-fused-cli bucket value list <bucket-name-or-id>
-fused-cli bucket connections <bucket-name-or-id> [--service <service>[@<version>][,<service>[@<version>]...]] [--service ...] [--user <end-user-reference>]
-fused-cli bucket sdks <bucket-name-or-id>
+fused-cli bucket show <bucket-name-or-id>                  # summary + created_at
+fused-cli bucket show <bucket-name-or-id> --services       # per-service breakdown: secrets/values/OAuth application families/connected-user counts
+fused-cli bucket show <bucket-name-or-id> --secrets        # metadata only; never values
+fused-cli bucket show <bucket-name-or-id> --values         # non-secret values
+fused-cli bucket show <bucket-name-or-id> --connections [--service <service>[@<version>][,<service>[@<version>]...]] [--service ...] [--user <end-user-reference>]
+fused-cli bucket set <entry-name>[=<value>] --bucket <bucket-name-or-id> [--type secret|env|cert] # default --type secret; masked prompt when value omitted
 ```
 
-Don't confuse `bucket connections <bucket-name-or-id>` (every end user who has connected
+Don't confuse `bucket show <bucket-name-or-id> --connections` (every end user who has connected
 to *any* service through this bucket, and whether their token is
 healthy/refreshing/failing) with `workspace connection resources` below (for *one*
 already-connected user, which provider tenants their token can reach) --
 they're different scopes of the word "connection."
 
-`bucket connections --service` accepts comma-separated values or repeated
+`bucket show --connections --service` accepts comma-separated values or repeated
 flags. An unversioned service includes all of its versions; canonical
 `<service>@<version>` selects one immutable version. Engine filters and
-paginates the union as one result set.
+paginates the union as one result set. Inspect Execution Grants bound to a
+bucket with `fused-cli grant list`.
 
 ## Permissions and team access
 
@@ -225,8 +180,8 @@ skill's `reference/access-management.md` for the complete role matrix.
 ## Static secrets and values
 
 ```shell
-fused-cli --no-input bucket secret set "webhook_signing=$WEBHOOK_SECRET" --bucket <bucket-name-or-id>
-fused-cli bucket secret list <bucket-name-or-id>
+fused-cli --no-input bucket set "webhook_signing=$WEBHOOK_SECRET" --bucket <bucket-name-or-id>
+fused-cli bucket show <bucket-name-or-id> --secrets
 # Interactive authentication selection and masked value entry:
 fused-cli connect <service-slug> --bucket <bucket-name-or-id>
 # Automation uses one comma-separated assignment argument:
@@ -235,19 +190,19 @@ fused-cli connect <service-slug> "username=$USERNAME, password=$PASSWORD" --type
 # Basic schemes whose metadata declares basic_password_mode=empty:
 fused-cli connect <service-slug> "username=$API_KEY, password=" --type basic --no-input
 fused-cli connect <service-slug> "cert=$CERT_PEM, key=$KEY_PEM" --type mtls --no-input
-fused-cli bucket credential delete <service-slug> <key-name> [--bucket <bucket-name-or-id>]
-fused-cli bucket value set <bucket-name-or-id> <service-slug> <location> <key-name> <value>
-fused-cli bucket value list <bucket-name-or-id>
-fused-cli bucket value delete <bucket-name-or-id> <service-slug> <key-name>
+fused-cli bucket remove <key-name> --service <service-slug> [--bucket <bucket-name-or-id>]
+fused-cli bucket set "<key-name>=<value>" --bucket <bucket-name-or-id> --service <service-slug> --location <location>
+fused-cli bucket show <bucket-name-or-id> --values
+fused-cli bucket remove <key-name> --bucket <bucket-name-or-id> --service <service-slug> --type value
 ```
 
-`bucket secret set` stores a generic, service-independent secret. `--bucket`
+`bucket set` stores a generic, service-independent secret by default (`--type secret`). `--bucket`
 selects an existing bucket and defaults to `default`. Use `name=value` for inline
 input, including shell-expanded `"name=$VARIABLE"`; a name alone prompts for the value in a terminal.
-`bucket env` and `bucket cert` share `set`, `get`, and `remove` with the same
-bucket flag. Environment values are non-secret, and certificates accept only
-public X.509 PEM certificates or chains. Secret retrieval requires opt-in with
-`--exportable` and the Engine's `credentials.reveal` permission.
+Pass `--type env` for non-secret environment entries or `--type cert` for public
+X.509 PEM certificates or chains across `bucket set`, `bucket get`, and `bucket remove`.
+Secret retrieval requires opt-in with `--exportable` and the Engine's
+`credentials.reveal` permission (`bucket get` or `bucket secret reveal`).
 
 Use `fused-cli connect <service-name>` for provider authentication setup. It
 inspects existing metadata and labels every method as configured, missing,
@@ -269,7 +224,7 @@ For `connect`, single values use the auth scheme name; pairs use one quoted
 interactive setup for values containing literal commas.
 
 `connect` is an **upsert with no separate apply step** -- unlike
-workspace/SDK/MCP config, writing a secret takes effect for the *next*
+workspace/service/app/grant config, writing a secret takes effect for the *next*
 request immediately, there's nothing to `plan`/`apply` afterward. That also
 means re-running `connect` with a new value is how you rotate a credential;
 there's no versioning or grace period, the old value is simply gone.
@@ -284,24 +239,18 @@ rejects a non-empty password. The CLI writes the password key even when empty
 so a stale older value is replaced. mTLS is always stored as the matching
 `<name>_cert`/`<name>_key` pair and is validated before storage.
 
-`--expires-at` is optional and purely advisory metadata (`bucket secret list <bucket-name-or-id>` flags an expired one) -- nothing auto-rotates or
+`--expires-at` is optional and purely advisory metadata (`bucket show <bucket-name-or-id> --secrets` flags an expired one) -- nothing auto-rotates or
 blocks requests when a secret passes its expiry.
 
-`bucket value` stores arbitrary bucket-scoped values, including literal binding
+`bucket set --service <service-slug> --location <location>` stores arbitrary service-scoped non-secret values, including literal binding
 values a connection profile references (see `fused-config`).
 
-A terminal `fused-cli app plan` may offer the same connectup when a successful plan returns typed `credential_readiness`. The workflow must display and use the
-SDK YAML's resolved bucket, reuse the ordinary secure collector for each
-reported auth requirement, ask for confirmation before storage, and retry
-planning once. It never creates a bucket or selects a different one. Declining, JSON,
-CI, and `--no-input` runs preserve the valid plan without mutating secrets.
-
-SDK/MCP `init` also offers an explicit setup/proceed/cancel menu. Current Engine
-responses carry `buckets` plus `bucket_id`/`bucket_name` on each missing requirement;
-use those exact per-service targets, including overrides. The older single
-`bucket` response remains supported. Validate the complete target list before
-collecting credentials. Browser setup opens the existing bucket and requires
-the user's normal bucket permissions; it does not grant access or create a bucket.
+When a plan returns typed `credential_readiness` reporting missing bucket
+credentials (with per-service `bucket_id`/`bucket_name` targets), configure
+those exact targets via `fused-cli connect <service> --bucket <bucket>` before
+re-running `plan`. Never create a fallback bucket or select a different one.
+Browser setup opens the existing bucket and requires the user's normal bucket
+permissions; it does not grant access or create a bucket.
 
 Prefer bucket credentials and bucket values over local `_env`/`$VAR` handoffs for anything
 committed to source control -- a bucket secret is resolved server-side by
@@ -325,10 +274,10 @@ as `<engine.public_url>/workspace/connect/callback`, never from credential
 input or an HTTP Host header.
 
 A target service can reuse a compatible source application's pair through
-`ref: "${bucket.auth.<source-service>.<source-auth-name>}"`. Consent start,
-callback exchange, managed refresh, SDK readiness, and MCP readiness all use
+`${bucket.auth.<source-service>.<source-auth-name>}`. Consent start,
+callback exchange, managed refresh, and runtime execution readiness all use
 the same exact resolver, so rotation reaches every consumer without copying
-credentials or publishing another app version.
+credentials or redeploying apps.
 
 For a concrete Jira OAuth setup using an official operation slice, see
 [reference/jira-oauth.md](reference/jira-oauth.md).
@@ -340,20 +289,19 @@ fused-cli service connect <service-slug> --bucket <bucket-name-or-id> --user-ref
 ```
 
 Omitting `--scope` requests the service's declared scope catalogue. OIDC
-subsets must include `openid`. This is the same validation the SDK's
-`sdk.auth.startConnectSession(...)` call uses.
+subsets must include `openid`. This is the same validation used by the built-in
+Fused Auth client (`fused-cli app auth-client`) and Engine's connect-session
+endpoint.
 Pass `--type` and `--auth-name` together when a service exposes multiple
 OAuth/OIDC schemes; otherwise Engine selects the sole compatible scheme.
 Pass `--auth-ref` only when this standalone connection should reuse a complete
-application pair stored for another enabled service in the same bucket. The
-standalone initialization/debug command has no SDK or MCP identity selector and
-never infers an app-configured ref or sends an app ID. Generated SDK/MCP
-runtimes resolve the `auth.ref` pinned in their own app configuration, but only
-a generated SDK attaches its embedded immutable app ID as provenance. The
-connected-user grant remains owned by the bucket.
+application pair stored for another enabled service in the same bucket (or
+`${fused.bucket.auth.<service>.<authName>}` for a Fused Managed App). The
+connected-user grant remains owned by the bucket, and `@fused/runtime` callers
+route to it using their Execution Grant and runtime selectors.
 
-The user does not refresh a connected access token through `fused-cli` or the
-generated SDK. Engine refreshes eligible OAuth/OIDC connections at startup and
+The user does not refresh a connected access token through `fused-cli` or
+`@fused/runtime`. Engine refreshes eligible OAuth/OIDC connections at startup and
 hourly. It schedules from the earlier of access-token or provider-declared
 refresh-token expiry, then persists a post-success eligibility boundary so
 staggered Engine replicas do not rotate the same new grant again. Refresh uses
@@ -368,11 +316,11 @@ token is expired, revoked, or rejected—the connection becomes
 bucket, service, auth name, and stable user reference. Never interpret an
 unexpected provider 401/403 as permission to replay a mutation.
 
-Engine publishes a credential-free internal lifecycle event after a connection
-completes, a token rotates, a retryable refresh failure is persisted, or a
-connection becomes `reconnect_required`. These events are infrastructure for
-future CLI/SDK notification delivery; they do not require users to poll or
-manually refresh tokens, and they never contain provider credentials.
+Engine publishes an internal lifecycle event (containing metadata only, never
+provider credentials) after a connection completes, a token rotates, a
+retryable refresh failure is persisted, or a connection becomes
+`reconnect_required`. These events are infrastructure for webhook/event
+delivery; they do not require users to poll or manually refresh tokens.
 
 Refresh concurrency is an Engine operator setting, not bucket or workspace
 configuration. `engine.connected_auth_refresh_workers` (or

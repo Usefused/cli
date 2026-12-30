@@ -1,6 +1,6 @@
 ---
 name: fused-notifications
-description: "Use when the user asks about Fused workspace notifications -- why `fused-cli plan`/`apply` printed a message, what a notification's severity or type means (registry_version_added/changed/deprecated/removed, registry_execution_policy_changed, registry_connection_profile_changed, workspace_service_removed, workspace_version_removed), why the same notification keeps appearing on every plan, why a notification disappeared, or how to mark one read/dismissed. Trigger on 'notification', 'workspace notification', 'plan warning', any `registry_*`/`workspace_*` type name, 'severity', 'breaking change', 'why did apply warn me', 'mark as read', 'dismiss notification', 'notification bell', or 'force_remove'. For the config that removal/execution_policy/connection_profile notifications are ABOUT, read fused-workspace or fused-config instead -- this skill only covers the notification surface itself."
+description: "Use when the user asks about Fused workspace notifications -- why `service|app|grant plan`/`apply` printed a message, what a notification's severity or type means (registry_version_added/changed/deprecated/removed, registry_execution_policy_changed, registry_connection_profile_changed, workspace_service_removed, workspace_version_removed), why the same notification keeps appearing on every plan, why a notification disappeared, or how to mark one read/dismissed. Trigger on 'notification', 'workspace notification', 'plan warning', any `registry_*`/`workspace_*` type name, 'severity', 'breaking change', 'why did apply warn me', 'mark as read', 'dismiss notification', 'notification bell', or 'force_remove'. For the config that removal/execution_policy/connection_profile notifications are ABOUT, read fused-workspace or fused-config instead -- this skill only covers the notification surface itself."
 ---
 
 # Workspace notifications
@@ -19,12 +19,11 @@ Engine deployment," never a second workspace living inside this one.
 
 **`workspace_service_removed` / `workspace_version_removed`** -- a
 decision-audit record of something *you* just did. Created only when
-`service remove <slug> --force` or `service version
-delete <slug> <v> --force` overrides the default removal blocker
-(see `fused-workspace`) while an SDK/MCP config in this account still
-references what got removed. You already know this happened -- the
-notification exists so it's traceable later, not to inform you of something
-new.
+`service remove <slug> --force` or `service version remove <slug> <v> --force`
+overrides the default removal blocker (see `fused-workspace`) while a
+Fused App or Execution Grant in this workspace still references what got
+removed. You already know this happened -- the notification exists so it's
+traceable later, not to inform you of something new.
 
 **`registry_version_added` / `registry_version_changed` /
 `registry_version_deprecated` / `registry_version_removed` /
@@ -34,10 +33,11 @@ poller reads each activated service's changelog from the Registry every few
 minutes and checks whether the change actually affects this workspace:
 
 - A new/changed/deprecated/removed **version**: matched against which of
-  your SDK/MCP configs actually select that service+version (and for
-  `changed` specifically, which of *those* configs selected the exact
-  endpoint that was added/removed/changed -- a config with an explicit
-  operation list is never notified about an endpoint it never selected).
+  your workspace services, Fused Apps, or Execution Grants actually select
+  that service+version (and for `changed` specifically, which of *those*
+  consumers selected the exact endpoint that was added/removed/changed -- a
+  Grant or Fused App with an explicit operation allowlist is never
+  notified about an endpoint it never selected).
 - An **execution policy** change: matched only if this service has *no*
   local execution-policy override for that service/version -- a local
   override already shadows whatever the Registry default just became, so
@@ -77,8 +77,8 @@ the only surface is `fused-cli <kind> plan` (and `apply`), which prints a
 block right after each config's plan/apply line:
 
 ```
-Plan created for sdk:jira-sdk (Plan ID: ...)
-Workspace notifications for sdk:jira-sdk
+Plan created for unified_app:jira-ops (Plan ID: ...)
+Workspace notifications for unified_app:jira-ops
 - breaking engine registry_version_changed: version 2026-07-01 changed endpoints, affecting 2 of your configs.
 - non-breaking registry jira@2026-07-01: endpoint drift detected against the live provider spec.
 ```
@@ -95,10 +95,10 @@ you're looking at.
 
 Separately, the UI has a general bell/panel in the shared layout (every
 pending + acknowledged notification, workspace-wide) and a contextual
-banner on a service's/SDK's/MCP's own details page (filtered to just what's
-relevant to that page). Both read from the same underlying data as the CLI
-block above -- they're two views onto one notification list, not a second
-system.
+banner on a service's, Fused App's, or Execution Grant's own details page
+(filtered to just what's relevant to that page). Both read from the same
+underlying data as the CLI block above -- they're two views onto one
+notification list, not a second system.
 
 ## Dedupe: prevents a second notification, not a repeat display
 
