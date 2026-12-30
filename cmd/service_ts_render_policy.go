@@ -158,8 +158,8 @@ func tryRenderSingleRateLimitPolicy(pol ratelimitpolicy.Policy, singlePolicy boo
 			return "", false
 		}
 	}
-	// Emit `per` unless it matches the default single `"connection"` identity.
-	if !isDefaultConnectionIdentity(pol.Identity.Inputs) {
+	// Emit `per` unless it matches the default single `"account"` identity.
+	if !isDefaultAccountIdentity(pol.Identity.Inputs) {
 		perExpr, ok := tryRenderRateLimitIdentity(pol.Identity.Inputs, indent+1)
 		if !ok {
 			return "", false
@@ -189,9 +189,9 @@ func tryRenderSingleRateLimitPolicy(pol ratelimitpolicy.Policy, singlePolicy boo
 	return fmt.Sprintf("rateLimit.%s(%s)", method, formatTSPropBlock(fields, indent)), true
 }
 
-// isDefaultConnectionIdentity reports whether inputs equals the default `[{ kind: "connection" }]`.
-func isDefaultConnectionIdentity(inputs []ratelimitpolicy.IdentityInput) bool {
-	return len(inputs) == 1 && inputs[0].Kind == "connection" && inputs[0].Binding == "" && inputs[0].Name == ""
+// isDefaultAccountIdentity reports whether inputs equals the default `[{ kind: "account" }]`.
+func isDefaultAccountIdentity(inputs []ratelimitpolicy.IdentityInput) bool {
+	return len(inputs) == 1 && inputs[0].Kind == "account" && inputs[0].Binding == "" && inputs[0].Name == ""
 }
 
 // tryRenderRateLimitIdentity renders identity inputs using concise string shorthand where possible.

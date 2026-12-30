@@ -882,7 +882,9 @@ func lowerTSRateLimitAlgorithmBuilder(method string, opts TSObject) (ratelimitpo
 	pol := ratelimitpolicy.Policy{
 		Mode:     "enforce",
 		Unit:     "requests",
-		Identity: ratelimitpolicy.BucketIdentity{Inputs: []ratelimitpolicy.IdentityInput{{Kind: "connection"}}},
+		// Default to workspace account scope so API-key, bearer, and OAuth services all work out of the box;
+		// per-user OAuth services can opt into `per: "connection"` explicitly.
+		Identity: ratelimitpolicy.BucketIdentity{Inputs: []ratelimitpolicy.IdentityInput{{Kind: "account"}}},
 		Cost:     ratelimitpolicy.CostPlan{Default: 1, Rules: []ratelimitpolicy.CostRule{}},
 	}
 	var (
