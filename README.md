@@ -2,9 +2,9 @@
 
 **Fused - Connect Your APIs Once, Use Everywhere**
 
-Bring internal, partner, and third-party APIs into Fused. Use the CLI to turn those connections into tools your apps and AI agents can share, with control over who can use them.
+Bring internal, partner, and third-party APIs into Fused. Use the CLI to onboard TypeScript service modules, connect services, manage Execution Grants (OIDC workload identity minting and opt-in break-glass static tokens), generate typed local catalog definitions, and deploy Fused Apps.
 
-[Install](#install) · [Build a customer brief](#get-started) · [Coding agent setup](#use-with-your-coding-agent) · [Command reference](docs/COMMANDS.md)
+[Install](#install) · [Get started](#get-started) · [Coding agent setup](#use-with-your-coding-agent) · [Command reference](docs/COMMANDS.md)
 
 ## Install
 
@@ -26,7 +26,7 @@ Run `fused-cli --version` to check your installation. You can also download a [r
 
 ## Get started
 
-Build a customer brief that finds an account in HubSpot and returns its recent Stripe invoices. The CLI drafts the integration in your project. Your Engine holds the credentials and runs the published app.
+Connect your services once in Fused Engine, declare or create an Execution Grant, and call every authorized operation through one unified HTTP runtime (`POST /v1/execute`) or MCP endpoint (`/mcp`).
 
 ### 1. Sign in to your Engine
 
@@ -37,61 +37,82 @@ fused-cli --engine-url https://your-engine.example.com login
 fused-cli whoami
 ```
 
-### 2. Find and connect your services
+### 2. Find, enable, and connect your services
+
+Activate existing Registry services and store credentials in a bucket:
 
 ```bash
-fused-cli service list --registry --search hubspot
-fused-cli service list --registry --search stripe
-```
-
-Run `fused-cli service list` to see which services your workspace has enabled. Once HubSpot and Stripe are available, connect the accounts this app will use:
-
-```bash
+fused-cli service add hubspot stripe
 fused-cli connect hubspot
 fused-cli connect stripe
 ```
 
 Choose an authentication method at the prompt. By default, Fused stores credentials in the `default` bucket. Use `--bucket` to select a different one. See [credentials and buckets](docs/SETUP.md#credentials-and-buckets) for named secrets, certificates, and unattended setup.
 
-### 3. Describe the result
+To onboard your own API contracts and publish reusable defaults (including `ownerTeam`, `retry`, `timeout`, and `cache(ttl, { stale, clearedBy })`), scaffold a TypeScript service module under `fused/services/`:
 
 ```bash
-fused-cli describe "Find a customer in HubSpot and return their recent Stripe invoices" \
-  --name customer-brief
+fused-cli service init acme-billing --openapi fused/specs/acme-billing.yaml --owner-team team-billing
+fused-cli service plan acme-billing
+fused-cli service apply acme-billing
 ```
 
-Review the generated TypeScript and configuration before confirming deployment. You can call the resulting Unified App through its API or add it to an SDK or MCP server. The same workflow works with [your own APIs](docs/IMPORTING_SERVICES.md).
+### 3. Create an Execution Grant, mint tokens, and sync typed definitions
 
-### 4. Inspect the published app
+Scaffold a declarative Execution Grant at `fused/grants/<grant-name>.ts` (or create one directly via `fused-cli grant create`), bind a credential bucket and explicit operation allowlist, and apply it:
 
 ```bash
+fused-cli grant init billing-worker \
+  --bucket default \
+  --allow hubspot:getContact \
+  --allow stripe:listInvoices \
+  --allow-developer-mint
+fused-cli grant plan billing-worker
+fused-cli grant apply billing-worker
+```
+
+Or create the Grant imperatively in one command:
+
+```bash
+fused-cli grant create billing-worker \
+  --bucket default \
+  --allow hubspot:getContact \
+  --allow stripe:listInvoices \
+  --allow-developer-mint
+```
+
+Generate typed local catalog declarations for `@fused/runtime` (TypeScript, Python, or Go) directly from the Grant with zero static secrets, and mint a short-lived local dev JWT (or pass `--static --name <label>` when break-glass static tokens are enabled on the Grant):
+
+```bash
+fused-cli grant sync billing-worker --language typescript
+fused-cli grant mint billing-worker
+fused-cli app runtime-client --out ./vendor
+```
+
+### 4. Author and deploy a Fused App (optional)
+
+When you want reusable multi-step orchestration hosted inside Fused Engine, scaffold a TypeScript Fused App at `fused/apps/<app-name>.ts` (pass `--owner-team <team-slug>` when a team owns the app and must approve Grants referencing it):
+
+```bash
+fused-cli app init customer-brief --owner-team team-crm
+fused-cli app plan customer-brief
+fused-cli app apply customer-brief
 fused-cli app list
 fused-cli app versions list customer-brief
 ```
 
-Filter `app list` with `--type sdk`, `rest`, `mcp`, or `unified-app`. To publish a change, edit the source and configuration, select a new version, then review it with `app plan` before running `app apply`. See [configuration and deployment](docs/CONFIG_AS_CODE.md).
+Fused Apps never hardcode credentials or buckets—credentials and caller access are assigned via Execution Grants (`fused-cli grant init` / `fused/grants/*.ts` or `fused-cli grant create`). Authorize callers by granting only the app function (`--allow customer-brief:run`) plus a credential bucket; internal `fused.call(...)` operations remain private to the compiled app. See [Fused Apps](docs/UNIFIED_APPS.md) and [configuration and deployment](docs/CONFIG_AS_CODE.md).
 
-## App types
+### 5. Team ownership and per-operation access
 
-| Use case | Interface |
-| --- | --- |
-| A workflow that several apps or teams can reuse | [Unified App](docs/UNIFIED_APPS.md) with defined inputs and outputs |
-| An application that calls selected API operations | [Typed SDK](https://usefused.com/docs/app/build-an-sdk) |
-| Tools for an AI agent | [Hosted MCP server](https://usefused.com/docs/mcp/deploy-a-server) |
-| An integration callable over HTTP | [REST API](https://usefused.com/docs/app/testing/over-rest) |
-| A reaction to a provider event | [Verified webhook](https://usefused.com/docs/mcp/receive-events) delivered to a Unified App, SDK, or MCP server |
-
-## Use service operations directly
-
-To give a support app two existing operations, select them by name:
+Declare `ownerTeam` directly in `fused/services/*.ts` (`fused-cli service init --owner-team <team-slug>`), `fused/apps/*.ts` (`fused-cli app init --owner-team <team-slug>`), and `fused/grants/*.ts` (`fused-cli grant init --owner-team <team-slug>`) so owning teams review and approve Grants targeting their resources (`fused-cli grant approvals|approve|reject|revoke-approval`). For narrow least-privilege delegation to a single provider operation instead of full service-wide access, manage Stage 1 per-operation team grants:
 
 ```bash
-fused-cli init support-app --service 'jira=issueUpdate;slack=chatPostMessage'
+fused-cli workspace team access operation grant platform billing rest:POST:/v1/charges
+fused-cli workspace team access operation list --team platform
+fused-cli workspace team access operation impact <grant-id>
+fused-cli workspace team access operation revoke <grant-id>
 ```
-
-- **Choose interfaces.** Review the configuration to create SDK, MCP, and REST access for the same app. Add `--sdk`, `--mcp`, or `--rest` for a single interface. Use `extend` to add services later.
-- **Choose operations.** Separate operations with commas and services with semicolons. Quote the selector so the shell passes it intact.
-- **Select whole services.** A bare selector such as `--service 'jira;slack'` selects all operations for both services, including with `--no-input`.
 
 ## Use with your coding agent
 
@@ -119,7 +140,7 @@ fused-cli service registry deprecate <service> --delete-at 2027-01-01T00:00:00Z 
 fused-cli service registry cancel-deletion <service>
 ```
 
-Registry mutations require ownership and Engine `service.manage` permission. Commands accept an owned slug, `@provider/slug`, or UUID. After deletion, use the UUID to inspect lifecycle history. Consumers reconcile through their Engines when online. The CLI, Engine, and Registry must support these endpoints. The separate `service deprecate --at` command is advisory.
+Registry mutations require ownership and Engine `service.manage` permission. Commands accept an owned slug, `@provider/slug`, or UUID. After deletion, use the UUID to inspect lifecycle history. Consumers reconcile through their Engines when online. The separate `service deprecate --at` command is advisory.
 
 ## Documentation and help
 
@@ -127,26 +148,8 @@ Registry mutations require ownership and Engine `service.manage` permission. Com
 | --- | --- |
 | [Setup](docs/SETUP.md) | Configure sign-in, team access, credentials, or CI. |
 | [API imports](docs/IMPORTING_SERVICES.md) | Import specifications or discover APIs from documentation. |
-| [Configuration and deployment](docs/CONFIG_AS_CODE.md) | Review, version, and publish changes. |
-| [Unified Apps](docs/UNIFIED_APPS.md) | Write and deploy hosted TypeScript workflows. |
+| [Configuration and deployment](docs/CONFIG_AS_CODE.md) | Review, version, and publish workspace services, Fused Apps, and Execution Grants. |
+| [Fused Apps](docs/UNIFIED_APPS.md) | Write and deploy hosted TypeScript apps that compose your services. |
 | [Command reference](docs/COMMANDS.md) | Look up commands, flags, and automation options. |
 
 Use `fused-cli --help` for commands, `fused-cli <command> --help` for flags, or `fused-cli --readme` to read this guide in your terminal.
-
-### Readable Bridge selections
-
-App configs can group local capabilities by paired Bridge name, Profile, and saved connection name:
-
-```yaml
-bridges:
-  home:
-    bridge: home-bridge
-    profile: echo-live
-    connections:
-      echo-show-8:
-        operations: [device.info, volume.set, speech.speak]
-```
-
-Use `operations: "*"` to select every currently available unary read and command on one connection. Lists and wildcards can coexist on different connections. `app plan` resolves names, shows the selected operations, and pins the manifest/contracts; `app apply` rejects a changed selection rather than silently adding permissions. New operations require planning and publishing a new app version. The maximum expanded Bridge selection is 100 operations. Ambiguous Bridge names must be made distinct; use the exact name from `bridge list` (older pairings default to `Fused Bridge`).
-
-Hosted Unified Apps import `bridges` from `@fused/operations` and call `bridges.home["echo-show-8"].volume.set({ level: 25 })`. Method inputs and outputs are generated from the selected schemas. Internal IDs and hashes stay in the resolved plan. Legacy explicit `pairing_id`/`profile_id`/`manifest_hash`/`connection_id`/`operation_id` bindings remain supported, including SDK event bindings. Events are not included by the callable-operation wildcard.

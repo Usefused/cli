@@ -1,223 +1,135 @@
 # Importing services
 
-Use `import plan` and `import apply` for a machine-readable API description.
-The Registry detects supported formats automatically: OpenAPI 3, Swagger 2,
-Google Discovery, AsyncAPI, Postman Collection, GraphQL SDL, and
-introspectable GraphQL endpoints.
+There are two ways to onboard a service into Fused:
 
-## Basic reviewed import
+1. **Machine-readable specifications** (OpenAPI 3, Swagger 2, Google Discovery,
+   AsyncAPI, Postman Collection, GraphQL SDL, A2A Agent Card, or MCP): author a
+   TypeScript service module under `fused/services/*.ts` using
+   `fused-cli service init`, then review and apply it with `fused-cli service plan`
+   and `fused-cli service apply`.
+2. **API documentation sites** (no machine-readable spec available): crawl and
+   review documentation pages with `fused-cli service import discover`, then
+   commit the reviewed plan with `fused-cli service import apply`.
+
+## TypeScript service module onboarding (`service init` + `service plan|apply`)
 
 ```bash
-fused-cli import plan ./openapi.json \
-  --name "Internal Billing API" \
-  --slug billing-api \
-  --target endpoints
+fused-cli service init acme-billing \
+  --openapi fused/specs/acme-billing.yaml \
+  --a2a fused/specs/acme-billing-agent.json \
+  --auth oauth2 \
+  --owner-team team-billing
 
-fused-cli import apply
+fused-cli service validate acme-billing
+fused-cli service plan acme-billing
+fused-cli service apply acme-billing
 ```
 
-The plan is reviewable and the apply step commits the exact planned source.
-Pass `--json` to apply when automation needs the validated committed proof,
-including the operation, service, version, revision, action, and commit state.
-`--target` accepts `all`, `endpoints`, or `webhooks` and defaults to
-`endpoints`.
+`service plan` validates local spec paths and compiles static `auth`, `security`,
+and `headers` overlays into ImportOverlay v2 JSON without mutating Registry or
+Engine. `service apply` imports the primary contract first, attaches declared
+`a2a`/`mcp` surfaces onto the exact Registry version returned, and activates the
+service in your workspace. See [Config as code](CONFIG_AS_CODE.md) and the
+bundled `fused-workspace` skill for `service(...)`, `ownerTeam`, `usePii(...)`,
+and `cache`.
 
-Successful planning saves `.fused/.state/import.plan.json`, including with
-`--json`. JSON mode changes stdout only, so the next `fused-cli import apply`
-still works without additional flags. Use `--receipt-out <path>` to save a
-different receipt, then `fused-cli import apply --receipt <path>` to apply it.
-Each successful plan replaces the receipt at its chosen path.
+## Importing from API documentation (`service import`)
 
-Strict OpenAPI validation diagnostics include a bounded `detail` field with
-the violated rule. Raw schemas and example values are excluded, and the CLI
-redacts credential-shaped fragments before rendering either human or JSON
-output.
-
-Plan and apply allow 20 minutes by default for large reviewed specifications.
-Use `--timeout 30m` (or another explicit duration) when the deployment needs a
-larger bound. If apply times out, its outcome is unknown because the Registry
-may have committed before Fused proxy lost the response. Do not replay the
-same one-shot receipt automatically. Run the exact `fused-cli import status
-<operation-id>` recovery printed by the CLI.
-
-Registry publication and Fused workspace activation are two phases of the
-composite apply. If publication commits but activation fails, the CLI exits
-non-zero with `phase=workspace_activation` and `commit_state=committed`. The
-service already exists: do not repeat the import. Run the reported
-`fused-cli service add ... --service-id ... --version ...`
-command to activate that exact immutable version in the workspace.
-
-## URLs and other source types
+When a provider only exposes HTML documentation pages instead of a specification
+file, use `service import discover` to crawl admitted documentation pages,
+select exact operations, review optional `x-fused-*` proposals, and produce a
+reviewable import plan receipt:
 
 ```bash
-# Remote specification; versionless formats need --version.
-fused-cli import plan \
-  --url https://developer.example.com/asyncapi.yaml \
-  --name "Events API" \
-  --slug events-api \
-  --version 2026-08
-
-# Google Discovery document.
-fused-cli import plan \
-  --url https://www.googleapis.com/discovery/v1/apis/drive/v3/rest \
-  --name "Google Drive" \
-  --slug google-drive
-
-# Specification-first provider discovery with documentation fallback.
-fused-cli import discover \
+# Interactive docs crawl: select operations, then review in the browser.
+fused-cli service import discover \
   --url https://docs.example.com/api \
   --name "Docs API" \
   --slug docs-api \
   --version 1.0
 
-fused-cli import apply
+# Commit the reviewed plan receipt.
+fused-cli service import apply
 ```
 
-Postman collections commonly omit `info.version`. If `--version` is also
-omitted, planning stops with `import_version_required`, writes no receipt, and
-suggests rerunning the same command with the provider's actual version. The CLI
-never invents a version or retries the plan implicitly. Use `--json` to retain
-the stable code, validation category, retryability, and remediation for CI or
-agent workflows.
+In an interactive terminal, `service import discover` shows the operation
+selector, opens Fused's browser review when the draft is ready, and waits while
+the browser submits the review. Pass `--no-browser` to print the same review URL
+and wait without opening it, which is useful over SSH or when the browser is on
+another device.
 
-`import discover` first resolves and validates a machine-readable source. If no
-unique valid source exists, Registry crawls a bounded same-site documentation
-frontier and presents exact operations for review. An interactive terminal
-shows the operation selector, opens Fused's browser review when the draft
-is ready, and waits while the browser submits the review. Pass `--no-browser`
-to print the same review URL and wait without opening it, which is useful over
-SSH or when the browser is on another device.
+For flag-driven automation, use global `--no-input` (or `CI=true`) and pass
+`--all` or repeat `--select METHOD:/path`. Also repeat `--accept-proposal <id>`
+for the exact optional enrichments to accept, or pass `--reject-enrichment`.
+This path makes decisions through typed CLI actions and neither opens nor waits
+for browser review.
 
-For flag-driven automation, use global `--no-input` and pass `--all` or repeat
-`--select METHOD:/path`. Also repeat `--accept-proposal <id>` for the exact
-optional enrichments to accept, or pass `--reject-enrichment`. This path makes
-the decisions through typed CLI actions and neither opens nor waits for browser
-review. `CI=true` enables the same non-interactive behavior.
+On `plan_ready`, `service import discover` stops without mutating Registry and
+atomically writes `.fused/.state/import.plan.json` (including with `--json`).
+Use `--receipt-out <path>` when several plans must remain available, then apply
+with `fused-cli service import apply --receipt <path>`. With no `--receipt`,
+`fused-cli service import apply` reads `.fused/.state/import.plan.json`.
 
-The command stops at `plan_ready` and atomically writes
-`.fused/.state/import.plan.json`. That single default path always represents
-the most recently completed import plan, so the next command that writes to
-that path replaces its existing receipt. Use `--receipt-out <path>` when
-several plans must remain available; the chosen path is also atomically
-replaced if it exists. Pass that file to `fused-cli import apply --receipt
-<path>`. With no `--receipt`, `fused-cli import apply` reads the default
-receipt. Discovery never creates a service or changes workspace activation;
-only the separate apply command commits the reviewed plan.
-
-Resume an interrupted interactive run with `fused-cli import discover
---session <session-id>`. A `--no-input` resume still needs the explicit
-selection and enrichment flags for any decisions the session has not passed.
-Resume reloads Registry's authoritative snapshot and rejects new service
-identity, crawl, or worker inputs.
-
-Google Discovery adapter v2 automatically publishes the credential-free OAuth
-settings required for durable delegated access: `access_type=offline`,
-`prompt=consent`, and `refresh_token_required=true`. Consumer Fused deployments receive
-those settings with a public Gmail or Drive service; SDK YAML should declare
-only the required scopes and routing selectors. Do not copy these authorization
-parameters into SDK configuration or application code.
-
-Import receipts are pinned to their reviewed adapter version. A stored
-`google-discovery/v1` receipt cannot be applied with v2 behavior; run `import
-plan` again and apply the new receipt. Re-import an already published v1-backed
-service with the same slug and provider version to create the corrected internal
-revision, then reconnect existing delegated users once so their connections are
-pinned to that revision and contain refresh material.
-
-## Provider overlays
+Resume an interrupted session with:
 
 ```bash
-fused-cli import plan ./openapi.json \
-  --overlay ./billing.overlay.yaml \
-  --name "Billing API" \
-  --slug billing-api
+fused-cli service import discover --session <session-id>
 ```
 
-The overlay must be local. The CLI sends it unchanged; Registry owns parsing,
-validation, canonicalization, and merging. Registry returns one combined
-`review_hash`, and the receipt binds apply to the exact reviewed source and
-overlay.
+A `--no-input` resume still needs explicit selection and enrichment flags for
+any decisions the session has not passed. Resume reloads Registry's
+authoritative snapshot and rejects new service identity, crawl, or worker
+inputs.
 
-For direct apply, pass both `--plan-id` and `--review-hash`. Source and overlay
-hashes are informational and are not apply guards.
+Pass `--overlay <local-json-file>` to `service import discover` to attach a
+local JSON Fused overlay for Registry-owned validation and canonicalization.
+Registry returns one combined `review_hash` that authorizes apply. For direct
+apply without a receipt file, pass both `--plan-id` and `--review-hash`.
 
-## Diagnostics and strict mode
+## Timeouts and recovery (`service import status`)
 
-Registry applies safe documentation corrections by default before importing
-OpenAPI contracts. Examples include relocating a misplaced scalar-body
-`required` flag, expressing fixed constant tuples without losing their order,
-and adding missing response descriptions. Original source artifacts remain
-unchanged; the reviewed adapter version pins the effective contract used by
-both plan and apply. Receipts from an older adapter require a new plan.
+Spec imports (`service plan` / `service apply`) and `service import apply` allow
+20 minutes by default for large reviewed contracts. Use `--timeout 30m` when the
+deployment needs a larger bound.
 
-The CLI and UI show completed corrections separately from unspecified schemas.
-API and `--json` responses include `diagnostics[].correction`, containing
-`rule`, `version`, `before_hash`, and `after_hash`, alongside the source
-`pointer` and human-readable explanation. Hashes identify the affected JSON
-fragment without copying source values into review diagnostics.
+If `service import apply` times out or loses its response, its outcome is
+unknown because Registry may have committed before the proxy lost the response.
+Do not replay the same receipt blindly. Check the durable operation ledger with:
 
-A missing local schema used only as a direct JSON error-response body can
-remain explicitly unspecified, with disposition `incomplete` and a warning.
-It does not block ordinary imports, but `--strict` rejects it. Missing request
-or successful-response schemas, authentication definitions, and ambiguous
-corrections remain blocking. Safe corrections use disposition `repaired` and
-informational severity, so they also work with `--strict`.
+```bash
+fused-cli service import status <operation-id>
+```
 
-Import planning reports structured diagnostics whenever provider metadata
-cannot be represented exactly.
+Reapplying the exact `plan_id` and `review_hash` is idempotent and returns the
+stored committed result instead of mutating Registry again. Pass `--json` to
+`service import apply` when automation needs the validated committed proof,
+including operation, service, version, revision, action, and commit state.
 
-- Use `--json` to consume diagnostic objects unchanged.
-- Use `--strict` to reject warning or error diagnostics.
-- Info diagnostics do not fail strict mode.
+Registry publication and workspace activation are two phases of composite apply.
+If publication commits but activation fails, the CLI exits non-zero with
+`phase=workspace_activation` and `commit_state=committed`. The service already
+exists: do not repeat the import. Run the reported
+`fused-cli service add ... --service-id ... --version ...` command to activate
+that exact immutable version in the workspace.
 
-Treat diagnostic codes and disposition as the stable automation contract.
-Diagnostic messages are written for people. The structured fields can include
-source format/version, a bounded source pointer, operation/service scope,
-disposition, required capability, and provenance.
+## Diagnostics, execution compatibility, and identity
 
-## Execution compatibility
+Registry applies safe documentation corrections by default and emits structured
+diagnostics (`diagnostics[].correction`) distinguishing completed repairs
+(`repaired`) from unspecified schemas (`incomplete`). Original source artifacts
+remain unchanged; the reviewed adapter version pins the effective contract used
+by both plan and apply.
 
-Every imported service version carries an execution-contract envelope.
-`contract_version` identifies the wire shape and `required_capabilities`
-declares behaviours a Fused deployment must support. Registry publication and Fused
-snapshot materialization fail closed if the target Fused cannot execute the
-contract. Additive documentation fields do not require a capability.
-
-The CLI transports this contract without deciding compatibility. It also
-preserves reviewed webhook signatures, post-auth discovery, media-upload
-workflows, multi-spec catalogues, custom HTTP methods, named servers, OAuth
-metadata, and media encodings without implementing those behaviours locally.
-
-## Identity and workspace activation
+Every imported service version carries an execution-contract envelope
+(`contract_version` and `required_capabilities`). Registry publication and
+Engine snapshot materialization fail closed if the target Fused deployment
+cannot execute the contract.
 
 `--slug` is required and resolves within the caller's Registry account. A
 matching slug updates that service; an unknown slug creates it. Importing the
 same provider version creates a new internal revision, while a different
 provider version creates that version.
 
-The plan reports SDK and workspace usage of a changed version without blocking
-apply. After a successful apply, Fused best-effort registers the service in
-its workspace. If that registration fails, the Registry import remains valid;
-use the file-free `fused-cli service add <slug>` command explicitly.
-
-See the [command reference](COMMANDS.md) for every import flag and receipt
-option.
-
-### Report corrections without applying them
-
-Safe source corrections are enabled by default. To review the original definition
-without accepting automatic corrections, use:
-
-```sh
-fused-cli import plan ./openapi.yaml --name "Example" --slug example --repair-mode report-only
-```
-
-The API equivalent is `repair_mode: "report_only"`; the default is `"safe"`.
-In the import UI, choose **Source corrections → Report only**. Required changes
-are returned as suggested corrections with source locations. No applyable plan
-or receipt is created until the source is corrected. Clean definitions still
-produce a plan. `--strict` remains independent and rejects remaining warnings.
-
-Successful receipts save `repair_mode`. Registry binds it to the review hash
-and rechecks it during preflight and apply. Change the mode by creating a new
-plan; editing a receipt does not change Registry's reviewed policy.
+See the [command reference](COMMANDS.md), [config as code](CONFIG_AS_CODE.md),
+and the bundled `fused-workspace`, `fused-config`, and `fused-grant` skills for
+every flag, receipt option, and Grant authorization rule.

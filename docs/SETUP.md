@@ -59,9 +59,10 @@ identity remains active after login.
 
 ## Automation-safe execution
 
-Fused requests time out after one minute by default. Reviewed `import plan`
-and `import apply` requests use a 20-minute default because large contracts can
-require longer bounded parser and persistence work. Override either default
+Fused requests time out after one minute by default. Reviewed spec imports
+(via `service plan` / `service apply`) and `service import apply` requests use a
+20-minute default because large contracts can require longer bounded parser and
+persistence work. Override either default
 with `--timeout`; use `--request-id` for an audit correlation ID. SIGINT and
 SIGTERM cancel outstanding requests.
 
@@ -69,10 +70,11 @@ Use `--no-input` in scripts and agent runs. `CI=true` enables the same
 non-interactive behaviour and disables release update checks;
 `FUSED_NO_UPDATE_CHECK=1` disables only the update check.
 
-Agent-readable commands expose `--json`, including reads, plans, SDK apply and
-download, token generation, invocation, and activity. Paginated output contains
-`items`, `total`, `limit`, and `offset`. A command using `--json` writes a
-structured error to stderr on failure and exits non-zero.
+Agent-readable commands expose `--json`, including reads, plans, Fused App
+init/apply, Execution Grant and OIDC provider commands (`grant init|create|list|get|mint|export|approvals|approve|reject|revoke|provider`),
+`service sync`, `sync --grant`, and per-operation team access commands. Paginated
+output contains `items`, `total`, `limit`, and `offset`. A command using `--json`
+writes a structured error to stderr on failure and exits non-zero.
 
 ## Credentials and buckets
 
@@ -98,12 +100,22 @@ fused-cli workspace team list
 fused-cli workspace user list
 fused-cli workspace team eligible-owners
 fused-cli workspace access bucket grant company-credentials
+fused-cli workspace team access operation list --team platform
+fused-cli workspace team access operation grant platform billing rest:POST:/v1/charges
 ```
 
-SDKs, MCP servers, and webhook registrations belong to the authenticated person
-by default. Pass `plan --owner-team <team-slug>` only when a team should own the
-resource. Workspace-wide use is separate from ownership and does not grant
-secret, configuration, or token management.
+Workspace services (`fused/services/*.ts`), Fused Apps (`fused/apps/*.ts`),
+and Execution Grants (`fused/grants/*.ts`) belong to the authenticated person by
+default. Declare team ownership directly in source using `ownerTeam: "<team-slug>"`
+(scaffolded via `fused-cli service init <name> --owner-team <team-slug>`,
+`fused-cli app init <name> --owner-team <team-slug>`, or `fused-cli grant init
+<name> --owner-team <team-slug>`, or passed to `fused-cli grant create
+--owner-team <team-slug>`). Any Execution Grant referencing a team-owned service or
+Fused App requires approval from an active member of each owning team before
+tokens can be minted (`fused-cli grant approvals|approve|reject|revoke-approval`).
+Workspace-wide use is separate from ownership and does not grant secret,
+configuration, or Execution Grant management.
 
-See the [command reference](COMMANDS.md) for the complete team, user, bucket,
-secret, connect, and access command surface.
+See the [command reference](COMMANDS.md), [config as code](CONFIG_AS_CODE.md),
+and the bundled `fused-grant` and `fused-cli` skills for the complete team, user,
+bucket, secret, connect, Execution Grant, and access command surface.

@@ -1,94 +1,113 @@
-# Unified Apps: `buildUnifiedApp`
+# Fused Apps (`kind: unified_app`)
 
-A Unified App is a hosted TypeScript function that calls selected workspace
-operations. It can coordinate calls across services and expose the result
-through an SDK, MCP server, or REST API.
+A Fused App is a TypeScript module hosted by Engine that defines reusable functions (`useFunction`) composing your workspace services via `fused.call(...)`. Credentials and caller access are assigned via Execution Grants, and app functions are invoked through the same `POST /v1/execute` and `/mcp` runtime surfaces as any physical service operation.
 
-The entry point is a default export created with
-`buildUnifiedApp`. Fused compiles the source and runs it in an isolated
-worker. The app is its own App kind; it does not need a generated SDK package.
+## 1. Scaffold a Fused App
+
+```bash
+fused-cli app init customer-brief --version 1.0.0 --owner-team team-crm --description "Summarize customer account and invoices"
+```
+
+This creates `fused/apps/customer-brief.ts`:
 
 ```ts
 import * as z from "zod/mini";
-import { buildUnifiedApp, fused } from "@fused/unified-app";
-import { services } from "@fused/operations";
+import { app, useFunction } from "@fused/unified-app";
 
-export default buildUnifiedApp({
-  config: {
-    "name": "customer-app",
-    "version": "1.0.0",
-    "bucket": "default",
-    "services": {
-      "crm": { "version": "2026-01-01", "operations": ["createCustomer"] }
-    }
-  },
-  input: z.object({ name: z.string() }),
-  output: z.object({ customerId: z.string() }),
-  fetch: { searchable: ["customerId"] },
-  async execute({ input }) {
-    const customer = await services.crm.createCustomer({ name: input.name });
-    await fused.db.set({ customerId: customer.id });
-    return { customerId: customer.id };
-  },
+export default app("customer-brief", { version: "1.0.0", ownerTeam: "team-crm" }, () => {
+  const summarize = useFunction({
+    description: "Find a customer in HubSpot and return recent Stripe invoices.",
+    input: z.object({ email: z.string() }),
+    output: z.object({ customerId: z.string(), invoiceCount: z.number() }),
+    idempotency: "off",
+    async execute(input, { fused }) {
+      const contact = await fused.call("hubspot:getContact", { email: input.email });
+      const invoices = await fused.call("stripe:listInvoices", { customer: contact.id });
+      return { customerId: contact.id, invoiceCount: invoices.data.length };
+    },
+  });
+  return { summarize };
 });
 ```
 
-Save this TypeScript as `.fused/unified_app/customer-app.tsx`. Run
-`fused-cli app plan -f .fused/unified_app/customer-app.tsx` and
-`fused-cli app apply -f .fused/unified_app/customer-app.tsx`.
-The [step-by-step apply guide](unified-apps/example.md) shows the complete
-workflow. The CLI derives the Engine config from `config`; Fused compiles
-the source during plan.
+Fused Apps contain no hardcoded credentials, buckets, or delivery wrappers. Omit `ownerTeam` for personal ownership, or set `ownerTeam: "<team-slug>"` so the owning team must approve any Execution Grant referencing the app. To redact or tokenize sensitive fields before responses leave Engine (on `/mcp` or across all transports), attach `after: [usePii(...)]` hooks on your TypeScript service modules (`fused/services/*.ts`; see [Config as code](CONFIG_AS_CODE.md)). Credential buckets and caller grants are enforced at runtime by the caller's Execution Grant and minted token.
 
-The builder's Config form and Code editor update each other. Valid metadata edits in Code update the form; incomplete metadata stays in the editor and blocks validation until corrected. Form edits preserve the executable implementation. Only `buildUnifiedApp({ config: { … }, … })` is accepted. Engine startup migrates saved older authoring formats before serving the editor.
+## 2. Plan and deploy
 
-## Builder parts
-
-| Part | Purpose |
-| --- | --- |
-| `config` | Static JSON deployment metadata: name, version, buckets and selected services. |
-| `input` | Required Zod schema. Fused validates the request before calling `execute`. |
-| `output` | Required Zod schema for the object returned by `execute`. |
-| `execute({ input })` | Required synchronous or asynchronous function. `input` is typed from the input schema; its return value is typed from the output schema. |
-| `fetch.searchable` | Optional list of paths in the stored data document that callers may search. Omit it to allow only Fused metadata searches. |
-
-`execute` returns the authored output object. Fused adds the execution ID,
-status, and other metadata to the API response; these are not fields in the
-authored `output` schema. The stored data document is not returned with the
-output. Every invocation has its own execution record. Its result remains
-available for at least 24 hours. See the [REST example](unified-apps/example.md)
-for the shared SDK and Unified App route and their different response shapes.
-
-## Operations and stored data
-
-The selected workspace operations are available through typed
-`services.<service>.<operation>(input)` methods or `fused.fetch({ service,
-operation, input })`. Both run through Fused's connection and execution
-policy. App code can call only operations selected in `config`; it cannot
-send an arbitrary URL request. The optional `selector` in `fused.fetch`
-chooses an environment, connected user, auth scheme, or resource when needed.
-
-`fused.db.get()` reads the execution's JSON data document and
-`fused.db.set(value)` replaces it. The document may be up to 512 KiB. This data
-is separate from the returned `output`. `fetch.searchable` names paths in that
-document, without the `data.` prefix; for example, `customerId` makes
-`data.customerId` searchable. Up to 16 paths are allowed, each with at most
-four dot-separated segments. A caller needs an app token with the
-`execution:read` grant to search stored data.
-
-## Switch traffic to a retained version
-
-Pass the app name directly, or read its `config.name` from the app definition:
-
-```sh
-fused-cli app promote customer-app --version 1.0.0
-fused-cli app promote -f .fused/unified_app/customer-app.tsx --version 1.0.0
+```bash
+fused-cli app validate customer-brief
+fused-cli app plan customer-brief --json
+fused-cli app apply customer-brief --json
 ```
 
-An explicit name takes precedence over config selection. `--version` selects the destination without changing the TypeScript. See the [promotion command reference](COMMANDS.md#unified-app-promote-app-name---version-version) for permissions, routing behavior, and conflict handling.
+`app plan` compiles and validates the TypeScript source on Engine and saves a hash-bound receipt under `.fused/.state/`. `app apply` commits the immutable app version and reports its `app_family_id`, `app_id`, and the single runtime `execution_url` (`<engine-url>/v1/execute`). Default directory discovery scans `fused/apps/*.ts`.
 
-## Next steps
+## 3. Authorize and execute (privilege attenuation)
 
-- [Generate and deploy from a goal with `fused-cli describe`](unified-apps/example.md#start-with-fused-cli-describe)
-- [Complete config, TypeScript, deploy, and API example](unified-apps/example.md)
-- [OAuth connections and connected-user routing](unified-apps/oauth.md)
+Create an Execution Grant authorizing **only** the Fused App function plus the target credential bucket—declaratively via `fused-cli grant init` (`fused/grants/*.ts`, with optional OIDC workload trust rules `trust.github`, `trust.k8s`, `trust.gcp`, `trust.oidc`) or imperatively via `fused-cli grant create`. Do **not** grant raw downstream service operations (`hubspot:getContact`, `stripe:listInvoices`) to the caller's Grant—internal `fused.call(...)` invocations stay private to the compiled app manifest:
+
+```bash
+fused-cli grant init brief-caller \
+  --bucket default \
+  --allow customer-brief:summarize \
+  --json
+fused-cli grant plan brief-caller --json
+fused-cli grant apply brief-caller --json
+```
+
+Or create it directly without a local file:
+
+```bash
+fused-cli grant create brief-caller \
+  --bucket default \
+  --allow customer-brief:summarize \
+  --allow-developer-mint \
+  --json
+```
+
+If `customer-brief` declares `ownerTeam: "team-crm"`, an active member of `team-crm` approves the Grant before tokens can be minted:
+
+```bash
+fused-cli grant approve brief-caller --app customer-brief --reason "approved caller scope" --json
+```
+
+Mint a short-lived local development JWT directly to stdout (no files written; pass `--static --name <label>` only when break-glass static tokens are explicitly enabled on the Grant) and call the function over HTTP:
+
+```bash
+export FUSED_TOKEN="$(fused-cli grant mint brief-caller)"
+curl -X POST "$FUSED_ENGINE_URL/v1/execute" \
+  -H "Authorization: Bearer $FUSED_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"operation":"customer-brief:summarize","input":{"email":"jane@example.com"}}'
+```
+
+Or use `@fused/runtime` with OIDC workload identity (`auth: oidc({ grant })`) and zero-secret catalog type generation via `fused-cli grant sync`:
+
+```bash
+fused-cli app runtime-client --out ./vendor
+fused-cli grant sync brief-caller --language typescript --types-out ./fused/generated/index.d.ts
+```
+
+```ts
+import { createFused, oidc } from "@fused/runtime";
+
+const fused = createFused({
+  engineUrl: process.env.FUSED_ENGINE_URL!,
+  auth: oidc({ grant: "brief-caller" }),
+});
+
+const summary = await fused.call("customer-brief:summarize", { email: "jane@example.com" });
+```
+
+See the bundled `fused-grant` skill and [Config as code](CONFIG_AS_CODE.md) for declarative `fused/grants/*.ts`, OIDC provider registration, team approvals, and programmatic agent token narrowing (`fused.auth.mint` / `fused.tokens.createSubstitute`).
+
+## 4. Inspect and deactivate versions
+
+```bash
+fused-cli app list
+fused-cli app versions list customer-brief
+fused-cli app show customer-brief@1.0.0
+fused-cli app deactivate customer-brief@1.0.0
+```
+
+Each source change requires a new immutable SemVer `version`. Deactivation permanently disables one exact immutable version (`name@version` or version UUID).

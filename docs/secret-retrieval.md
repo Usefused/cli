@@ -7,17 +7,17 @@ flag resets retrieval to disabled. OAuth, bearer, Basic, and mTLS credentials
 cannot opt in.
 
 ```sh
-fused-cli bucket secret set "MY_KEY=$MY_KEY" --bucket default --exportable
+fused-cli bucket set "MY_KEY=$MY_KEY" --bucket default --exportable
 fused-cli connect <service> --bucket default --type api_key
-fused-cli bucket secret list default --json
+fused-cli bucket show default --secrets --json
 fused-cli bucket secret exportable default <secret-id> --enabled=true
-fused-cli bucket secret get MY_KEY --bucket default
+fused-cli bucket get MY_KEY --bucket default
 fused-cli bucket secret reveal default <secret-id>
 fused-cli bucket secret reveal default <secret-id> --json
 fused-cli bucket secret exportable default <secret-id> --enabled=false
 ```
 
-Use the opaque ID from `bucket secret list`, which returns only metadata.
+Use the opaque ID from `bucket show <bucket> --secrets`, which returns only metadata.
 `reveal` deliberately prints plaintext with no added newline; `--json` emits a
 `value` field. Write and list commands never reveal values. Policy updates
 require `credentials.manage` on the bucket and do not require reveal authority.
