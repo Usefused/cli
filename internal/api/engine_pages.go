@@ -39,19 +39,6 @@ type BucketServiceSummaryPageResponse struct {
 	Total int                            `json:"total"`
 }
 
-type BucketSDKSummaryResponse struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	Active    bool   `json:"active"`
-	CreatedAt string `json:"created_at"`
-}
-
-type BucketSDKSummaryPageResponse struct {
-	Items []BucketSDKSummaryResponse `json:"items"`
-	Total int                        `json:"total"`
-}
-
 type AuthConnectionResponse struct {
 	ID                    string   `json:"id"`
 	BucketID              string   `json:"bucket_id"`
@@ -191,22 +178,6 @@ func (c *Client) ListBucketServicePage(bucketID string, opts PageOptions) (*Buck
 	`
 	var resp struct {
 		Page BucketServiceSummaryPageResponse `json:"bucketServicePage"`
-	}
-	err := c.EngineGraphQL(query, bucketPageVars(bucketID, opts), &resp)
-	return &resp.Page, err
-}
-
-func (c *Client) ListBucketSDKPage(bucketID string, opts PageOptions) (*BucketSDKSummaryPageResponse, error) {
-	query := `
-		query BucketSDKPage($bucketId: String!, $limit: Int!, $offset: Int!) {
-			bucketSDKPage(bucket_id: $bucketId, limit: $limit, offset: $offset) {
-				total
-				items { id name kind active created_at }
-			}
-		}
-	`
-	var resp struct {
-		Page BucketSDKSummaryPageResponse `json:"bucketSDKPage"`
 	}
 	err := c.EngineGraphQL(query, bucketPageVars(bucketID, opts), &resp)
 	return &resp.Page, err

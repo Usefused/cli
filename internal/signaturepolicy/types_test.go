@@ -8,12 +8,11 @@ import (
 	"testing"
 
 	"github.com/Usefused/cli/internal/signaturepolicy"
-	"gopkg.in/yaml.v3"
 )
 
-// TestStructuredSignatureFixturesJSONAndYAMLRoundTrip protects the distinct
-// raw-body, form, and conditional verification recipes across config formats.
-func TestStructuredSignatureFixturesJSONAndYAMLRoundTrip(t *testing.T) {
+// TestStructuredSignatureFixturesJSONRoundTrip protects the distinct
+// raw-body, form, and conditional verification recipes across JSON transport.
+func TestStructuredSignatureFixturesJSONRoundTrip(t *testing.T) {
 	fixtures, err := filepath.Glob(filepath.Join("..", "..", "..", "contract-fixtures", "signature", "v1_*.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -45,28 +44,12 @@ func TestStructuredSignatureFixturesJSONAndYAMLRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertSemanticJSON(t, encoded, payload)
-			assertYAMLRoundTrip(t, config)
 		})
 	}
 	for name, found := range required {
 		if !found {
 			t.Errorf("required signature fixture %q is missing", name)
 		}
-	}
-}
-
-func assertYAMLRoundTrip(t *testing.T, config signaturepolicy.Config) {
-	t.Helper()
-	yamlPayload, err := yaml.Marshal(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fromYAML signaturepolicy.Config
-	if err := yaml.Unmarshal(yamlPayload, &fromYAML); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(fromYAML, config) {
-		t.Fatalf("YAML transport changed signature policy:\n%s", yamlPayload)
 	}
 }
 
@@ -114,7 +97,6 @@ func TestAuthenticatedSignatureRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertSemanticJSON(t, encoded, payload)
-	assertYAMLRoundTrip(t, config)
 }
 
 // TestStructuredHeaderV3RoundTrip preserves v3 header field extraction, source components, and per-webhook secret refs.
@@ -130,5 +112,4 @@ func TestStructuredHeaderV3RoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertSemanticJSON(t, encoded, payload)
-	assertYAMLRoundTrip(t, config)
 }

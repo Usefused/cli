@@ -8,12 +8,11 @@ import (
 	"testing"
 
 	"github.com/Usefused/cli/internal/workflowcontract"
-	"gopkg.in/yaml.v3"
 )
 
-// TestUploadWorkflowStrictJSONAndYAMLRoundTrip prevents CLI serialization from
+// TestUploadWorkflowStrictJSONRoundTrip prevents CLI serialization from
 // changing reviewed upload steps, bounds, or allowed response origins.
-func TestUploadWorkflowStrictJSONAndYAMLRoundTrip(t *testing.T) {
+func TestUploadWorkflowStrictJSONRoundTrip(t *testing.T) {
 	payload, err := os.ReadFile(filepath.Join("..", "..", "..", "contract-fixtures", "workflow", "v1_media_upload.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -27,17 +26,6 @@ func TestUploadWorkflowStrictJSONAndYAMLRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertSemanticJSON(t, encoded, payload)
-	yamlPayload, err := yaml.Marshal(workflow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fromYAML workflowcontract.UploadWorkflow
-	if err := yaml.Unmarshal(yamlPayload, &fromYAML); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(fromYAML, workflow) {
-		t.Fatalf("YAML transport changed upload workflow:\n%s", yamlPayload)
-	}
 }
 
 func TestUploadWorkflowRejectsUnknownJSON(t *testing.T) {

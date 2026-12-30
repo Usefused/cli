@@ -82,96 +82,42 @@ func TestSearchEndpointsPageSendsLimitOffset(t *testing.T) {
 	}
 }
 
-// TestParsePromptIntentRequestsAppAndWebhookFields verifies the CLI consumes the Registry's complete prompt projection.
-func TestParsePromptIntentRequestsAppAndWebhookFields(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		var body struct {
-			Query string `json:"query"`
-		}
-		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
-			t.Fatalf("decode GraphQL request: %v", err)
-		}
-		for _, field := range []string{"kind", "webhook_requested", "endpoint_queries", "select_all_operations", "event_queries"} {
-			// The request must include every field needed to reject incompatible output kinds before mutation.
-			if !strings.Contains(body.Query, field) {
-				t.Fatalf("query does not contain %q: %s", field, body.Query)
-			}
-		}
-		writer.Header().Set("Content-Type", "application/json")
-		_, _ = writer.Write([]byte(`{"data":{"parseSDKIntent":{"kind":"sdk","name":"payments-sdk","language":"typescript","description":"Receive payments","webhook_requested":true,"services":[{"name":"stripe","endpoint_query":"","endpoint_queries":["createPayment","refund payment"],"select_all_operations":false,"event_queries":["payment succeeded","payment failed"]}]}}}`))
-	}))
-	defer server.Close()
-
-	intent, err := api.NewClient(server.URL, "fsk_test").ParsePromptIntent("create an SDK for Stripe payment events")
-	if err != nil {
-		t.Fatalf("ParsePromptIntent: %v", err)
-	}
-	if intent.Kind != "sdk" || !intent.WebhookRequested || len(intent.Services) != 1 || len(intent.Services[0].EndpointQueries) != 2 || intent.Services[0].SelectAllOperations || len(intent.Services[0].EventQueries) != 2 {
-		t.Fatalf("unexpected prompt intent: %#v", intent)
-	}
-}
-
-// TestWorkspaceWebhooksAndAppTokensUseEngineGraphQL verifies both reads share the Engine endpoint.
-func TestWorkspaceWebhooksAndAppTokensUseEngineGraphQL(t *testing.T) {
+// TestWorkspaceWebhooksUsesEngineGraphQL verifies workspace webhook reads target the Engine GraphQL endpoint.
+func TestWorkspaceWebhooksUsesEngineGraphQL(t *testing.T) {
 	var paths []string
 	var queries []string
-	srv := httptest.NewServer(workspaceAndTokenHandler(t, &paths, &queries))
-	defer srv.Close()
-
-	client := api.NewClient(srv.URL, "fsk_test")
-	if webhooks, err := client.ListWorkspaceWebhooks("svc-1"); err != nil || len(webhooks) != 1 {
-		t.Fatalf("ListWorkspaceWebhooks = %#v, %v", webhooks, err)
-	}
-	assertAppTokenLifecycleResponse(t, client)
-	assertEngineGraphQLPaths(t, paths, queries)
-}
-
-func assertAppTokenLifecycleResponse(t *testing.T, client *api.Client) {
-	t.Helper()
-	tokens, err := client.ListAppTokens("family-1")
-	if err != nil || len(tokens) != 1 {
-		t.Fatalf("ListAppTokens = %#v, %v", tokens, err)
-	}
-	token := tokens[0]
-	if token.LastUsedAt != nil || token.ExpiresAt == nil || token.Status != "revoked" || token.BindingMode != "fixed" {
-		t.Fatalf("token lifecycle = %#v", token)
-	}
-	if token.ExecutionCount != 4 || token.SessionCount != 2 || token.TerminatedAt == nil {
-		t.Fatalf("token usage = %#v", token)
-	}
-}
-
-// workspaceAndTokenHandler returns exact GraphQL fixtures for two neighboring reads.
-func workspaceAndTokenHandler(t *testing.T, paths, queries *[]string) http.HandlerFunc {
-	t.Helper()
-	return func(w http.ResponseWriter, r *http.Request) {
-		*paths = append(*paths, r.URL.Path)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
 		var body struct {
 			Query string `json:"query"`
 		}
+		// Reject malformed GraphQL requests before replying.
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode graphql body: %v", err)
 		}
-		*queries = append(*queries, body.Query)
+		queries = append(queries, body.Query)
 		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case strings.Contains(body.Query, "workspaceWebhooks"):
-			w.Write([]byte(`{"data":{"workspaceWebhooks":[{"label":"repo","slug":"slugaaaaaaaaaaaaaaaaa","created_at":"2026-07-21T00:00:00Z"}]}}`))
-		case strings.Contains(body.Query, "appTokens"):
-			if !strings.Contains(body.Query, "app_family_id: $appFamilyId") {
-				t.Fatalf("app token query is not family scoped: %s", body.Query)
-			}
-			w.Write([]byte(`{"data":{"appTokens":[{"id":"tok-1","app_family_id":"family-1","name":"agent","allow":["issues.list"],"binding_mode":"fixed","status":"revoked","expires_at":"2026-07-21T01:00:00Z","created_at":"2026-07-21T00:00:00Z","last_used_at":"","execution_count":4,"session_count":2,"issued_by_subject_id":"subject-1","terminated_at":"2026-07-21T02:00:00Z","termination_reason":"revoked"}]}}`))
-		default:
+		// Only workspaceWebhooks should be queried in this test.
+		if !strings.Contains(body.Query, "workspaceWebhooks") {
 			t.Fatalf("unexpected query: %s", body.Query)
 		}
+		_, _ = w.Write([]byte(`{"data":{"workspaceWebhooks":[{"label":"repo","slug":"slugaaaaaaaaaaaaaaaaa","created_at":"2026-07-21T00:00:00Z"}]}}`))
+	}))
+	defer srv.Close()
+
+	client := api.NewClient(srv.URL, "fsk_test")
+	// Verify the returned webhook entry decodes cleanly.
+	if webhooks, err := client.ListWorkspaceWebhooks("svc-1"); err != nil || len(webhooks) != 1 {
+		t.Fatalf("ListWorkspaceWebhooks = %#v, %v", webhooks, err)
 	}
+	assertEngineGraphQLPaths(t, paths, queries)
 }
 
-// assertEngineGraphQLPaths rejects a fallback to Registry GraphQL for either read.
+// assertEngineGraphQLPaths rejects a fallback to Registry GraphQL for Engine reads.
 func assertEngineGraphQLPaths(t *testing.T, paths, queries []string) {
 	t.Helper()
 	for _, path := range paths {
+		// Engine-owned reads must never silently hit Registry /graphql.
 		if path != "/engine/graphql" {
 			t.Fatalf("expected all reads to use /engine/graphql, paths=%#v queries=%#v", paths, queries)
 		}

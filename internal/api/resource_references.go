@@ -85,24 +85,6 @@ type AppServiceSummary struct {
 	WebhookCount  int    `json:"webhook_count"`
 }
 
-// MCPAppOperation identifies one callable operation in an immutable MCP version.
-type MCPAppOperation struct {
-	OperationID      string `json:"operation_id"`
-	Kind             string `json:"kind"`
-	ServiceID        string `json:"service_id"`
-	ServiceVersionID string `json:"service_version_id"`
-}
-
-// MCPAppOperationCatalogue is the complete exact-version operation allowlist returned by Engine.
-type MCPAppOperationCatalogue struct {
-	MCPID      string            `json:"mcp_id"`
-	VersionID  string            `json:"version_id"`
-	Name       string            `json:"name"`
-	Version    string            `json:"version"`
-	Operations []MCPAppOperation `json:"operations"`
-	Total      int               `json:"total"`
-}
-
 const appSummaryFields = `
 	app_family_id app_id name description version kind status created_at
 	target_language generator_version readme planned_deactivation_at
@@ -157,45 +139,17 @@ func (c *Client) ListAppServices(appID string) ([]AppServiceSummary, error) {
 	return response.Services, err
 }
 
-// ListMCPAppOperations reads the complete selected service operation catalogue for one exact MCP version.
-func (c *Client) ListMCPAppOperations(appID string) (*MCPAppOperationCatalogue, error) {
-	query := `query MCPAppOperations($appId: String!) {
-		mcpAppOperations(app_id: $appId) {
-			mcp_id version_id name version total
-			operations { operation_id kind service_id service_version_id }
-		}
-	}`
-	var response struct {
-		Catalogue MCPAppOperationCatalogue `json:"mcpAppOperations"`
-	}
-	err := c.EngineGraphQL(query, map[string]interface{}{"appId": appID}, &response)
-	return &response.Catalogue, err
-}
-
+// ResolveBucketReference resolves a bucket name or UUID via Engine GraphQL.
 func (c *Client) ResolveBucketReference(reference string) (string, error) {
 	return c.resolveResourceReference("bucketReference", reference)
 }
 
+// ResolveServiceReference resolves a service slug or UUID via Engine GraphQL.
 func (c *Client) ResolveServiceReference(reference string) (string, error) {
 	return c.resolveResourceReference("serviceReference", reference)
 }
 
-func (c *Client) ResolveSDKAppReference(reference, version string) (string, error) {
-	return c.resolveAppReference(reference, version, "sdk")
-}
-
-func (c *Client) ResolveMCPAppReference(reference, version string) (string, error) {
-	return c.resolveAppReference(reference, version, "mcp")
-}
-
-func (c *Client) ResolveSDKFamilyReference(reference string) (string, error) {
-	return c.resolveAppFamilyReference(reference, "sdk")
-}
-
-func (c *Client) ResolveMCPFamilyReference(reference string) (string, error) {
-	return c.resolveAppFamilyReference(reference, "mcp")
-}
-
+// resolveAppReference resolves an exact app version identity via Engine GraphQL.
 func (c *Client) resolveAppReference(reference, version, kind string) (string, error) {
 	query := `query ResolveAppReference($reference: String!, $version: String!, $kind: String!) {
 		appReference(reference: $reference, version: $version, kind: $kind) { id kind }

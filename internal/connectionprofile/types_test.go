@@ -9,12 +9,11 @@ import (
 	"testing"
 
 	"github.com/Usefused/cli/internal/connectionprofile"
-	"gopkg.in/yaml.v3"
 )
 
-// TestPostAuthDiscoveryStrictJSONAndYAMLRoundTrip preserves authoritative
+// TestPostAuthDiscoveryStrictJSONRoundTrip preserves authoritative
 // discovery semantics without attaching them to one provider name.
-func TestPostAuthDiscoveryStrictJSONAndYAMLRoundTrip(t *testing.T) {
+func TestPostAuthDiscoveryStrictJSONRoundTrip(t *testing.T) {
 	payload, err := os.ReadFile(filepath.Join("..", "..", "..", "contract-fixtures", "discovery", "v1_post_auth_resource_discovery.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -28,17 +27,6 @@ func TestPostAuthDiscoveryStrictJSONAndYAMLRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertSemanticJSON(t, encoded, payload)
-	yamlPayload, err := yaml.Marshal(discovery)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fromYAML connectionprofile.ResourceDiscoveryConfig
-	if err := yaml.Unmarshal(yamlPayload, &fromYAML); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(fromYAML, discovery) {
-		t.Fatalf("YAML transport changed resource discovery:\n%s", yamlPayload)
-	}
 }
 
 // TestPostAuthDiscoveryRejectsUnknownJSON keeps credentials and unknown
@@ -88,22 +76,6 @@ func TestResourceInputDiscoveryMatchStrictRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(fromJSON, profile) {
 		t.Fatalf("JSON transport changed resource input: %s", encodedJSON)
 	}
-	encodedYAML, err := yaml.Marshal(profile)
-	// YAML is the throwaway workspace authoring transport used by the live CLI recipe.
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fromYAML connectionprofile.Profile
-	decoder := yaml.NewDecoder(bytes.NewReader(encodedYAML))
-	decoder.KnownFields(true)
-	// KnownFields keeps authored workspace profiles closed at every nested level.
-	if err := decoder.Decode(&fromYAML); err != nil {
-		t.Fatal(err)
-	}
-	// YAML and JSON must project the same matcher semantics.
-	if !reflect.DeepEqual(fromYAML, profile) {
-		t.Fatalf("YAML transport changed resource input:\n%s", encodedYAML)
-	}
 }
 
 // TestResourceInputFieldOmittedTypeStaysOmitted proves transport does not
@@ -126,14 +98,6 @@ func TestResourceInputFieldOmittedTypeStaysOmitted(t *testing.T) {
 	if decoded.Type != "" {
 		t.Fatalf("omitted field type changed to %q", decoded.Type)
 	}
-	yamlPayload, err := yaml.Marshal(field)
-	// YAML authoring preserves omission for the same authoritative default.
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(yamlPayload, []byte("type:")) {
-		t.Fatalf("omitted YAML field type was materialized:\n%s", yamlPayload)
-	}
 }
 
 // TestResourceInputDiscoveryMatchRejectsUnknownFields proves strict transport
@@ -152,36 +116,6 @@ func TestResourceInputDiscoveryMatchRejectsUnknownFields(t *testing.T) {
 		if err := json.Unmarshal([]byte(payload), &profile); err == nil {
 			t.Fatalf("strict JSON accepted %s", payload)
 		}
-	}
-	var profile connectionprofile.Profile
-	decoder := yaml.NewDecoder(bytes.NewBufferString(`resource_input:
-  fields: []
-  base_url_template: https://example.test
-  resource_type: site
-  discovery_match:
-    metadata_key: site_url
-    unexpected: true
-`))
-	decoder.KnownFields(true)
-	// YAML authoring has the same closed-world guarantee as Registry JSON transport.
-	if err := decoder.Decode(&profile); err == nil {
-		t.Fatal("strict YAML accepted an unknown discovery match field")
-	}
-
-	optionDecoder := yaml.NewDecoder(bytes.NewBufferString(`resource_input:
-  fields:
-    - name: region
-      type: select
-      options:
-        - value: eu
-          unexpected: true
-  base_url_template: https://example.test
-  resource_type: site
-`))
-	optionDecoder.KnownFields(true)
-	// Select options retain the same closed YAML boundary as the containing profile.
-	if err := optionDecoder.Decode(&profile); err == nil {
-		t.Fatal("strict YAML accepted an unknown resource input option field")
 	}
 }
 

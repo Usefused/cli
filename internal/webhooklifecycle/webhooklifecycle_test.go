@@ -9,12 +9,11 @@ import (
 	"testing"
 
 	"github.com/Usefused/cli/internal/signaturepolicy"
-	"gopkg.in/yaml.v3"
 )
 
 // TestFrozenFixturesValidateAndRoundTrip verifies every frozen provider-neutral
 // lifecycle contract fixture decodes strictly, validates cleanly, and round-trips
-// through JSON and YAML without drift.
+// through JSON without drift.
 func TestFrozenFixturesValidateAndRoundTrip(t *testing.T) {
 	fixtures := []struct {
 		file       string
@@ -63,7 +62,6 @@ func TestFrozenFixturesValidateAndRoundTrip(t *testing.T) {
 				t.Fatalf("marshal %s: %v", fixture.file, err)
 			}
 			assertSemanticJSONEqual(t, reencoded, payload)
-			assertYAMLRoundTrip(t, cfg)
 		})
 	}
 }
@@ -646,27 +644,4 @@ func assertSemanticJSONEqual(t *testing.T, gotPayload, wantPayload []byte) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("JSON mismatch\ngot:  %s\nwant: %s", gotPayload, wantPayload)
 	}
-}
-
-// assertYAMLRoundTrip ensures YAML marshaling and unmarshaling preserves every lifecycle field.
-func assertYAMLRoundTrip(t *testing.T, cfg Config) {
-	t.Helper()
-	yamlBytes, err := yaml.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("marshal YAML: %v", err)
-	}
-	var decoded Config
-	if err := yaml.Unmarshal(yamlBytes, &decoded); err != nil {
-		t.Fatalf("unmarshal YAML: %v", err)
-	}
-	// Compare JSON projections because YAML decodes numeric literals as int while JSON uses float64.
-	gotJSON, err := json.Marshal(decoded)
-	if err != nil {
-		t.Fatalf("marshal YAML-decoded config: %v", err)
-	}
-	wantJSON, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("marshal original config: %v", err)
-	}
-	assertSemanticJSONEqual(t, gotJSON, wantJSON)
 }

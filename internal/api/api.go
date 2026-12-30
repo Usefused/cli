@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -143,6 +142,22 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 		return nil, safeControlPlaneTransportError(err)
 	}
 	return resp, nil
+}
+
+// doRequestWithoutRedirect prevents the control credential from crossing an Engine redirect boundary.
+func (c *Client) doRequestWithoutRedirect(request *http.Request) (*http.Response, error) {
+	client := *c.HTTP
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		// X-API-Key is a custom header and Go does not classify it as redirect-sensitive.
+		return http.ErrUseLastResponse
+	}
+	response, err := client.Do(request)
+	// The redirect boundary stays strict, while genuine transport failures share
+	// the same URL-hiding typed contract as other control-plane requests.
+	if err != nil {
+		return nil, safeControlPlaneTransportError(err)
+	}
+	return response, nil
 }
 
 // safeControlPlaneTransportError hides transport internals while retaining the
@@ -506,6 +521,7 @@ var serverDetailRedactions = []struct {
 	{regexp.MustCompile(`(?i)("?(?:access_token|refresh_token|token|client_secret|password|api_key|apikey|private_key|client_key|credential|secret|authorization)"?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)`), "${1}[redacted]"},
 	{regexp.MustCompile(`(?i)\b(?:https?|postgres(?:ql)?):\/\/[^\s"'<>]+`), "[redacted URL]"},
 	{regexp.MustCompile(`(?i)\bfsk_[a-z0-9._~-]+`), "[redacted token]"},
+	{regexp.MustCompile(`(?i)\bfused-(?:tok|sub)-[a-z0-9._~-]+`), "[redacted token]"},
 }
 
 var errorMetadataTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_.:/+\-]+$`)
@@ -524,7 +540,7 @@ func redactServerDetail(value string) string {
 func containsCredentialMaterial(value string) bool {
 	lower := strings.ToLower(value)
 	markers := []string{
-		"fsk_", "-----begin ", "authorization:", "authorization=",
+		"fsk_", "fused-tok-", "fused-sub-", "-----begin ", "authorization:", "authorization=",
 		"http://", "https://", "postgres://", "postgresql://",
 		"access_token=", `"access_token":`, "refresh_token=", `"refresh_token":`, "token=", `"token":`,
 		"client_secret=", `"client_secret":`, "password=", `"password":`,
@@ -532,6 +548,7 @@ func containsCredentialMaterial(value string) bool {
 		"client_key=", `"client_key":`, "credential=", `"credential":`, "secret=", `"secret":`,
 	}
 	for _, marker := range markers {
+		// Any recognized secret prefix or credential assignment disqualifies metadata from display.
 		if strings.Contains(lower, marker) {
 			return true
 		}
@@ -753,12 +770,15 @@ func permissionAction(permission string) string {
 	return "complete this action for"
 }
 
+// safeAuthorizationValue admits only bounded control-free authorization labels without credential markers.
 func safeAuthorizationValue(value string) string {
 	value = strings.TrimSpace(value)
-	if value == "" || len(value) > 128 || strings.Contains(strings.ToLower(value), "fsk_") {
+	// Reject empty, oversized, or credential-bearing strings (including fsk_, fused-tok-, and fused-sub-).
+	if value == "" || len(value) > 128 || containsCredentialMaterial(value) {
 		return ""
 	}
 	for _, char := range value {
+		// Control characters could spoof terminal formatting and invalidate the complete authorization field.
 		if unicode.IsControl(char) {
 			return ""
 		}
@@ -1072,8 +1092,10 @@ type WorkspaceService struct {
 	// Already provider-qualified ("@provider/slug") for services this
 	// account doesn't own, since a bare slug is only unique per-account.
 	ServiceSlug string `json:"service_slug"`
-	AddedBy     string `json:"added_by"`
-	CreatedAt   string `json:"created_at"`
+	// OwnerTeam optionally carries the workspace team lock when returned by Engine so service sync can refresh it.
+	OwnerTeam string `json:"owner_team,omitempty"`
+	AddedBy   string `json:"added_by"`
+	CreatedAt string `json:"created_at"`
 }
 
 type WorkspaceServiceVersion struct {
@@ -1093,8 +1115,8 @@ type WorkspaceConnectionProfile struct {
 	RegistryProfileID string `json:"registry_profile_id"`
 	Provenance        string `json:"provenance"`
 	// IsPublic mirrors whether this profile was published to the Registry via
-	// connection_profiles[*].public: true, so sync can round-trip that intent
-	// back into workspace.yaml instead of dropping it on the next sync.
+	// connectionProfiles[*].public: true, so service sync can round-trip that intent
+	// back into fused/services/*.ts instead of dropping it on the next sync.
 	IsPublic bool           `json:"is_public"`
 	Profile  map[string]any `json:"profile"`
 }
@@ -1782,6 +1804,27 @@ func ServiceLookupName(ref string) string {
 	return ParseServiceReference(ref).Slug
 }
 
+// ValidServiceSlugReference mirrors Engine's public fixed-binding grammar so
+// the CLI can reject malformed or UUID identities before issuing a token.
+func ValidServiceSlugReference(reference string) bool {
+	reference = strings.TrimSpace(reference)
+	// Reject blank, whitespace, or comma-bearing references that could split fixed-binding tuples.
+	if reference == "" || strings.ContainsAny(reference, " \t\r\n,") {
+		return false
+	}
+	// Fixed bindings require a human-readable slug rather than a raw UUID.
+	if _, err := uuid.Parse(reference); err == nil {
+		return false
+	}
+	// Unqualified slugs cannot contain path separators.
+	if !strings.HasPrefix(reference, "@") {
+		return !strings.Contains(reference, "/")
+	}
+	remainder := reference[1:]
+	slash := strings.IndexByte(remainder, '/')
+	return slash > 0 && slash < len(remainder)-1 && !strings.Contains(remainder[slash+1:], "/")
+}
+
 const serviceSearchGraphQLFields = `
 		id
 		name
@@ -1919,123 +1962,29 @@ func (c *Client) FetchWebhooks(serviceID, version string) ([]Webhook, error) {
 	return resp.Service.Webhooks, err
 }
 
-type IntentService struct {
-	Name                string   `json:"name"`
-	EndpointQuery       string   `json:"endpoint_query"`
-	EndpointQueries     []string `json:"endpoint_queries"`
-	SelectAllOperations bool     `json:"select_all_operations"`
-	EventQueries        []string `json:"event_queries"`
+// CapabilityAppPlanAction describes one human-readable planned mutation returned by POST /unified-app-config/plan.
+type CapabilityAppPlanAction struct {
+	Type    string `json:"type"`
+	Target  string `json:"target"`
+	Summary string `json:"summary"`
 }
 
-type IntentPayload struct {
-	Clarification    string          `json:"clarification"`
-	Action           string          `json:"action"`
-	Target           string          `json:"target"`
-	Sequential       bool            `json:"sequential"`
-	Kind             string          `json:"kind"`
-	Name             string          `json:"name"`
-	Language         string          `json:"language"`
-	Description      string          `json:"description"`
-	WebhookRequested bool            `json:"webhook_requested"`
-	Services         []IntentService `json:"services"`
-}
-
-// ParseSDKIntent retains the original SDK-only projection for compatibility with the dormant cart workflow.
-func (c *Client) ParseSDKIntent(q string) (*IntentPayload, error) {
-	query := `
-		query ParseSDKIntent($q: String!) {
-			parseSDKIntent(q: $q) {
-				services {
-					name
-					endpoint_query
-				}
-			}
-		}
-	`
-	var resp struct {
-		ParseSDKIntent IntentPayload `json:"parseSDKIntent"`
-	}
-	err := c.GraphQL(query, map[string]any{"q": q}, &resp)
-	if err != nil {
-		return nil, err
-	}
-	return &resp.ParseSDKIntent, nil
-}
-
-// ParsePromptIntent preserves the context-free entry point for app discovery.
-func (c *Client) ParsePromptIntent(q string) (*IntentPayload, error) {
-	return c.ParsePromptIntentWithContext(q, "")
-}
-
-// ParsePromptIntentWithContext supplies only app identity and service names when interpreting an existing app update.
-func (c *Client) ParsePromptIntentWithContext(q, appContext string) (*IntentPayload, error) {
-	query := `
-		query ParsePromptIntent($q: String!, $appContext: String!) {
-			parseSDKIntent(q: $q, appContext: $appContext) {
-				clarification
-				action
-				target
-				sequential
-				kind
-				name
-				language
-				description
-				webhook_requested
-				services {
-					name
-					endpoint_query
-					endpoint_queries
-					select_all_operations
-					event_queries
-				}
-			}
-		}
-	`
-	var resp struct {
-		ParsePromptIntent IntentPayload `json:"parseSDKIntent"`
-	}
-	err := c.GraphQL(query, map[string]any{"q": q, "appContext": appContext}, &resp)
-	// Registry parsing failures must remain distinguishable from a valid empty intent.
-	if err != nil {
-		return nil, err
-	}
-	return &resp.ParsePromptIntent, nil
-}
-
-// DownloadSDK leaves successful package bytes uncapped while bounding only an
-// Engine error response before parsing it.
-func (c *Client) DownloadSDK(appID string) ([]byte, error) {
-	req, err := http.NewRequest("GET", c.BaseURL+"/sdks/"+appID+"/download", nil)
-	if err != nil {
-		return nil, err
-	}
-	if c.APIKey != "" {
-		req.Header.Set("x-api-key", c.APIKey)
-	}
-
-	resp, err := c.doRequest(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		respBody := readBoundedHTTPErrorBody(resp.Body)
-		return nil, fmt.Errorf("download failed (HTTP %d): %w", resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
-	}
-
-	return io.ReadAll(resp.Body)
-}
-
+// SDKConfigPlanResponse carries the Engine plan receipt, structured change summary, and optional Capability App diff details.
 type SDKConfigPlanResponse struct {
-	PlanID              string                  `json:"plan_id"`
-	OwnerType           string                  `json:"owner_type"`
-	ConfigKey           string                  `json:"config_key"`
-	SourceHash          string                  `json:"source_hash"`
-	Summary             map[string]any          `json:"summary"`
-	Notifications       NotificationInbox       `json:"notifications"`
-	CredentialReadiness *CredentialReadiness    `json:"credential_readiness,omitempty"`
-	RequiredPermissions []PermissionRequirement `json:"required_permissions"`
+	PlanID              string                    `json:"plan_id"`
+	PlanRevision        int                       `json:"plan_revision,omitempty"`
+	OwnerType           string                    `json:"owner_type"`
+	ConfigKey           string                    `json:"config_key"`
+	SourceHash          string                    `json:"source_hash"`
+	BundleDigest        string                    `json:"bundle_digest,omitempty"`
+	Entries             []string                  `json:"entries,omitempty"`
+	Actions             []CapabilityAppPlanAction `json:"actions,omitempty"`
+	Warnings            []string                  `json:"warnings,omitempty"`
+	Blockers            []string                  `json:"blockers,omitempty"`
+	Summary             map[string]any            `json:"summary"`
+	Notifications       NotificationInbox         `json:"notifications"`
+	CredentialReadiness *CredentialReadiness      `json:"credential_readiness,omitempty"`
+	RequiredPermissions []PermissionRequirement   `json:"required_permissions"`
 }
 
 // CredentialReadiness describes mutable provider material that is absent but
@@ -2127,84 +2076,59 @@ type AppliedWebhookConfig struct {
 	Slug       string `json:"slug"`
 }
 
+// DesiredConfigPlanIntent carries the config key and serialized Capability App document for POST /unified-app-config/plan.
 type DesiredConfigPlanIntent struct {
-	SourceHash    string
-	ConfigKey     string
-	OwnerTeamSlug string
-	Config        json.RawMessage
+	ConfigKey string
+	Config    json.RawMessage
 }
 
-// PlanSDKConfig sends SDK/API desired state through the shared app plan client
-// while preserving the SDK-specific Engine route.
-func (c *Client) PlanSDKConfig(intent DesiredConfigPlanIntent) (*SDKConfigPlanResponse, error) {
-	return c.planDesiredConfig("sdk", intent)
-}
-
-// PlanUnifiedAppConfig pins hosted TypeScript provenance through the distinct Unified App route.
+// PlanUnifiedAppConfig pins hosted Capability App provenance through the Unified App plan route.
 func (c *Client) PlanUnifiedAppConfig(intent DesiredConfigPlanIntent) (*SDKConfigPlanResponse, error) {
 	// The HTTP route uses a hyphen while the persisted config kind uses an underscore.
 	return c.planDesiredConfig("unified-app", intent)
 }
 
-// PlanMCPConfig plans an Engine runtime without invoking Registry generation.
-func (c *Client) PlanMCPConfig(intent DesiredConfigPlanIntent) (*SDKConfigPlanResponse, error) {
-	return c.planDesiredConfig("mcp", intent)
-}
-
-// PlanWebhookConfig plans a kind: webhook config through the same shared
-// route pattern SDK/MCP use ("/webhook-config/plan"). The response has no
-// notifications field (only workspace/SDK/MCP applies can affect other
-// apps) -- SDKConfigPlanResponse.Notifications just decodes to its zero
-// value, same as reusing this helper already does for any response shape
-// that omits a field the shared struct declares.
-func (c *Client) PlanWebhookConfig(intent DesiredConfigPlanIntent) (*SDKConfigPlanResponse, error) {
-	return c.planDesiredConfig("webhook", intent)
-}
-
-// planDesiredConfig keeps SDK and MCP command behavior identical while the
-// Engine routes each kind to its distinct executor.
+// planDesiredConfig sends a strict Capability App plan envelope (`config_key` + `config`) matching Engine's DisallowUnknownFields contract.
 func (c *Client) planDesiredConfig(kind string, intent DesiredConfigPlanIntent) (*SDKConfigPlanResponse, error) {
 	reqBody := map[string]any{
-		"source_hash": intent.SourceHash,
-		"config_key":  intent.ConfigKey,
-		"config":      intent.Config,
+		"config": intent.Config,
 	}
-	// Omission makes the authenticated subject the owner. A team is only
-	// selected explicitly, by stable slug, and apply never accepts an override.
-	if intent.OwnerTeamSlug != "" {
-		reqBody["owner_team"] = intent.OwnerTeamSlug
+	// Include config_key only when set; owner_team lives inside config and source_hash is computed canonically by Engine.
+	if strings.TrimSpace(intent.ConfigKey) != "" {
+		reqBody["config_key"] = intent.ConfigKey
 	}
 	body, err := json.Marshal(reqBody)
+	// Reject serialization failures before constructing an HTTP request.
 	if err != nil {
 		return nil, err
 	}
 
 	req, err := http.NewRequest("POST", c.BaseURL+"/"+kind+"-config/plan", bytes.NewBuffer(body))
+	// Reject invalid Engine URLs before sending network traffic.
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Attach the saved control credential when configured.
 	if c.APIKey != "" {
 		req.Header.Set("x-api-key", c.APIKey)
 	}
 
 	resp, err := c.doRequest(req)
+	// Transport failures remain typed and secret-safe.
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
+	// Bound error payloads before parsing Engine's structured error envelope.
 	if resp.StatusCode >= 400 {
 		respBody := readBoundedHTTPErrorBody(resp.Body)
-		failureResource := kind
-		// The SDK route carries both generated SDKs and direct APIs, so its transport context must not claim either public mode.
-		if kind == "sdk" {
-			failureResource = "app"
-		}
-		return nil, fmt.Errorf("plan %s config failed (HTTP %d): %w", failureResource, resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
+		return nil, fmt.Errorf("plan %s config failed (HTTP %d): %w", kind, resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
 	}
 
 	var out SDKConfigPlanResponse
+	// Malformed success envelopes cannot authorize a subsequent apply.
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
@@ -2265,135 +2189,62 @@ func (c *Client) PlanWorkspaceConfigWithRemovals(sourceHash, configKey string, c
 	return &out, nil
 }
 
+// SDKConfigApplyResponse carries the confirmed Engine receipt for an applied Capability App plan.
 type SDKConfigApplyResponse struct {
-	Status           string           `json:"status"`
-	GenerationStatus string           `json:"generation_status"`
-	PlanID           string           `json:"plan_id"`
-	AppFamilyID      string           `json:"app_family_id"`
-	AppID            string           `json:"app_id"`
-	JobID            string           `json:"job_id"`
-	ExecutionToken   string           `json:"execution_token"`
-	HostedMCP        bool             `json:"hosted_mcp,omitempty"`
-	MCPTransportURLs MCPTransportURLs `json:"mcp_transport_urls,omitempty"`
-}
-
-// SDKGenerationStatusResponse reports Engine-owned progress for one immutable SDK version.
-type SDKGenerationStatusResponse struct {
 	Status      string `json:"status"`
-	AppID       string `json:"app_id"`
+	PlanID      string `json:"plan_id"`
 	AppFamilyID string `json:"app_family_id"`
-	JobID       string `json:"job_id"`
+	AppID       string `json:"app_id"`
 }
 
-// GetSDKGenerationStatus reads generation progress from Engine so callers never depend on a Registry job stream.
-func (c *Client) GetSDKGenerationStatus(appID string) (*SDKGenerationStatusResponse, error) {
-	appID = strings.TrimSpace(appID)
-	// A missing immutable version identity cannot address an Engine-owned generation.
-	if appID == "" {
-		return nil, errors.New("SDK version ID is required")
-	}
-	req, err := http.NewRequest(http.MethodGet, c.BaseURL+"/sdk-config/generation/"+url.PathEscape(appID), nil)
-	// Request construction failures happen before any status read reaches Engine.
-	if err != nil {
-		return nil, err
-	}
-	// Generation status is protected by the same control credential as SDK apply.
-	if c.APIKey != "" {
-		req.Header.Set("x-api-key", c.APIKey)
-	}
-	resp, err := c.doRequest(req)
-	// Transport failures remain distinguishable from a terminal generation failure.
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	// Engine's bounded error envelope remains authoritative for status-read failures.
-	if resp.StatusCode >= 400 {
-		respBody := readBoundedHTTPErrorBody(resp.Body)
-		return nil, fmt.Errorf("get SDK generation status failed (HTTP %d): %w", resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
-	}
-	var out SDKGenerationStatusResponse
-	// A malformed success cannot prove package readiness and must fail closed.
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode SDK generation status: %w", err)
-	}
-	return &out, nil
+// ApplyUnifiedAppConfig publishes one hosted Capability App version using default revision 1.
+func (c *Client) ApplyUnifiedAppConfig(planID, sourceHash string) (*SDKConfigApplyResponse, error) {
+	// Default to revision 1 when the caller did not capture an explicit Engine plan_revision.
+	return c.ApplyUnifiedAppConfigWithRevision(planID, 1, sourceHash)
 }
 
-type MCPConfigApplyResponse struct {
-	Status           string           `json:"status"`
-	PlanID           string           `json:"plan_id"`
-	ConfigKey        string           `json:"config_key"`
-	AppFamilyID      string           `json:"app_family_id"`
-	AppID            string           `json:"app_id"`
-	DefaultTransport string           `json:"default_transport"`
-	TransportURLs    MCPTransportURLs `json:"transport_urls"`
-	Stable           bool             `json:"stable"`
-	StableVersionID  string           `json:"stable_version_id"`
-	ExecutionToken   string           `json:"execution_token"`
-}
-
-// WebhookConfigApplyResponse mirrors webhookConfigApplyResponse
-// (engine-release/internal/engine/api/webhook_config_handlers.go) -- kind: webhook
-// produces no runtime/package/token, just the set of registrations it
-// reconciled.
-type WebhookConfigApplyResponse struct {
-	Status        string                      `json:"status"`
-	PlanID        string                      `json:"plan_id"`
-	ConfigKey     string                      `json:"config_key"`
-	Name          string                      `json:"name"`
-	Registrations []WebhookConfigRegistration `json:"registrations"`
-}
-
-type WebhookConfigRegistration struct {
-	Service     string `json:"service"`
-	Slug        string `json:"slug"`
-	CallbackURL string `json:"callback_url,omitempty"`
-}
-
-// ApplySDKConfig may return a plaintext execution token only when Engine first
-// creates the SDK/API family. Callers must surface it without retaining it.
-// skipToken tells Engine not to auto-issue that first token at all, for
-// callers who intend to mint their own via GenerateAppToken.
-func (c *Client) ApplySDKConfig(planID, sourceHash string, skipToken bool) (*SDKConfigApplyResponse, error) {
-	return c.applyAppConfig("sdk", planID, sourceHash, skipToken)
-}
-
-// ApplyUnifiedAppConfig publishes one hosted App version without requesting Registry SDK generation.
-func (c *Client) ApplyUnifiedAppConfig(planID, sourceHash string, skipToken bool) (*SDKConfigApplyResponse, error) {
+// ApplyUnifiedAppConfigWithRevision publishes one hosted Capability App version pinned to its exact plan revision and source hash.
+func (c *Client) ApplyUnifiedAppConfigWithRevision(planID string, planRevision int, sourceHash string) (*SDKConfigApplyResponse, error) {
+	// Ensure a positive plan revision matching Engine's strict capabilityAppApplyRequest contract.
+	if planRevision <= 0 {
+		planRevision = 1
+	}
 	// Apply must address the same named route used when the plan was created.
-	return c.applyAppConfig("unified-app", planID, sourceHash, skipToken)
+	return c.applyAppConfig("unified-app", planID, planRevision, sourceHash)
 }
 
-// applyAppConfig sends the same immutable plan receipt to its kind-specific Engine route.
-func (c *Client) applyAppConfig(kind, planID, sourceHash string, skipToken bool) (*SDKConfigApplyResponse, error) {
+// applyAppConfig sends the immutable plan receipt to its Engine apply route without auto-retrying uncertain mutations.
+func (c *Client) applyAppConfig(kind, planID string, planRevision int, sourceHash string) (*SDKConfigApplyResponse, error) {
 	reqBody := map[string]any{
-		"plan_id":     planID,
-		"source_hash": sourceHash,
-	}
-	if skipToken {
-		reqBody["skip_token"] = true
+		"plan_id":       planID,
+		"plan_revision": planRevision,
+		"source_hash":   sourceHash,
 	}
 	body, err := json.Marshal(reqBody)
+	// Reject serialization failures locally before issuing any network request.
 	if err != nil {
 		return nil, err
 	}
 
 	req, err := http.NewRequest("POST", c.BaseURL+"/"+kind+"-config/apply", bytes.NewBuffer(body))
+	// Reject malformed Engine URLs before contacting the remote host.
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Attach the saved control credential when configured.
 	if c.APIKey != "" {
 		req.Header.Set("x-api-key", c.APIKey)
 	}
 
 	resp, err := c.doRequest(req)
+	// Propagate transport failures without retrying a potentially committed mutation.
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
+	// Project non-2xx responses through Engine's bounded structured error parser.
 	if resp.StatusCode >= 400 {
 		respBody := readBoundedHTTPErrorBody(resp.Body)
 		return nil, fmt.Errorf("apply app config failed (HTTP %d): %w", resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
@@ -2403,80 +2254,14 @@ func (c *Client) applyAppConfig(kind, planID, sourceHash string, skipToken bool)
 	// A malformed success body arrives after Engine accepted the mutation request, so decoding failure cannot prove non-commit.
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, &APIError{
-			Code: "sdk_apply_response_invalid", Message: "Fused returned an invalid app apply response",
+			Code: "app_apply_response_invalid", Message: "Fused returned an invalid app apply response",
 			Category: "indeterminate", Retryable: false, Phase: "apply",
 			OperationID: safeErrorMetadataToken(planID), CommitState: "unknown", cause: err,
 		}
 	}
-	return &out, nil
-}
-
-// ApplyMCPConfig activates the resolved Engine scope and returns its plaintext
-// execution token only when the runtime is first created. skipToken tells
-// Engine not to auto-issue that first token at all, for callers who intend
-// to mint their own via GenerateAppToken.
-func (c *Client) ApplyMCPConfig(planID, sourceHash string, skipToken bool) (*MCPConfigApplyResponse, error) {
-	reqBody := map[string]any{"plan_id": planID, "source_hash": sourceHash}
-	if skipToken {
-		reqBody["skip_token"] = true
-	}
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequest("POST", c.BaseURL+"/mcp-config/apply", bytes.NewBuffer(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.APIKey != "" {
-		req.Header.Set("x-api-key", c.APIKey)
-	}
-	resp, err := c.doRequest(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		respBody := readBoundedHTTPErrorBody(resp.Body)
-		return nil, fmt.Errorf("apply mcp config failed (HTTP %d): %w", resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
-	}
-	var out MCPConfigApplyResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// ApplyWebhookConfig reconciles a kind: webhook config's registrations.
-// Unlike SDK/MCP there is no generated package or token -- the response is
-// just the set of (service, slug) rows the Engine just wrote.
-func (c *Client) ApplyWebhookConfig(planID, sourceHash string) (*WebhookConfigApplyResponse, error) {
-	reqBody := map[string]any{"plan_id": planID, "source_hash": sourceHash}
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequest("POST", c.BaseURL+"/webhook-config/apply", bytes.NewBuffer(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.APIKey != "" {
-		req.Header.Set("x-api-key", c.APIKey)
-	}
-	resp, err := c.doRequest(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		respBody := readBoundedHTTPErrorBody(resp.Body)
-		return nil, fmt.Errorf("apply webhook config failed (HTTP %d): %w", resp.StatusCode, newHTTPError(resp.StatusCode, respBody))
-	}
-	var out WebhookConfigApplyResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
+	// Preserve the submitted plan_id when Engine omits plan_id from its apply confirmation body.
+	if out.PlanID == "" {
+		out.PlanID = planID
 	}
 	return &out, nil
 }
@@ -2591,6 +2376,7 @@ type SpecImportPlanRequest struct {
 	Slug               string  `json:"slug"`
 	Version            string  `json:"version,omitempty"`
 	DestinationVersion string  `json:"destination_version,omitempty"`
+	SourceFormat       string  `json:"source_format,omitempty"`
 	SourceURL          string  `json:"source_url,omitempty"`
 	SourceContent      string  `json:"source_content,omitempty"`
 	OverlayContent     *string `json:"overlay_content,omitempty"`

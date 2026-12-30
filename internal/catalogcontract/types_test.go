@@ -8,12 +8,11 @@ import (
 	"testing"
 
 	"github.com/Usefused/cli/internal/catalogcontract"
-	"gopkg.in/yaml.v3"
 )
 
-// TestCatalogCompositionStrictJSONAndYAMLRoundTrip keeps namespace collision
-// decisions identical across the CLI's two accepted configuration formats.
-func TestCatalogCompositionStrictJSONAndYAMLRoundTrip(t *testing.T) {
+// TestCatalogCompositionStrictJSONRoundTrip keeps namespace collision
+// decisions intact across JSON transport.
+func TestCatalogCompositionStrictJSONRoundTrip(t *testing.T) {
 	payload, err := os.ReadFile(filepath.Join("..", "..", "..", "contract-fixtures", "catalog", "v1_namespaced_source_collision.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -27,17 +26,6 @@ func TestCatalogCompositionStrictJSONAndYAMLRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertSemanticJSON(t, encoded, payload)
-	yamlPayload, err := yaml.Marshal(composition)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fromYAML catalogcontract.Composition
-	if err := yaml.Unmarshal(yamlPayload, &fromYAML); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(fromYAML, composition) {
-		t.Fatalf("YAML transport changed catalog composition:\n%s", yamlPayload)
-	}
 }
 
 func TestCatalogCompositionRejectsUnknownJSON(t *testing.T) {

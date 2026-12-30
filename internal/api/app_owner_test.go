@@ -8,11 +8,14 @@ import (
 	"testing"
 )
 
-func TestAppPlansSendOwnerTeamOnlyAtPlanTime(t *testing.T) {
+// TestAppPlansSendStrictEnvelopeWithOwnerTeamInsideConfig verifies POST /unified-app-config/plan sends strictly
+// {"config_key", "config"} (with owner_team inside config and no top-level owner_team or source_hash) and apply sends plan_revision.
+func TestAppPlansSendStrictEnvelopeWithOwnerTeamInsideConfig(t *testing.T) {
 	const ownerTeamSlug = "platform"
-	requests := make([]map[string]any, 0, 6)
+	requests := make([]map[string]any, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
+		// Reject malformed request bodies before recording wire assertions.
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode %s: %v", r.URL.Path, err)
 		}
@@ -23,171 +26,123 @@ func TestAppPlansSendOwnerTeamOnlyAtPlanTime(t *testing.T) {
 	defer server.Close()
 
 	client := NewClient(server.URL, "fsk_test")
-	intent := DesiredConfigPlanIntent{SourceHash: "hash", ConfigKey: "sdk:test:1", OwnerTeamSlug: ownerTeamSlug, Config: json.RawMessage(`{"kind":"sdk"}`)}
-	_, err := client.PlanSDKConfig(intent)
+	intent := DesiredConfigPlanIntent{
+		ConfigKey: "unified_app:test:1.0.0",
+		Config:    json.RawMessage(`{"apiVersion":"fused/v1","kind":"unified_app","name":"test","version":"1.0.0","owner_team":"` + ownerTeamSlug + `"}`),
+	}
+	planResp, err := client.PlanUnifiedAppConfig(intent)
 	requireAppTestNoError(t, err)
-	_, err = client.PlanMCPConfig(intent)
-	requireAppTestNoError(t, err)
-	_, err = client.PlanWebhookConfig(intent)
-	requireAppTestNoError(t, err)
-	_, err = client.ApplySDKConfig("plan-1", "hash", false)
-	requireAppTestNoError(t, err)
-	_, err = client.ApplyMCPConfig("plan-1", "hash", false)
-	requireAppTestNoError(t, err)
-	_, err = client.ApplyWebhookConfig("plan-1", "hash")
+	// Plan response must decode plan_revision cleanly.
+	if planResp.PlanRevision != 2 {
+		t.Fatalf("PlanRevision = %d, want 2", planResp.PlanRevision)
+	}
+	_, err = client.ApplyUnifiedAppConfigWithRevision("plan-1", planResp.PlanRevision, "hash")
 	requireAppTestNoError(t, err)
 
-	for index, request := range requests {
-		_, hasOwner := request["owner_team"]
-		if index < 3 && (!hasOwner || request["owner_team"] != ownerTeamSlug) {
-			t.Fatalf("plan request %d owner = %#v", index, request["owner_team"])
-		}
-		if index >= 3 && hasOwner {
-			t.Fatalf("apply request %d forged owner override: %#v", index, request)
-		}
+	// Plan and apply must each emit exactly one HTTP request.
+	if len(requests) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(requests))
+	}
+	// Plan envelope must strictly match Engine's DisallowUnknownFields capabilityAppPlanRequest (only config_key + config).
+	if _, hasTopOwner := requests[0]["owner_team"]; hasTopOwner {
+		t.Fatalf("plan request must not send top-level owner_team: %#v", requests[0])
+	}
+	if _, hasTopHash := requests[0]["source_hash"]; hasTopHash {
+		t.Fatalf("plan request must not send top-level source_hash: %#v", requests[0])
+	}
+	cfgObj, _ := requests[0]["config"].(map[string]any)
+	// Owning team must be serialized inside the config document itself.
+	if cfgObj["owner_team"] != ownerTeamSlug {
+		t.Fatalf("config.owner_team = %#v, want %q", cfgObj["owner_team"], ownerTeamSlug)
+	}
+	// Apply request must carry plan_id, plan_revision, and source_hash without any owner_team override.
+	if requests[1]["plan_revision"] != float64(2) || requests[1]["plan_id"] != "plan-1" || requests[1]["source_hash"] != "hash" {
+		t.Fatalf("unexpected apply request: %#v", requests[1])
+	}
+	if _, hasOwner := requests[1]["owner_team"]; hasOwner {
+		t.Fatalf("apply request forged owner override: %#v", requests[1])
 	}
 }
 
-func TestApplySDKConfigDecodesOneTimeExecutionToken(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sdk-config/apply" {
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-		_, _ = w.Write([]byte(`{"status":"applied","plan_id":"plan-1","app_family_id":"family-1","app_id":"app-1","job_id":"job-1","execution_token":"shown-once"}`))
-	}))
-	defer server.Close()
-
-	response, err := NewClient(server.URL, "fsk_test").ApplySDKConfig("plan-1", "hash", false)
-	requireAppTestNoError(t, err)
-	if response.ExecutionToken != "shown-once" {
-		t.Fatalf("execution token = %q, want shown-once", response.ExecutionToken)
-	}
-}
-
-// TestApplyConfigSkipTokenReachesRequestBody proves --no-token's intent
-// actually crosses the wire as skip_token for both SDK and MCP apply, rather
-// than being silently swallowed client-side.
-func TestApplyConfigSkipTokenReachesRequestBody(t *testing.T) {
-	var bodies []map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatalf("decode %s: %v", r.URL.Path, err)
-		}
-		bodies = append(bodies, body)
-		_, _ = w.Write([]byte(`{"status":"applied","plan_id":"plan-1"}`))
-	}))
-	defer server.Close()
-	client := NewClient(server.URL, "fsk_test")
-
-	if _, err := client.ApplySDKConfig("plan-1", "hash", true); err != nil {
-		t.Fatalf("ApplySDKConfig: %v", err)
-	}
-	if _, err := client.ApplyMCPConfig("plan-1", "hash", true); err != nil {
-		t.Fatalf("ApplyMCPConfig: %v", err)
-	}
-	for _, body := range bodies {
-		if skip, ok := body["skip_token"].(bool); !ok || !skip {
-			t.Fatalf("expected skip_token: true in request body, got %#v", body)
-		}
-	}
-
-	bodies = nil
-	if _, err := client.ApplySDKConfig("plan-1", "hash", false); err != nil {
-		t.Fatalf("ApplySDKConfig: %v", err)
-	}
-	if _, ok := bodies[0]["skip_token"]; ok {
-		t.Fatalf("default apply must not send skip_token at all, got %#v", bodies[0])
-	}
-}
-
-// TestSDKConfigTransportErrorsUseAppLabels proves the shared SDK/API route
-// never leaks one public delivery mode into the other's nested error context.
-func TestSDKConfigTransportErrorsUseAppLabels(t *testing.T) {
+// TestUnifiedAppConfigTransportErrorsUseAppLabels verifies error wrapping retains Engine diagnostics.
+func TestUnifiedAppConfigTransportErrorsUseAppLabels(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// The same rejection body isolates the client-owned context from Engine-owned diagnostics.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
 		_, _ = w.Write([]byte(`{"error":{"code":"app_version_immutable","message":"Version is immutable"}}`))
 	}))
 	defer server.Close()
 	client := NewClient(server.URL, "fsk_test")
-	_, planErr := client.PlanSDKConfig(DesiredConfigPlanIntent{SourceHash: "hash", ConfigKey: "sdk:test:1", Config: json.RawMessage(`{"kind":"sdk"}`)})
-	requireAppConfigTransportError(t, planErr, "plan")
-	_, applyErr := client.ApplySDKConfig("plan-1", "hash", false)
-	requireAppConfigTransportError(t, applyErr, "apply")
-}
-
-// requireAppConfigTransportError verifies one shared-route failure keeps the
-// action and HTTP context while omitting the SDK-only adapter label.
-func requireAppConfigTransportError(t *testing.T, err error, action string) {
-	t.Helper()
-	// A missing rejection would make the wording assertion meaningless.
-	if err == nil {
-		t.Fatalf("%s unexpectedly succeeded", action)
+	_, planErr := client.PlanUnifiedAppConfig(DesiredConfigPlanIntent{ConfigKey: "unified_app:test:1.0.0", Config: json.RawMessage(`{"kind":"unified_app"}`)})
+	// Plan rejections must preserve both HTTP status and Engine error message.
+	if planErr == nil || !strings.Contains(planErr.Error(), "plan unified-app config failed (HTTP 409)") || !strings.Contains(planErr.Error(), "Version is immutable") {
+		t.Fatalf("plan error=%v", planErr)
 	}
-	message := err.Error()
-	// The outer transport context is neutral while the Engine diagnostic remains intact.
-	if !strings.Contains(message, action+" app config failed (HTTP 409)") || !strings.Contains(message, "Version is immutable") || strings.Contains(strings.ToLower(message), action+" sdk config failed") {
-		t.Fatalf("%s error=%q", action, message)
+	_, applyErr := client.ApplyUnifiedAppConfig("plan-1", "hash")
+	// Apply rejections must preserve both HTTP status and Engine error message.
+	if applyErr == nil || !strings.Contains(applyErr.Error(), "apply app config failed (HTTP 409)") || !strings.Contains(applyErr.Error(), "Version is immutable") {
+		t.Fatalf("apply error=%v", applyErr)
 	}
 }
 
-// TestApplySDKConfigInvalidResponseUsesAppLabel keeps malformed success
-// diagnostics neutral because the shared endpoint may have created an API.
-func TestApplySDKConfigInvalidResponseUsesAppLabel(t *testing.T) {
+// TestApplyUnifiedAppConfigInvalidResponseUsesUnknownCommitState keeps malformed success diagnostics indeterminate.
+func TestApplyUnifiedAppConfigInvalidResponseUsesUnknownCommitState(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// A truncated document crosses the mutation boundary but cannot identify the public delivery mode.
+		// A truncated document crosses the mutation boundary and must not claim non-commit.
 		_, _ = w.Write([]byte(`{"status":`))
 	}))
 	defer server.Close()
-	_, err := NewClient(server.URL, "fsk_test").ApplySDKConfig("plan-1", "hash", false)
-	// Decode failures must retain the stable code while avoiding SDK-only prose.
-	if err == nil || !strings.Contains(err.Error(), "invalid app apply response") || strings.Contains(err.Error(), "invalid SDK apply response") {
+	_, err := NewClient(server.URL, "fsk_test").ApplyUnifiedAppConfig("plan-1", "hash")
+	// Decode failures must report an invalid app apply response.
+	if err == nil || !strings.Contains(err.Error(), "invalid app apply response") {
 		t.Fatalf("invalid response error=%v", err)
 	}
 }
 
+// appPlanTestResponse returns deterministic mock Engine responses for unified-app plan/apply routes.
 func appPlanTestResponse(t *testing.T, path string) string {
 	t.Helper()
 	responses := map[string]string{
-		"/sdk-config/plan":      `{"plan_id":"plan-1","config_key":"sdk:test:1","source_hash":"hash","summary":{}}`,
-		"/mcp-config/plan":      `{"plan_id":"plan-1","config_key":"sdk:test:1","source_hash":"hash","summary":{}}`,
-		"/webhook-config/plan":  `{"plan_id":"plan-1","config_key":"sdk:test:1","source_hash":"hash","summary":{}}`,
-		"/sdk-config/apply":     `{"status":"applied","plan_id":"plan-1","app_family_id":"family-1","app_id":"app-1","job_id":"job-1"}`,
-		"/mcp-config/apply":     `{"status":"applied","plan_id":"plan-1","app_family_id":"family-1","app_id":"app-1"}`,
-		"/webhook-config/apply": `{"status":"applied","plan_id":"plan-1","config_key":"webhook:test","name":"test","registrations":[]}`,
+		"/unified-app-config/plan":  `{"plan_id":"plan-1","plan_revision":2,"config_key":"unified_app:test:1.0.0","source_hash":"hash","summary":{}}`,
+		"/unified-app-config/apply": `{"status":"applied","app_family_id":"family-1","app_id":"app-1"}`,
 	}
 	response, ok := responses[path]
+	// Reject calls to retired routes fail-closed in test fixtures.
 	if !ok {
 		t.Fatalf("unexpected path %s", path)
 	}
 	return response
 }
 
+// requireAppTestNoError fails the test immediately on an unexpected client error.
 func requireAppTestNoError(t *testing.T, err error) {
 	t.Helper()
+	// Abort test execution when a happy-path call fails.
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
+// TestAppUpdatePlanCanOmitOwnerForEngineInference confirms omitted owner_team is not serialized.
 func TestAppUpdatePlanCanOmitOwnerForEngineInference(t *testing.T) {
 	var request map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Decode body so absence of owner_team can be verified explicitly.
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Fatal(err)
 		}
-		_, _ = w.Write([]byte(`{"plan_id":"plan-1","summary":{}}`))
+		_, _ = w.Write([]byte(`{"plan_id":"plan-1","plan_revision":1,"summary":{}}`))
 	}))
 	defer server.Close()
 
 	client := NewClient(server.URL, "fsk_test")
-	_, err := client.PlanSDKConfig(DesiredConfigPlanIntent{SourceHash: "hash", ConfigKey: "sdk:existing:1", Config: json.RawMessage(`{}`)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, err := client.PlanUnifiedAppConfig(DesiredConfigPlanIntent{ConfigKey: "unified_app:existing:1.0.0", Config: json.RawMessage(`{}`)})
+	requireAppTestNoError(t, err)
+	// Plan envelope must contain only config_key and config without top-level owner_team or source_hash.
 	if _, exists := request["owner_team"]; exists {
-		t.Fatalf("omitted update owner was sent: %#v", request)
+		t.Fatalf("unexpected top-level owner_team: %#v", request)
+	}
+	if _, exists := request["source_hash"]; exists {
+		t.Fatalf("unexpected top-level source_hash: %#v", request)
 	}
 }

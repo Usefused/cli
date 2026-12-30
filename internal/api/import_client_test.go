@@ -383,7 +383,7 @@ func TestApplySpecImport_HandlesError(t *testing.T) {
 	planID := "11111111-1111-4111-8111-111111111111"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
-		w.Write([]byte(`{"error":{"code":"IMPORT_REVIEW_MISMATCH","message":"review receipt changed","phase":"registry_apply","operation_id":"11111111-1111-4111-8111-111111111111","commit_state":"not_committed","recovery":"fused-cli import plan --help"}}`))
+		w.Write([]byte(`{"error":{"code":"IMPORT_REVIEW_MISMATCH","message":"review receipt changed","phase":"registry_apply","operation_id":"11111111-1111-4111-8111-111111111111","commit_state":"not_committed","recovery":"fused-cli service import discover --help"}}`))
 	}))
 	defer srv.Close()
 
@@ -480,7 +480,7 @@ func TestGetSpecImportStatusReadsDurableOperation(t *testing.T) {
 // TestImportSafeErrorPreservesRecoveryContract verifies structured Registry
 // apply errors remain machine-readable through the shared HTTP error parser.
 func TestImportSafeErrorPreservesRecoveryContract(t *testing.T) {
-	body := []byte(`{"error":{"code":"IMPORT_APPLY_FAILED","message":"failed to apply import plan","phase":"registry_apply","operation_id":"11111111-1111-4111-8111-111111111111","commit_state":"unknown","recovery":"fused-cli import status 11111111-1111-4111-8111-111111111111"}}`)
+	body := []byte(`{"error":{"code":"IMPORT_APPLY_FAILED","message":"failed to apply import plan","phase":"registry_apply","operation_id":"11111111-1111-4111-8111-111111111111","commit_state":"unknown","recovery":"fused-cli service import status 11111111-1111-4111-8111-111111111111"}}`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write(body)
