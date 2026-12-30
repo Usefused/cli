@@ -390,16 +390,253 @@ declare module "@fused/services" {
     readonly lifecycle?: Readonly<Record<string, unknown>>;
   }
 
+  /** Human-readable duration string (for example "250ms", "30s", "1m", "2m") or integer milliseconds. */
+  export type ServiceDuration = string | number;
+
+  /** Human-readable byte size string (for example "512kb", "16mb", "64mb") or positive integer bytes. */
+  export type ServiceByteSize = string | number;
+
+  /** HTTP status code (429), status class ("5xx"), inclusive range ("500-504"), or explicit { min, max } range. */
+  export type StatusMatcher = number | string | { readonly min: number; readonly max: number };
+
+  /** Request parameter location shorthand ("query.cursor", "header.X-Cursor", "body.cursor") or explicit target object. */
+  export type PolicyParamLocation =
+    | ` + "`query.${string}`" + `
+    | ` + "`header.${string}`" + `
+    | ` + "`body.${string}`" + `
+    | { readonly location: "query" | "header" | "body"; readonly name: string };
+
+  export type RateLimitMode = "enforce" | "observe";
+  export type RateLimitUnit = "requests" | "points" | "complexity" | "quota_units";
+  export type RateLimitResetFormat =
+    | "delta_seconds"
+    | "delta_milliseconds"
+    | "unix_seconds"
+    | "unix_milliseconds"
+    | "rfc3339"
+    | "http_date";
+
+  export type RateLimitIdentityInput =
+    | "account"
+    | "service_version"
+    | "connection"
+    | { readonly kind: "account" | "service_version" | "connection" }
+    | { readonly kind: "project" | "tenant" | "resource" | "ip_class"; readonly binding: string }
+    | { readonly kind: "named_shared_credential_family"; readonly name: string };
+
+  export interface RateLimitCostConfig {
+    readonly default?: number;
+    readonly rules?: readonly { readonly operation: string; readonly cost: number }[];
+  }
+
+  export interface RateLimitCommonOptions {
+    readonly name?: string;
+    readonly mode?: RateLimitMode;
+    readonly unit?: RateLimitUnit;
+    readonly per?: RateLimitIdentityInput | readonly RateLimitIdentityInput[];
+    readonly cost?: number | RateLimitCostConfig;
+    readonly responseSignals?: Readonly<Record<string, unknown>>;
+  }
+
+  export interface RateLimitWindowOptions extends RateLimitCommonOptions {
+    readonly limit: number;
+    readonly window: ServiceDuration;
+  }
+
+  export interface RateLimitTokenBucketOptions extends RateLimitCommonOptions {
+    readonly capacity: number;
+    readonly refill: number;
+    readonly interval: ServiceDuration;
+  }
+
+  export interface RateLimitConcurrencyOptions extends RateLimitCommonOptions {
+    readonly limit: number;
+  }
+
+  export interface RateLimitCooldownHeaderConfig {
+    readonly name: string;
+    readonly formats?: readonly RateLimitResetFormat[];
+    readonly maxDelay: ServiceDuration;
+  }
+
+  export interface RateLimitCooldownConfig {
+    readonly on: readonly StatusMatcher[];
+    readonly headers: readonly RateLimitCooldownHeaderConfig[];
+  }
+
+  export interface RateLimitRetryAfterConfig {
+    readonly enabled?: boolean;
+    readonly maxDelay: ServiceDuration;
+  }
+
+  export interface RateLimitPolicyRule {
+    readonly __fusedRateLimitRule: true;
+  }
+
+  export interface RateLimitPolicyBundle {
+    readonly __fusedRateLimitBundle: true;
+  }
+
+  export interface RateLimitPolicyBundleOptions {
+    readonly policies: readonly RateLimitPolicyRule[];
+    readonly cooldown?: RateLimitCooldownConfig;
+    readonly retryAfter?: RateLimitRetryAfterConfig;
+  }
+
+  export type RateLimitPolicyInput =
+    | RateLimitPolicyRule
+    | readonly RateLimitPolicyRule[]
+    | RateLimitPolicyBundle
+    | Readonly<Record<string, unknown>>;
+
+  export type RetryOperationKind = "read" | "write" | "delete" | "stream" | "query" | "mutation";
+  export type RetryErrorKind =
+    | "connect_timeout"
+    | "read_timeout"
+    | "connection_reset"
+    | "temporary_dns"
+    | "tls_handshake"
+    | "transport";
+  export type RetryAfterFormat =
+    | "delta_seconds"
+    | "unix_seconds"
+    | "unix_milliseconds"
+    | "rfc3339"
+    | "http_date";
+
+  export interface RetryBackoffConfig {
+    readonly strategy?: "exponential" | "fixed";
+    readonly base?: ServiceDuration;
+    readonly max?: ServiceDuration;
+    readonly jitter?: ServiceDuration;
+  }
+
+  export interface RetryAfterHeaderConfig {
+    readonly header: string;
+    readonly formats?: readonly RetryAfterFormat[];
+    readonly maxDelay?: ServiceDuration;
+  }
+
+  export interface RetryRuleOptions {
+    readonly methods?: readonly string[];
+    readonly operationKinds?: readonly RetryOperationKind[];
+    readonly idempotencyHeader?: string;
+    readonly idempotencyKey?:
+      | "any"
+      | "absent"
+      | { readonly requirement: "any" | "absent" }
+      | { readonly requirement: "required"; readonly header: string };
+    readonly bodyReplayability?: "any" | "replayable";
+    readonly requiredHeaders?: readonly string[];
+    readonly maxAttempts?: number;
+    readonly maxElapsed?: ServiceDuration;
+    readonly backoff?: RetryBackoffConfig;
+    readonly retryAfter?: readonly RetryAfterHeaderConfig[];
+  }
+
+  export interface RetryRuleSpec {
+    readonly __fusedRetryRule: true;
+  }
+
+  export type RetryPolicyInput =
+    | RetryRuleSpec
+    | readonly RetryRuleSpec[]
+    | Readonly<Record<string, unknown>>;
+
+  export interface PaginationLimitsConfig {
+    readonly maxPages?: number;
+    readonly maxItems?: number;
+    readonly maxBytes?: ServiceByteSize;
+    readonly maxDuration?: ServiceDuration;
+  }
+
+  export interface PaginationPageSizeConfig {
+    readonly param: PolicyParamLocation;
+    readonly size: number;
+  }
+
+  export type PaginationNextSource =
+    | ` + "`$.${string}`" + `
+    | ` + "`header.${string}`" + `
+    | { readonly from: "lastItem"; readonly path?: string }
+    | { readonly location: "body"; readonly path: string }
+    | { readonly location: "header"; readonly name: string };
+
+  export interface PaginateCursorOptions {
+    readonly param: PolicyParamLocation;
+    readonly items: string;
+    readonly next: PaginationNextSource;
+    readonly valueType?: "string" | "integer";
+    readonly pageSize?: PaginationPageSizeConfig;
+    readonly hasMore?: string;
+    readonly stopOnEmptyItems?: boolean;
+    readonly repeatedValue?: "error" | "stop";
+    readonly limits?: PaginationLimitsConfig;
+  }
+
+  export interface PaginateOffsetOptions {
+    readonly param: PolicyParamLocation;
+    readonly items: string;
+    readonly initial?: number;
+    readonly step?: number;
+    readonly pageSize?: PaginationPageSizeConfig;
+    readonly total?: string;
+    readonly stopOnShortPage?: boolean;
+    readonly stopOnEmptyItems?: boolean;
+    readonly repeatedValue?: "error" | "stop";
+    readonly limits?: PaginationLimitsConfig;
+  }
+
+  export interface PaginatePageOptions {
+    readonly param: PolicyParamLocation;
+    readonly items: string;
+    readonly initial?: number;
+    readonly pageSize?: PaginationPageSizeConfig;
+    readonly totalPages?: string;
+    readonly hasMore?: string;
+    readonly stopOnShortPage?: boolean;
+    readonly stopOnEmptyItems?: boolean;
+    readonly repeatedValue?: "error" | "stop";
+    readonly limits?: PaginationLimitsConfig;
+  }
+
+  export interface PaginateLinkHeaderOptions {
+    readonly items: string;
+    readonly header?: string;
+    readonly origin?: "same_origin" | "allowlist";
+    readonly allowedOrigins?: readonly string[];
+    readonly stopOnEmptyItems?: boolean;
+    readonly repeatedValue?: "error" | "stop";
+    readonly limits?: PaginationLimitsConfig;
+  }
+
+  export interface PaginateNextUrlOptions {
+    readonly items: string;
+    readonly next: ` + "`$.${string}`" + ` | ` + "`header.${string}`" + ` | { readonly location: "body"; readonly path: string } | { readonly location: "header"; readonly name: string };
+    readonly origin?: "same_origin" | "allowlist";
+    readonly allowedOrigins?: readonly string[];
+    readonly stopOnEmptyItems?: boolean;
+    readonly repeatedValue?: "error" | "stop";
+    readonly limits?: PaginationLimitsConfig;
+  }
+
+  export interface PaginationPolicySpec {
+    readonly __fusedPaginationPolicy: true;
+  }
+
+  export type PaginationPolicyInput = PaginationPolicySpec | Readonly<Record<string, unknown>>;
+
   export interface ExecutionPolicyConfig {
     readonly public?: boolean;
-    readonly rateLimit?: Readonly<Record<string, unknown>>;
-    readonly rate_limit?: Readonly<Record<string, unknown>>;
-    readonly retry?: Readonly<Record<string, unknown>>;
-    readonly retryConfig?: Readonly<Record<string, unknown>>;
-    readonly retry_config?: Readonly<Record<string, unknown>>;
+    readonly timeout?: ServiceDuration;
     readonly timeoutMs?: number;
     readonly timeout_ms?: number;
-    readonly pagination?: Readonly<Record<string, unknown>>;
+    readonly rateLimit?: RateLimitPolicyInput;
+    readonly rate_limit?: RateLimitPolicyInput;
+    readonly retry?: RetryPolicyInput;
+    readonly retryConfig?: RetryPolicyInput;
+    readonly retry_config?: RetryPolicyInput;
+    readonly pagination?: PaginationPolicyInput;
     readonly baseUrl?: string;
     readonly baseURL?: string;
     readonly base_url?: string;
@@ -497,6 +734,42 @@ declare module "@fused/services" {
     readonly oidc: (options: OidcAuthBuilderOptions) => ServiceOidcAuth & { readonly type: "oidc" };
     /** Declare a Mutual TLS (mTLS) client-certificate authentication scheme. */
     readonly mtls: (options?: MtlsAuthBuilderOptions) => ServiceMtlsAuth & { readonly type: "mtls" };
+  };
+
+  /** Declarative compile-time builders for native Engine rate limits and concurrency caps. */
+  export const rateLimit: {
+    /** Declare a fixed-window quota dimension (for example 300 requests per "1m"). */
+    readonly fixedWindow: (options: RateLimitWindowOptions) => RateLimitPolicyRule;
+    /** Declare a rolling-window quota dimension. */
+    readonly rollingWindow: (options: RateLimitWindowOptions) => RateLimitPolicyRule;
+    /** Declare a token-bucket quota dimension with capacity and steady refill rate. */
+    readonly tokenBucket: (options: RateLimitTokenBucketOptions) => RateLimitPolicyRule;
+    /** Declare a maximum in-flight concurrency cap. */
+    readonly concurrency: (options: RateLimitConcurrencyOptions) => RateLimitPolicyRule;
+    /** Bundle one or more quota dimensions with provider cooldown or Retry-After handling. */
+    readonly policy: (options: RateLimitPolicyBundleOptions) => RateLimitPolicyBundle;
+  };
+
+  /** Declarative compile-time builders for native Engine retry rules. */
+  export const retry: {
+    /** Retry requests matching one or more HTTP status codes or ranges (for example [429, "5xx"]). */
+    readonly on: (statuses: readonly StatusMatcher[], options: RetryRuleOptions) => RetryRuleSpec;
+    /** Retry requests failing with one or more transient transport errors. */
+    readonly onError: (errors: readonly RetryErrorKind[], options: RetryRuleOptions) => RetryRuleSpec;
+  };
+
+  /** Declarative compile-time builders for server-side Engine pagination. */
+  export const paginate: {
+    /** Walk pages using a response cursor or last-item keyset value. */
+    readonly cursor: (options: PaginateCursorOptions) => PaginationPolicySpec;
+    /** Walk pages using an integer offset parameter. */
+    readonly offset: (options: PaginateOffsetOptions) => PaginationPolicySpec;
+    /** Walk pages using a sequential page number parameter. */
+    readonly page: (options: PaginatePageOptions) => PaginationPolicySpec;
+    /** Walk pages using an RFC 5988 Link response header (rel="next"). */
+    readonly linkHeader: (options: PaginateLinkHeaderOptions) => PaginationPolicySpec;
+    /** Walk pages using a full next-page URL in the response body or header. */
+    readonly nextUrl: (options: PaginateNextUrlOptions) => PaginationPolicySpec;
   };
 
   export function service(slug: string, config: ServiceConfig): ServiceDefinition;

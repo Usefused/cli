@@ -46,7 +46,7 @@ func renderServiceSourceDecl(decl configfile.ServiceSourceDecl) ([]byte, error) 
 	if strings.TrimSpace(decl.Name) == "" {
 		return nil, fmt.Errorf("cannot render service module without a service name")
 	}
-	var usesAuth bool
+	var renderImports serviceRenderImports
 	var props []tsPropEntry
 
 	// Emit immutable Registry serviceId first when captured from Engine or authored locally.
@@ -70,7 +70,7 @@ func renderServiceSourceDecl(decl configfile.ServiceSourceDecl) ([]byte, error) 
 		props = append(props, tsPropEntry{key: "attach", val: renderServiceAttachProp(decl.Attach, 1)})
 	}
 	// Emit either concise `version` or structured `versions` depending on version count and per-version metadata.
-	versionKey, versionVal, err := renderServiceVersionProps(decl, 1)
+	versionKey, versionVal, err := renderServiceVersionProps(decl, 1, &renderImports)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func renderServiceSourceDecl(decl configfile.ServiceSourceDecl) ([]byte, error) 
 		if authErr != nil {
 			return nil, fmt.Errorf("render auth for service %q: %w", decl.Name, authErr)
 		}
-		usesAuth = usedBuilder
+		renderImports.auth = usedBuilder
 		props = append(props, tsPropEntry{key: "auth", val: authExpr})
 	}
 	// Emit static security tuples when declared alongside auth.
@@ -108,7 +108,7 @@ func renderServiceSourceDecl(decl configfile.ServiceSourceDecl) ([]byte, error) 
 	}
 	// Emit service-level execution policy while avoiding duplicate afterHooks when after() owns them.
 	if decl.ExecutionPolicy != nil {
-		epExpr, hasEP, epErr := renderExecutionPolicyObject(decl.ExecutionPolicy, len(decl.AfterHooks) > 0, 1)
+		epExpr, hasEP, epErr := renderExecutionPolicyObject(decl.ExecutionPolicy, len(decl.AfterHooks) > 0, 1, &renderImports)
 		if epErr != nil {
 			return nil, fmt.Errorf("render executionPolicy for service %q: %w", decl.Name, epErr)
 		}
@@ -130,8 +130,8 @@ func renderServiceSourceDecl(decl configfile.ServiceSourceDecl) ([]byte, error) 
 		props = append(props, tsPropEntry{key: "deprecations", val: depExpr})
 	}
 
-	usesPii := len(decl.AfterHooks) > 0
-	imports := buildServiceModuleImports(usesAuth, usesPii)
+	renderImports.usePii = len(decl.AfterHooks) > 0
+	imports := buildServiceModuleImports(renderImports)
 
 	var out strings.Builder
 	out.WriteString("import { ")
@@ -148,7 +148,7 @@ func renderServiceSourceDecl(decl configfile.ServiceSourceDecl) ([]byte, error) 
 		out.WriteString(",\n")
 	}
 	// Emit imperative after() method shorthand last for readability when PII hooks are declared.
-	if usesPii {
+	if renderImports.usePii {
 		out.WriteString(renderAfterMethod(decl.AfterHooks))
 	}
 	out.WriteString("});\n")
@@ -161,15 +161,32 @@ type tsPropEntry struct {
 	val string
 }
 
+// serviceRenderImports tracks which named builders from "@fused/services" are referenced in a rendered module.
+type serviceRenderImports struct {
+	auth      bool
+	rateLimit bool
+	retry     bool
+	paginate  bool
+	usePii    bool
+}
+
 // buildServiceModuleImports returns the sorted named imports needed from "@fused/services".
-func buildServiceModuleImports(usesAuth, usesPii bool) []string {
+func buildServiceModuleImports(used serviceRenderImports) []string {
 	imports := []string{"service"}
-	// Import `auth` only when rendered output calls an auth.<scheme>(...) builder.
-	if usesAuth {
+	// Import each builder only when the rendered service module actually emits a call to it.
+	if used.auth {
 		imports = append(imports, "auth")
 	}
-	// Import `usePii` only when rendered output emits an after() hook body.
-	if usesPii {
+	if used.paginate {
+		imports = append(imports, "paginate")
+	}
+	if used.rateLimit {
+		imports = append(imports, "rateLimit")
+	}
+	if used.retry {
+		imports = append(imports, "retry")
+	}
+	if used.usePii {
 		imports = append(imports, "usePii")
 	}
 	sort.Strings(imports)
@@ -227,7 +244,7 @@ func renderServiceAttachProp(attach []configfile.ServiceSourceSurface, indent in
 }
 
 // renderServiceVersionProps emits concise `version` for a single bare version or structured `versions` otherwise.
-func renderServiceVersionProps(decl configfile.ServiceSourceDecl, indent int) (string, string, error) {
+func renderServiceVersionProps(decl configfile.ServiceSourceDecl, indent int, imports *serviceRenderImports) (string, string, error) {
 	// Fall back to scalar decl.Version when no structured Versions slice is present.
 	if len(decl.Versions) == 0 {
 		if strings.TrimSpace(decl.Version) != "" {
@@ -251,7 +268,7 @@ func renderServiceVersionProps(decl configfile.ServiceSourceDecl, indent int) (s
 			b.WriteString(",\n")
 			continue
 		}
-		rendered, err := renderWorkspaceServiceVersionObject(v, indent+1)
+		rendered, err := renderWorkspaceServiceVersionObject(v, indent+1, imports)
 		if err != nil {
 			return "", "", err
 		}
@@ -272,7 +289,7 @@ func isBareWorkspaceServiceVersion(v configfile.WorkspaceServiceVersion) bool {
 }
 
 // renderWorkspaceServiceVersionObject renders one structured version entry with its identity and overrides.
-func renderWorkspaceServiceVersionObject(v configfile.WorkspaceServiceVersion, indent int) (string, error) {
+func renderWorkspaceServiceVersionObject(v configfile.WorkspaceServiceVersion, indent int, imports *serviceRenderImports) (string, error) {
 	var fields []tsPropEntry
 	fields = append(fields, tsPropEntry{key: "version", val: strconv.Quote(v.Version)})
 	// Include immutable Registry version UUID when known.
@@ -285,7 +302,7 @@ func renderWorkspaceServiceVersionObject(v configfile.WorkspaceServiceVersion, i
 	}
 	// Include per-version execution policy override when configured.
 	if v.ExecutionPolicy != nil {
-		epExpr, hasEP, err := renderExecutionPolicyObject(v.ExecutionPolicy, false, indent+1)
+		epExpr, hasEP, err := renderExecutionPolicyObject(v.ExecutionPolicy, false, indent+1, imports)
 		if err != nil {
 			return "", err
 		}
@@ -387,8 +404,8 @@ func renderRawTSLiteralProp(raw string, indent int) (string, error) {
 	return formatTSValue(parsed, indent), nil
 }
 
-// renderExecutionPolicyObject formats one ExecutionPolicy using canonical camelCase outer keys.
-func renderExecutionPolicyObject(ep *configfile.ExecutionPolicy, omitAfterHooks bool, indent int) (string, bool, error) {
+// renderExecutionPolicyObject formats one ExecutionPolicy using idiomatic builders and duration literals when lossless.
+func renderExecutionPolicyObject(ep *configfile.ExecutionPolicy, omitAfterHooks bool, indent int, imports *serviceRenderImports) (string, bool, error) {
 	// Skip nil policy pointers cleanly.
 	if ep == nil {
 		return "", false, nil
@@ -402,9 +419,13 @@ func renderExecutionPolicyObject(ep *configfile.ExecutionPolicy, omitAfterHooks 
 	if ep.Reset {
 		fields = append(fields, tsPropEntry{key: "reset", val: "true"})
 	}
-	// Emit timeoutMs when explicitly configured.
+	// Emit human-readable timeout duration when configured cleanly, preserving integer ms on non-positive edge cases.
 	if ep.TimeoutMs != nil {
-		fields = append(fields, tsPropEntry{key: "timeoutMs", val: strconv.Itoa(*ep.TimeoutMs)})
+		if *ep.TimeoutMs > 0 {
+			fields = append(fields, tsPropEntry{key: "timeout", val: strconv.Quote(configfile.FormatCompactDurationToken(int64(*ep.TimeoutMs)))})
+		} else {
+			fields = append(fields, tsPropEntry{key: "timeoutMs", val: strconv.Itoa(*ep.TimeoutMs)})
+		}
 	}
 	// Emit baseUrl override when explicitly set.
 	if ep.BaseURL != nil {
@@ -418,37 +439,48 @@ func renderExecutionPolicyObject(ep *configfile.ExecutionPolicy, omitAfterHooks 
 	if ep.EventExtractionPath != nil {
 		fields = append(fields, tsPropEntry{key: "eventExtractionPath", val: strconv.Quote(*ep.EventExtractionPath)})
 	}
-	// Emit v3 rateLimit policy verbatim via JSON projection to preserve exact contract structure.
+	// Emit idiomatic rateLimit.* builders when lossless, falling back to strict JSON projection otherwise.
 	if ep.RateLimit != nil {
-		val, err := renderJSONContractValue(ep.RateLimit, indent+1)
-		if err != nil {
-			return "", false, err
+		if rendered, ok := tryRenderRateLimitBuilder(ep.RateLimit, indent+1); ok {
+			imports.rateLimit = true
+			fields = append(fields, tsPropEntry{key: "rateLimit", val: rendered})
+		} else {
+			val, err := renderJSONContractValue(ep.RateLimit, indent+1)
+			if err != nil {
+				return "", false, err
+			}
+			fields = append(fields, tsPropEntry{key: "rateLimit", val: val})
 		}
-		fields = append(fields, tsPropEntry{key: "rateLimit", val: val})
 	}
-	// Emit v3 retry policy verbatim via JSON projection.
-	if ep.Retry != nil {
-		val, err := renderJSONContractValue(ep.Retry, indent+1)
-		if err != nil {
-			return "", false, err
+	// Emit idiomatic retry.* builders when lossless (covering both Retry and RetryConfig aliases).
+	retryCfg := ep.Retry
+	if retryCfg == nil {
+		retryCfg = ep.RetryConfig
+	}
+	if retryCfg != nil {
+		if rendered, ok := tryRenderRetryBuilder(retryCfg, indent+1); ok {
+			imports.retry = true
+			fields = append(fields, tsPropEntry{key: "retry", val: rendered})
+		} else {
+			val, err := renderJSONContractValue(retryCfg, indent+1)
+			if err != nil {
+				return "", false, err
+			}
+			fields = append(fields, tsPropEntry{key: "retry", val: val})
 		}
-		fields = append(fields, tsPropEntry{key: "retry", val: val})
 	}
-	// Emit retryConfig alias only when Retry is absent so both never duplicate.
-	if ep.Retry == nil && ep.RetryConfig != nil {
-		val, err := renderJSONContractValue(ep.RetryConfig, indent+1)
-		if err != nil {
-			return "", false, err
-		}
-		fields = append(fields, tsPropEntry{key: "retry", val: val})
-	}
-	// Emit composable pagination policy verbatim via JSON projection.
+	// Emit idiomatic paginate.* builders for standard strategies, preserving exotic v3 contracts (e.g. GraphQL) verbatim.
 	if ep.Pagination != nil {
-		val, err := renderJSONContractValue(ep.Pagination, indent+1)
-		if err != nil {
-			return "", false, err
+		if rendered, ok := tryRenderPaginationBuilder(ep.Pagination, indent+1); ok {
+			imports.paginate = true
+			fields = append(fields, tsPropEntry{key: "pagination", val: rendered})
+		} else {
+			val, err := renderJSONContractValue(ep.Pagination, indent+1)
+			if err != nil {
+				return "", false, err
+			}
+			fields = append(fields, tsPropEntry{key: "pagination", val: val})
 		}
-		fields = append(fields, tsPropEntry{key: "pagination", val: val})
 	}
 	// Emit incoming webhook verification policy verbatim via JSON projection.
 	if ep.IncomingWebhookConfig != nil {
