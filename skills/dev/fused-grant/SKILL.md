@@ -35,9 +35,9 @@ the installed command surface.
     example `stripe:GetPaymentLinks`, `github:get_me`, `billing-ops:refundInvoice`).
   - MCP operations (tools, prompts, resources, resource templates) always use
     `<service>/mcp:<operation>` or `@<provider>/<slug>/mcp:<operation>` (for
-    example `stripe/mcp:get_stripe_account_info`, `github/mcp:get_me`) with
-    **zero** cross-surface `mcp_` prefixing even when OpenAPI on the same
-    service exposes the same name.
+    example `stripe/mcp:get_stripe_account_info`, `github/mcp:get_me`), keeping
+    each tool's exact upstream name cleanly separated from OpenAPI operations on
+    the same service.
   - A2A Agent operations always use `<service>/a2a:<action>` or
     `@<provider>/<slug>/a2a:<action>` (`sendMessage`, `getTask`, `cancelTask`,
     for example `dispute-agent/a2a:sendMessage`).
@@ -45,11 +45,13 @@ the installed command surface.
     `<service>` and narrows monotonically to `<service>/mcp:*` (MCP-only) or
     `<service>/a2a:*` (A2A-only). `serviceBuckets`, `webhookBuckets`, and
     `versionPins` remain keyed strictly on the base `<service>` target.
-- **Shared multi-replica quotas**: `rateLimitRpm` and `concurrencyLimit`
+- **Cluster-wide NATS JetStream quotas**: `rateLimitRpm` and `concurrencyLimit`
   ceilings are shared across `[token, parent, grant]` tiers and coordinated
   across Engine replicas via NATS JetStream KV (`FUSED_TOKEN_QUOTAS`).
 - **Engine UI and control-plane transport**: Manage Grants, OIDC providers,
-  approvals, and static tokens in the Engine UI at `/integrations/grants` (and
+  approvals, static tokens, and Grant Analytics (`Requests`, `Failed`,
+  `Action required`, `Average latency`/`P95`, `Usage breakdown`, and clickable
+  `Recent executions` receipts) in the Engine UI at `/integrations/grants` (and
   `/integrations/grants/:id` for one Grant's tabs, including TypeScript `.ts`
   export). All control-plane reads (`grant list`, `grant show`,
   `grant show --tokens`, `grant show --approvals`, `grant provider list|show`)
@@ -209,7 +211,7 @@ fused-cli grant show checkout-backend --tokens
 fused-cli grant revoke --token <token-id> --json
 fused-cli grant revoke checkout-backend --json
 
-# 5. Discover primary, A2A, and bucket-synced MCP operations for a Grant interactively:
+# 5. Discover primary, A2A, and bucket-synced MCP operations for a Grant interactively (Space to multi-select, writes allow: [...] and syncs .types):
 fused-cli find --grant checkout-backend
 
 # 6. Generate typed catalog definitions directly from a Grant with zero static tokens (REST GET /v1/grants/{grant}/catalog):
@@ -228,8 +230,8 @@ exact same saved scope and limits without reconstructing flags by hand.
 
 Use `@fused/runtime` with `oidc({ grant })` so production workloads exchange
 ambient OIDC identities automatically (Kubernetes service accounts, GitHub
-Actions, GCP metadata, AWS Web Identity) and local development falls back to
-`cliDevAuth()`. Mint task-scoped narrowed tokens for an Agent's MCP client
+Actions, GCP metadata, AWS Web Identity), and use `cliDevAuth({ grant })` for
+local development. Mint task-scoped narrowed tokens for an Agent's MCP client
 programmatically in your orchestrator (never via CLI):
 
 ```ts
@@ -241,7 +243,7 @@ const fused = createFused({
 });
 
 // Direct operation call returning a discriminated ExecutionReceipt ("completed" | "action_required" | "failed").
-// Internal bucketId/grantId attribution is never exposed on receipts; inspect via `fused-cli logs <execution-id> [--full]`.
+// Inspect Grant/Bucket/Token attribution, Engine vs. Provider latency, and execution.payload.read-gated payloads via `fused-cli logs <execution-id> [--full]`.
 const receipt = await fused.call(
   "github/mcp:get_me",
   {},

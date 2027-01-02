@@ -1,6 +1,6 @@
 ---
 name: fused-notifications
-description: "Use when the user asks about Fused workspace notifications -- why `service|app|grant plan`/`apply` printed a message, what a notification's severity or type means (registry_version_added/changed/deprecated/removed, registry_execution_policy_changed, registry_connection_profile_changed, workspace_service_removed, workspace_version_removed), why the same notification keeps appearing on every plan, why a notification disappeared, or how to mark one read/dismissed. Trigger on 'notification', 'workspace notification', 'plan warning', any `registry_*`/`workspace_*` type name, 'severity', 'breaking change', 'why did apply warn me', 'mark as read', 'dismiss notification', 'notification bell', or 'force_remove'. For the config that removal/execution_policy/connection_profile notifications are ABOUT, read fused-workspace or fused-config instead -- this skill only covers the notification surface itself."
+description: "Use when the user asks about Fused workspace notifications -- why `service|app|grant plan`/`apply` printed a message, what a notification's severity or type means (registry_version_added/changed/deprecated/removed, registry_execution_policy_changed, registry_connection_profile_changed, workspace_service_removed, workspace_version_removed), why the same notification keeps appearing on every plan, why a notification disappeared, or how to mark one read/dismissed. Trigger on 'notification', 'workspace notification', 'plan warning', any `registry_*`/`workspace_*` type name, 'severity', 'breaking change', 'why did apply warn me', 'mark as read', 'dismiss notification', 'notification bell', or 'force_remove'. For the config that removal/execution_policy/connection_profile notifications are ABOUT, read fused-workspace or fused-config -- this skill only covers the notification surface itself."
 ---
 
 # Workspace notifications
@@ -110,7 +110,7 @@ only stops a *second* row for the same cause -- it does not hide the first
 one. See the next section for what that means in practice.
 
 Dedupe only ever matches against `pending` rows. Once a row has been
-acknowledged or dismissed (see below), it's no longer a dedupe match --
+acknowledged or dismissed (see below), it stops matching dedupe --
 if the poller encounters that exact same underlying Registry changelog row
 again (a genuinely unusual case, since cursors normally only move forward),
 a fresh `pending` notification can be created for it. This is accepted, not

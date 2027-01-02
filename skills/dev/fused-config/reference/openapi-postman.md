@@ -1,8 +1,8 @@
 # Declaring a connection profile in OpenAPI or Postman
 
 The same profile shape from `reference/connection-profiles.md` can be
-declared directly in the source document at import time, instead of (or in
-addition to) a workspace config. An import by the service owner publishes it
+declared directly in the source document at import time (alone or alongside a
+workspace config). An import by the service owner publishes it
 as a new provider revision in the same transaction as the contract.
 
 ## OpenAPI
@@ -56,7 +56,7 @@ Registry accepts absolute, templated, protocol-relative, and path-relative
 OpenAPI servers. It resolves a path-relative value such as `/wiki` against the
 persisted HTTP(S) source-document URL. For uploaded sources, the relative value
 is preserved because no authoritative host exists. Protocol-relative values
-are also preserved rather than assigned a scheme. Either unresolved form needs
+are also preserved without assigning a scheme. Either unresolved form needs
 an absolute HTTP(S) workspace `base_url` override or a trusted forced
 `${resource.base_url}` binding before execution (HTTP remains limited to
 loopback development). This does not relax `allowed_hosts` validation. A
@@ -77,9 +77,9 @@ examples, defaults, and deprecation state. Explicit `false` remains distinct
 from an absent option. `fused-cli grant sync` and `fused-cli app sync` generate schema-derived TypeScript,
 Python, and Go catalog types for `@fused/runtime` callers, which pass typed
 values to Engine; Engine alone applies OpenAPI wire serialization. Cookie style
-and location/style-aware `allowReserved` stay explicit rather than using
-client-side URL conventions. Standard methods such as `CONNECT`, `OPTIONS`, and
-`TRACE` are imported as operations rather than dropped.
+and location/style-aware `allowReserved` stay explicit without client-side URL
+conventions. Standard methods such as `CONNECT`, `OPTIONS`, and
+`TRACE` are imported as first-class operations.
 
 OpenAPI 3.2 also retains `QUERY` and the exact token of custom
 `additionalOperations`, named servers, a single whole-query content parameter,
@@ -88,7 +88,7 @@ positional media encodings. Tag summary/parent/kind remains documentation-only.
 Runtime callers (`@fused/runtime` / `POST /v1/execute`) pass the whole-query
 value once to Engine and do not apply its media-type serialization or stream
 framing. Registry resolves reusable `components.mediaTypes` into the ordinary
-canonical representations instead of exposing a second reference shape.
+canonical representations directly.
 Device Authorization remains non-executable and blocks public admission; its
 retained source fields are diagnostic evidence, not a selectable auth flow.
 
@@ -99,8 +99,8 @@ composition, unions/null, constraints, cycles, and absent/false/true/schema
 their reviewed default, and complete form/multipart property encodings.
 Responses preserve exact/default/range status keys, descriptions, headers,
 vendor JSON/text/XML/binary representations, examples, and links. CLI catalog
-sync (`fused-cli grant sync` / `fused-cli app sync`) and runtime clients must consume the Registry
-projection rather than parsing raw schema again.
+sync (`fused-cli grant sync` / `fused-cli app sync`) and runtime clients consume the Registry
+projection directly without reparsing raw schema.
 
 OAuth2 imports retain every declared flow, refresh URL, and scope description;
 no preferred flow is inferred when several exist. Reviewed OAuth1 signing and
@@ -111,7 +111,7 @@ OAuth2 token requests default to `application/x-www-form-urlencoded`. A scheme
 that requires JSON must declare
 `x-fused-token-request-media-type: application/json`; only those two exact
 values are valid. JSON token exchange adds required execution capability
-`auth.oauth2.token_request_media.v1`, so an incompatible Engine rejects the
+`auth.oauth2.token_request_media.v1`, so an Engine lacking that capability rejects the
 contract before authorization-code or refresh traffic begins. PKCE remains
 independent and is added only when `x-fused-pkce-required: true`.
 
@@ -164,9 +164,9 @@ Runtime checks variable syntax/enum and the final URL. Hostnames must retain a f
 
 The same object sits as a collection-root sibling of `info`, `item`,
 `variable`, and `auth`. Discovery operation IDs refer to the normalized
-operation names the Postman importer produces. Postman collections commonly
-have no discovery endpoint at all, in which case `resource_input` replaces
-`resource_discovery` — the caller supplies the routing value directly:
+operation names the Postman importer produces. When a Postman collection has no
+discovery endpoint, use `resource_input` so the caller supplies the routing
+value directly:
 
 ```json
 {
@@ -219,5 +219,5 @@ Only the service owner (importing their own document) or a configured Fused
 curator account (importing on another owner's behalf) can publish a profile
 this way — both land as `provenance: provider` or `provenance: fused`
 respectively, per `reference/connection-profiles.md`. Anyone else consumes
-it read-only or defines a workspace-local override instead (see
+it read-only or defines a workspace-local override (see
 `fused-workspace`).

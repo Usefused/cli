@@ -2,7 +2,7 @@
 
 Use an import overlay only for facts the provider source omits. Provider-standard
 semantics and exact `x-fused-*` metadata are stronger; Registry rejects a
-conflicting overlay instead of silently overriding the source. An identical
+conflicting overlay fail-closed. An identical
 value is an idempotent no-op.
 
 The v1 document is strict: unknown or duplicate fields, multiple YAML
@@ -108,7 +108,7 @@ unknown or duplicate names are rejected. Standard OpenAPI security is stronger
 than exact `x-fused-security-requirements`, which is stronger than the overlay.
 For HTTP Basic, an omitted mode is defaulted to `required` only after extensions
 and overlay corrections are applied, so `empty` is a deliberate credential
-shape rather than a password value.
+shape (never a password value).
 
 OAuth2 token requests use the security-scheme field
 `token_endpoint_auth_method`. Its only values are `client_secret_basic`
@@ -116,8 +116,8 @@ OAuth2 token requests use the security-scheme field
 `client_secret_post` (both credentials in the form, without an Authorization
 header). OpenAPI writes this as the strict
 `x-fused-token-endpoint-auth-method` extension. A blank OAuth2 method defaults
-to `client_secret_post` only after overlay merging; non-OAuth schemes, legacy
-`basic`/`body` values, and unknown methods are rejected.
+to `client_secret_post` only after overlay merging; non-OAuth schemes and
+unknown methods are rejected.
 
 The remaining exact security-scheme extensions are
 `x-fused-pkce-required`, `x-fused-scopes-delimiter` (`space` or `comma`),
@@ -128,7 +128,7 @@ shaped names or references and Engine-owned fields such as `client_id`,
 `client_secret`, `grant_type`, `code`, `redirect_uri`, `state`, `scope`, and
 PKCE fields are rejected. PKCE, authorization parameters, and refresh-token
 rotation require an `authorizationCode` flow with `authorization_url`; include
-that public context in an overlay rather than relying on a sparse inference.
+that public context explicitly in an overlay.
 
 Templated server URLs remain templated. Each `{placeholder}` must have exactly
 one matching `variables` entry with `name`, optional `default`, optional `enum`,

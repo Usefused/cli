@@ -34,7 +34,7 @@ All commands support the following global flags:
 | `--key` | | Fused credential (overrides saved login, `FUSED_API_KEY`, and `FUSED_LICENSE_KEY`) | `""` |
 | `--engine-url` | | Fused URL (overrides config & `FUSED_ENGINE_URL`) | `""` |
 | `--file` | `-f` | Path to a Fused config file (disables `fused/` discovery) | `""` |
-| `--no-input` | | Fail instead of prompting; also enabled by `CI=true` | `false` |
+| `--no-input` | | Fail with remediation when input is required without prompting; also enabled by `CI=true` | `false` |
 | `--timeout` | | Maximum duration for a Fused request; spec imports use `20m0s` unless explicitly set | `1m0s` |
 | `--request-id` | | Attach an audit correlation ID to every Fused request | `""` |
 | `--readme` | | Print the concise CLI onboarding README and exit | `false` |
@@ -108,7 +108,7 @@ browser and is not printed.
 
 | Argument | Short | Description | Default |
 |----------|-------|-------------|---------|
-| `--no-browser` | | Print the sign-in URL instead of opening a browser | `false` |
+| `--no-browser` | | Print the sign-in URL without opening a browser | `false` |
 
 ## `whoami`
 
@@ -156,15 +156,15 @@ directory. Supported agents are `codex`, `claude`, `antigravity`, `cursor`, and
 | Argument | Short | Description | Default |
 |----------|-------|-------------|---------|
 | `--for` | | Target agent or app (required) | `""` |
-| `--skill` | | Install one named skill instead of all skills | `""` |
+| `--skill` | | Install one named skill (omit to install all skills) | `""` |
 | `--scope` | | `user` or `project`; Cursor and Windsurf support project only | target default |
 | `--path` | | Exact destination; requires `--skill` | `""` |
 
 The command writes files only; it does not inject a skill into an already
 running agent context. Binary release archives include `skills/<version>/`, and
 the official installers preserve it beside the executable. `skill install`
-reads that immutable local snapshot first, avoiding network drift; GitHub and
-embedded content remain fallbacks for older and `go install` installations.
+reads that immutable local snapshot first to avoid network drift, and uses
+GitHub or embedded skill files when no side-by-side snapshot is present.
 
 ## `service init <service-name>`
 
@@ -243,14 +243,14 @@ Spec-backed contracts declared in `fused/services/*.ts` are imported automatical
 
 ## `service list`
 
-List enabled workspace services. Use `--search <query>` to filter. Add `--registry` with a non-empty search to read the Registry catalog instead. Registry results retain reusable provider-qualified slugs and require `catalogue.read`; they do not perform a workspace membership lookup. Both scopes support `--json`.
+List enabled workspace services. Use `--search <query>` to filter. Add `--registry` with a non-empty search to read the Registry catalog directly. Registry results retain reusable provider-qualified slugs and require `catalogue.read`; they do not perform a workspace membership lookup. Both scopes support `--json`.
 
-`service add <query-or-slug>` already checks the workspace and falls back to Registry discovery when needed, so a separate search is optional.
+`service add <query-or-slug>` checks enabled workspace services first and resolves from Registry discovery when absent, so a separate search is optional.
 
 ## `service version list --registry <service-slug>`
 List Registry versions visible to the current account for a service slug. Supports provider-qualified slugs such as `@provider/slug`.
 The command requests only version identity, status, and execution-contract
-compatibility fields; it does not download documentation or execution policies.
+metadata; it does not download documentation or execution policies.
 Pass `--json` to return those bounded summary objects directly.
 
 ## `service edit <service-slug> --registry`
@@ -418,8 +418,8 @@ Teams and people belong to the selected workspace. Use `workspace team` and
 Commands accept team slugs and user email addresses. Bucket names and workspace
 service slugs are accepted at their respective resource boundaries. App access
 mutations require the stable `APP_ID` displayed by `app list`. List
-operations are paginated by Fused; use `--limit` and `--offset` rather
-than fetching an entire workspace into the CLI.
+operations are paginated by Fused; use `--limit` and `--offset` to page through
+results efficiently.
 
 Provider connection and discovered-resource IDs remain opaque IDs because
 providers do not guarantee a stable, workspace-unique human name for them.
@@ -475,7 +475,7 @@ Grant or revoke `read`, `use`, or `manage` for a Fused App. The ID is
 shown as `APP_ID`, and the grant applies to every version.
 
 ### `workspace team access operation grant|revoke|list|impact`
-Manage narrow Stage 1 per-operation team grants instead of service-wide `use` access. All subcommands support `--json`.
+Manage narrow Stage 1 per-operation team grants without granting service-wide `use` access. All subcommands support `--json`.
 
 ```bash
 fused-cli workspace team access operation grant <team-slug-or-id> <service-slug-or-id> <stable-operation-key> [--service-version-id <uuid>]
@@ -563,13 +563,39 @@ Validate one targeted or all discovered Fused App (`kind: unified_app`) configur
 
 ## `find [target-slug]`
 
-Interactively search operations across all enabled workspace services (primary `<service>:<operation>`, MCP `<service>/mcp:<operation>` with zero cross-surface `mcp_` prefixing, and A2A `<service>/a2a:<action>`) and deployed Fused Apps (`<app>:<function>`). Scope to one service or Fused App when `<target-slug>` is supplied, pass `--grant <name>` to resolve bucket-synced MCP catalogs and add selected operations directly to a Grant's `allow` list, or pass `--registry` with `<target-slug>` to browse an unactivated Registry service. Type `<target>:`, `<target>/mcp:`, `<target>/a2a:`, or fuzzy text, press Enter to search, `c` to copy an `await fused.call(...)` snippet, and `s` (or `--sync`) to merge TypeScript types into `fused/generated/index.d.ts`.
+Interactively search operations across all enabled workspace services (primary `<service>:<operation>`, MCP `<service>/mcp:<operation>`, and A2A `<service>/a2a:<action>`) and deployed Fused Apps (`<app>:<function>`). Scope to one service or Fused App when `<target-slug>` is supplied, pass `--app <name>` (and optional `--fn <name>`) to insert typed `fused.call(...)` invocations into a Fused App, pass `--grant <name>` to resolve bucket-synced MCP catalogs and add selected operations directly to a Grant's `allow: [...]` list, or pass `--registry` with `<target-slug>` to browse an unactivated Registry service. Type `<target>:`, `<target>/mcp:`, `<target>/a2a:`, or fuzzy text, press Enter to search, `Space` to multi-select when targeting `--app` or `--grant`, `c` to copy an `await fused.call(...)` snippet, and `s` (or `--sync`) to merge TypeScript types into `fused/generated/index.d.ts`.
+
+| Flag | Description | Default |
+|---|---|---|
+| `--version` | Optional exact service or Fused App version (requires `<target-slug>`) | `""` |
+| `--registry` | Search the Registry catalog for `<target-slug>` | `false` |
+| `--query`, `-q` | Initial search text to prefill the finder prompt | `""` |
+| `--limit` | Maximum results shown per search (1–100) | `10` |
+| `--sync` | Merge selected operation TypeScript types into `fused/generated/index.d.ts` on Enter | `false` |
+| `--app` | Insert selected operation call(s) with parameters into `fused/apps/<name>.ts` (or path) and sync types | `""` |
+| `--fn` | Target `useFunction` name inside `--app` when the app defines multiple functions | `""` |
+| `--grant` | Add selected operation(s) to `allow: [...]` in `fused/grants/<name>.ts` (or path) and sync types | `""` |
 
 ```sh
 fused-cli find
 fused-cli find --grant billing-worker
+fused-cli find --app billing-ops --fn refundInvoice
 fused-cli find billing-ops
 fused-cli find stripe --registry
+```
+
+## `logs <execution-id>`
+
+Inspect metadata, control-plane attribution (Grant, Bucket, Token, Parent Token, Connection), status, and Engine vs. Provider latency for a single runtime (`POST /v1/execute`) or MCP (`POST /mcp`) execution by UUID. Requires workspace `audit.read`. Pass `--full` to reveal captured request inputs and response outputs (requires both `audit.read` and explicit workspace `execution.payload.read`).
+
+| Flag | Description | Default |
+|---|---|---|
+| `--full` | Reveal raw captured request input and response output payloads (requires `execution.payload.read`) | `false` |
+| `--json` | Output raw JSON (`record` and optional `payload`) | `false` |
+
+```sh
+fused-cli logs 550e8400-e29b-41d4-a716-446655440000
+fused-cli logs 550e8400-e29b-41d4-a716-446655440000 --full --json
 ```
 
 ## `app list`
@@ -654,7 +680,7 @@ fused-cli grant mint billing-worker --static --name ci-break-glass --expires-in 
 
 | Flag | Description | Default |
 |---|---|---|
-| `--static` | Issue a break-glass static token bound to the Grant instead of a short-lived dev token | `false` |
+| `--static` | Issue an opt-in break-glass static token bound to the Grant (requires `allowStaticTokens: true`) | `false` |
 | `--name` | Audit label (required with `--static`, optional for short-lived dev tokens) | `""` |
 | `--allow` | Narrowed subset of flat-catalog operations (`<service>:*` narrows monotonically to `<service>/mcp:*` or `<service>/a2a:*`) | `[]` |
 | `--event` | Narrowed subset of webhook events | `[]` |
@@ -808,7 +834,7 @@ Check if a specific service is available in the workspace and output its enabled
 Usage: `fused-cli service has <service-name>`
 
 ## `service add <service-query-or-slug> [service-query-or-slug...]`
-Resolve enabled services first, then fall back to Registry search.
+Resolve enabled workspace services first, then look up missing references in the Registry catalog.
 Without `--file`, the command immediately activates only the resolved services
 through Fused's scoped additive boundary and does not read, create, or update
 local workspace files. It prints each canonical service slug and a direct
@@ -818,7 +844,7 @@ Find and add a service to the workspace. The command first checks the
 access-filtered service list. If there is no exact name or slug match,
 it uses the Registry's set-based reference resolver with the same lexical
 ranking and provider-identity rules as `service list --registry`. In a terminal, an
-ambiguous match opens service selection and every Registry fallback is confirmed
+ambiguous match opens service selection and every Registry lookup is confirmed
 before activation or an explicitly requested file write. In CI or with `--no-input`, a unique or exact match
 is added deterministically; ambiguous callers must supply an exact slug or
 service ID.
@@ -828,9 +854,9 @@ form. A leading `@` with a missing, blank, whitespace-containing, or nested
 segment is rejected locally before discovery. The read-only `service list --registry`
 command remains lexical and may accept incomplete `@` text as a search query.
 
-A workspace lookup permission error is not treated as absence and never falls
-through to Registry search. Registry fallback requires `catalogue.read`.
-Passing `--file` explicitly opts into local TypeScript config authoring: passing a `.ts` module path (for a single service) or a directory such as `-f fused/services` (for one or more services) atomically creates or updates `fused/services/<slug>.ts` and performs no activation by default. Review it with `service plan` and apply it through the normal declarative workflow, or add `--apply` to author the file and activate only these additions immediately. Legacy YAML files are rejected fail-closed. `service list --registry` remains available for explicit read-only browsing, but is not a prerequisite.
+A workspace lookup permission error is not treated as absence and never proceeds
+to Registry search. Registry lookup requires `catalogue.read`.
+Passing `--file` explicitly opts into local TypeScript config authoring: passing a `.ts` module path (for a single service) or a directory such as `-f fused/services` (for one or more services) atomically creates or updates `fused/services/<slug>.ts` and performs no activation by default. Review it with `service plan` and apply it through the normal declarative workflow, or add `--apply` to author the file and activate only these additions immediately. `service list --registry` remains available for explicit read-only browsing, and is not a prerequisite.
 If a later scoped activation fails, the error lists committed, failed, and
 unattempted services and prints a stable code, failed phase, composite request
 ID, whether the failed target may have committed, and exact ID-pinned recovery
@@ -945,8 +971,8 @@ Use `--receipt-out` to retain the plan elsewhere. Applying is always a separate
 | `--reject-enrichment` | | Reject every optional enrichment proposal | `false` |
 | `--overlay` | | Local JSON Fused overlay submitted for reviewed validation | `""` |
 | `--receipt-out` | | Write the resulting import-plan receipt to a specific path | `""` |
-| `--no-browser` | | Print the browser review URL and wait instead of opening it | `false` |
-| `--cloud` | | Publish publicly to Fused Cloud Registry instead of the Enterprise Local Registry | `false` |
+| `--no-browser` | | Print the browser review URL and wait without opening it | `false` |
+| `--cloud` | | Publish publicly to Fused Cloud Registry (explicit opt-in on Hybrid Enterprise Local Registry setups) | `false` |
 | `--json` | | Print the final plan-ready snapshot as JSON | `false` |
 | `--timeout` | | Maximum discovery session duration | `20m0s` |
 
@@ -962,14 +988,14 @@ Import apply requests use a 20-minute timeout unless the global `--timeout`
 flag is explicitly set. A timeout leaves the apply outcome unknown; run the
 exact `fused-cli service import status <operation-id>` command reported by the
 error. Reapplying the exact plan ID and review hash is idempotent and returns
-the stored committed result instead of mutating Registry again.
+the stored committed result without mutating Registry again.
 
 Registry publication may commit before Fused workspace activation fails. In
 that case the command exits non-zero with the structured code
 `import_workspace_activation_failed`, phase `workspace_activation`, commit state
 `committed`, the request and operation IDs, and an exact pinned
 file-free `service add ...` recovery command. The service is already
-published; run the recovery command instead of replaying the import.
+published; run that recovery command directly without replaying the import.
 
 | Argument | Short | Description | Default |
 |----------|-------|-------------|---------|
@@ -985,7 +1011,7 @@ mutation. The immutable plan ID is also the operation ID. Human output reports
 status, phase, commit state, and a compact service/version result after a
 complete commit; `--json` exposes the complete raw status projection. A pending
 row conservatively reports an unknown commit state because another apply may
-still hold its lock; run the returned status command again instead of replaying
+still hold its lock; run the returned status command again without replaying
 apply. Terminal failed or incomplete historical results include a stable code
 and a non-looping recovery command.
 

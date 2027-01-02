@@ -1,6 +1,6 @@
 ---
 name: fused-bucket
-description: "Manage Fused bucket credentials and user connections with fused-cli, including choosing a Managed service instead of storing your own OAuth application pair. Use for buckets, secrets, values, OAuth connect, managed auth, and connected resources. For auth field shapes and request bindings, read fused-config."
+description: "Manage Fused bucket credentials and user connections with fused-cli, including choosing a Managed service or storing your own OAuth application pair. Use for buckets, secrets, values, OAuth connect, managed auth, and connected resources. For auth field shapes and request bindings, read fused-config."
 ---
 
 # Buckets, secrets, and connections
@@ -13,8 +13,8 @@ credentials and webhook ingress a selected Execution Grant *uses*.
 
 A workspace can have more than one bucket for the same service when an explicit
 environment, tenant, or enterprise isolation boundary requires separate
-credentials. Bucket read/value commands and workspace connect take bucket names
-(or full UUIDs as an automation fallback). Credential setup resolves one exact bucket before collecting values so consent
+credentials. Bucket read/value commands and workspace connect accept bucket names
+or full UUIDs. Credential setup resolves one exact bucket before collecting values so consent
 and app selection cannot silently diverge. `connect` defaults `--bucket` to
 `default`; pass it explicitly when using another bucket.
 
@@ -27,7 +27,7 @@ Choose a bucket before writing configuration or credentials:
    or `bucket show <bucket> --services` when the name alone is insufficient.
 3. Run the intended plan, apply, or connect action with that exact candidate.
    A successful `bucket.use` check permits selection. On denial, stop and report
-   the candidate and missing permission; never create a fallback bucket.
+   the candidate and missing permission; never create another bucket silently.
 4. Create a bucket only when the user explicitly requests it or states an
    enterprise, tenant, or environment isolation requirement, and only with
    workspace `bucket.manage`. Creation does not grant `bucket.use`; run the
@@ -61,8 +61,7 @@ catalogs **per bucket** using that bucket's credentials or an existing end-user
 OAuth connection:
 
 - `fused-cli find --grant <name>` and `fused-cli grant|app sync` automatically
-  resolve bucket-synced MCP tools as `<service>/mcp:<tool>` (zero cross-surface
-  `mcp_` prefixing).
+  resolve bucket-synced MCP tools as `<service>/mcp:<tool>`.
 - At runtime, end-user OAuth MCP calls intersect catalog visibility with the
   user's live OAuth permissions. Calling an OAuth service with
   `selector: { endUserRef }` before the user connects automatically returns an
@@ -87,9 +86,9 @@ contexts with strict rules:
 A standalone consent command can reuse one complete application pair without
 copying its fields by passing `--auth-ref '${bucket.auth.<source-service>.<source-auth-name>}'`.
 Both source segments are non-empty and dot-free. Source and destination names
-need not match, but Engine requires compatible OAuth/OIDC credential families.
+need not match, and Engine requires matching OAuth/OIDC credential families.
 References are one level only: the source must contain credential material
-rather than another reference. Rotating the source pair updates every consumer
+directly (never another reference). Rotating the source pair updates every consumer
 on its next request.
 
 The Engine alone derives OAuth/OIDC redirect URIs from its canonical public
@@ -113,7 +112,7 @@ fused-cli service connect slack --bucket default --user-ref user_123 \
 ```
 
 This is explicit-only: it activates *only* when `--auth-ref` names this exact
-form. A missing local credential never falls back to it, and a normal
+form. A missing local credential never routes to a managed app automatically, and a normal
 `${bucket.auth...}` reference never resolves against the broker. No local client
 pair is required; the application's client secret stays on Fused's broker. The
 consumer Engine stores encrypted user tokens and delegates exchange/refresh to
@@ -123,8 +122,8 @@ Check `fused-cli workspace managed-auth status`. Registry announces the broker
 and Engine enrolls in the background when available. `ready` permits use;
 `enrollment_required` can be repaired with `workspace managed-auth enable`.
 `disabled` is a saved opt-out: enable only within the user's requested setup.
-`temporarily_unavailable` calls for connectivity/retry diagnosis, not fallback
-credentials. Enrollment does not guarantee a provider offering. If Registry
+`temporarily_unavailable` calls for connectivity/retry diagnosis without
+substituting local credentials. Enrollment does not guarantee a provider offering. If Registry
 announces no broker, operator configuration is required; do not invent a
 consumer broker-URL setting. `workspace managed-auth disable` saves opt-out,
 retries remote revocation if needed, and preserves local provider connections.
@@ -240,20 +239,19 @@ For `connect`, single values use the auth scheme name; pairs use one quoted
 `"cert=value, key=value"` argument. Values preserve embedded `=` and `;`; use
 interactive setup for values containing literal commas.
 
-`connect` is an **upsert with no separate apply step** -- unlike
-workspace/service/app/grant config, writing a secret takes effect for the *next*
-request immediately, there's nothing to `plan`/`apply` afterward. That also
-means re-running `connect` with a new value is how you rotate a credential;
-there's no versioning or grace period, the old value is simply gone.
+`connect` is an **upsert with no separate apply step**:
+writing a secret takes effect for the *next* request immediately, with nothing to
+`plan`/`apply` afterward. Re-running `connect` with a new value rotates the
+credential immediately with no grace period; the previous value is overwritten.
 
 In a terminal, the picker always offers every matching scheme, including configured
 methods. `--type` selects the public credential family (`api_key`, `oauth`, and
 so on); `--auth-name` selects an exact Registry scheme. Automation must narrow
-multiple matches rather than choosing an arbitrary method. Basic input
+multiple matches explicitly to one exact method. Basic input
 follows the selected scheme's `basic_password_mode`: omission and `required`
 need a non-empty password, `optional` permits one to be empty, and `empty`
 rejects a non-empty password. The CLI writes the password key even when empty
-so a stale older value is replaced. mTLS is always stored as the matching
+so any prior password value is cleared. mTLS is always stored as the matching
 `<name>_cert`/`<name>_key` pair and is validated before storage.
 
 `--expires-at` is optional and purely advisory metadata (`bucket show <bucket-name-or-id> --secrets` flags an expired one) -- nothing auto-rotates or
@@ -265,7 +263,7 @@ values a connection profile references (see `fused-config`).
 When a plan returns typed `credential_readiness` reporting missing bucket
 credentials (with per-service `bucket_id`/`bucket_name` targets), configure
 those exact targets via `fused-cli connect <service> --bucket <bucket>` before
-re-running `plan`. Never create a fallback bucket or select a different one.
+re-running `plan`. Never create another bucket or select a different one.
 Browser setup opens the existing bucket and requires the user's normal bucket
 permissions; it does not grant access or create a bucket.
 
@@ -290,7 +288,7 @@ under deterministic names owned by one shared helper. It derives the callback
 as `<engine.public_url>/workspace/connect/callback`, never from credential
 input or an HTTP Host header.
 
-A target service can reuse a compatible source application's pair through
+A target service can reuse an eligible source application's pair through
 `${bucket.auth.<source-service>.<source-auth-name>}`. Consent start,
 callback exchange, managed refresh, and runtime execution readiness all use
 the same exact resolver, so rotation reaches every consumer without copying
@@ -310,7 +308,7 @@ subsets must include `openid`. This is the same validation used by the built-in
 Fused Auth client (`fused-cli app auth-client`) and Engine's connect-session
 endpoint.
 Pass `--type` and `--auth-name` together when a service exposes multiple
-OAuth/OIDC schemes; otherwise Engine selects the sole compatible scheme.
+OAuth/OIDC schemes; otherwise Engine selects the sole matching scheme.
 Pass `--auth-ref` only when this standalone connection should reuse a complete
 application pair stored for another enabled service in the same bucket (or
 `${fused.bucket.auth.<service>.<authName>}` for a Fused Managed App). The
@@ -323,8 +321,8 @@ hourly. It schedules from the earlier of access-token or provider-declared
 refresh-token expiry, then persists a post-success eligibility boundary so
 staggered Engine replicas do not rotate the same new grant again. Refresh uses
 the exact service version and named auth scheme captured during consent. A
-normal provider call only performs the same refresh as a fallback when the
-access token is due or expired and background work did not finish.
+normal provider call also refreshes on demand whenever the access token is due
+or expired before background work runs.
 Access-token expiry alone is not a reconnect: Engine can rotate it while the
 refresh token remains valid. If refresh material is missing, Engine lets a
 still-valid access token finish its lifetime; once it expires—or if the refresh
@@ -359,9 +357,9 @@ fused-cli workspace connection resources rediscover <connection-id>
 
 With several resources and no default set, a call must pass an explicit
 `X-Fused-Resource-ID` / `resourceId` or it fails with a structured ambiguity
-error. `rediscover` removes resources the provider no longer returns; if the
-default disappears, selection falls back to sole/default/explicit rules
-rather than routing to a stale tenant. How a selected resource's fields
+error. `rediscover` removes resources the provider stops returning; if the
+default disappears, selection uses sole/default/explicit rules and never routes
+to a stale tenant. How a selected resource's fields
 actually get injected into a request (`${resource.base_url}`,
 `${resource.metadata.*}`) is documented in `fused-config`.
 

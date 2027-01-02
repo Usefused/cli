@@ -1,7 +1,7 @@
 # Access management
 
 Use these commands for workspace RBAC and workspace-wide resource sharing. They
-call the Engine immediately; they do not edit `.fused/` files. Mutations are
+call the Engine immediately; they do not edit `fused/` files. Mutations are
 idempotent, and the CLI emits an applied-change OTEL audit event only when the
 Engine reports that state changed.
 
@@ -70,6 +70,7 @@ most 20 ranked matches and has no next-page flag.
 | Workspace connection-profile set/reset | `service.manage` |
 | Notifications | `workspace.read` to read; `notification.update` to acknowledge or dismiss |
 | Per-operation team grants (`workspace team access operation ...`) | `access.read` to list or preview impact; `access.manage` to grant or revoke (team grants also require SSO entitlement) |
+| Execution logs & payloads (`fused-cli logs <id> [--full]`) | `audit.read` for metadata, attribution, and Engine vs. Provider latency; `audit.read` + `execution.payload.read` for `--full` raw request/response payloads |
 | Access inspection/mutation | `access.read` to inspect; `access.manage` to change; assigning Owner also requires `account.manage` |
 
 Treat plan output as authoritative when it names a more specific resource. A
@@ -137,7 +138,7 @@ fused-cli workspace team access bucket revoke platform <bucket> manage
 fused-cli workspace team access app grant platform <app-id> use
 fused-cli workspace team access app revoke platform <app-id> use
 
-# Narrow per-operation grants (one stable operation key instead of service-wide use):
+# Narrow per-operation grants (one stable operation key without service-wide use):
 fused-cli workspace team access operation grant platform billing rest:POST:/v1/charges [--service-version-id <uuid>]
 fused-cli workspace team access operation list [--team platform] [--subject <subject-id>] [--service billing] [--operation-key <key>] [--include-revoked]
 fused-cli workspace team access operation impact <grant-id>
@@ -192,7 +193,7 @@ one company credential container without granting every application team
 workspace-wide, but runtime calls still authenticate with an Execution Grant's
 minted or static opaque token (`fused-tok-...` / `fused-sub-...`); sharing does not mint or distribute runtime tokens.
 
-Use `workspace team access ...` instead when only selected teams need the resource or
+Use `workspace team access ...` when only selected teams need the resource or
 when a team needs management rights.
 
 ## Choose an owner for services, Fused Apps, and Execution Grants
@@ -218,8 +219,8 @@ fused-cli service init acme-billing --openapi fused/specs/acme-billing.yaml --ow
 
 Omit `ownerTeam` for personal ownership. Plan output lists required
 permissions in human-readable output and as `required_permissions` with
-`--json`; inspect those requirements before apply rather than discovering an
-authorization failure during mutation.
+`--json`; inspect those requirements before apply to verify authorization
+upfront.
 
 For a team-owned build, verify both ownership eligibility and dependency
 access before planning:
@@ -232,10 +233,10 @@ fused-cli workspace team build-access <team-slug> --resource bucket
 
 If the intended team is not eligible or lacks dependency access, keep the
 requested ownership unchanged and report the team/resource to the user. Never
-silently fall back to personal ownership or another team.
+silently substitute personal ownership or another team.
 
 When a dependency is missing, an authorised administrator can grant the
-narrowest matching scope rather than changing the team's workspace role:
+narrowest matching scope without changing the team's workspace role:
 
 ```shell
 fused-cli workspace team access service grant <team-slug> <service> use

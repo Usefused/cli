@@ -40,10 +40,10 @@ export default app("customer-brief", { version: "1.0.0" }, () => {
 });
 ```
 
-Discover workspace service operations (primary `<service>:<op>`, MCP `<service>/mcp:<op>` with zero `mcp_` prefixing, and A2A `<service>/a2a:<action>`) and deployed Fused App functions interactively (`fused-cli find`) and sync exact IDE autocomplete types for `@fused/unified-app` (`fused.call(...)`) from your app file or explicit operation IDs:
+Discover workspace service operations (primary `<service>:<op>`, MCP `<service>/mcp:<op>`, and A2A `<service>/a2a:<action>`) and deployed Fused App functions interactively (`fused-cli find --app customer-brief [--fn summarize]`, pressing `Space` to multi-select and insert typed calls while syncing `fused/generated/index.d.ts`), or run `fused-cli app sync` directly to regenerate IDE autocomplete types for `@fused/unified-app` (`fused.call(...)`):
 
 ```sh
-fused-cli find
+fused-cli find --app customer-brief
 fused-cli app sync fused/apps/customer-brief.ts
 fused-cli app sync --operation crm:getCustomer --operation github/mcp:get_me --operation dispute-agent/a2a:sendMessage
 ```
@@ -98,10 +98,11 @@ fused-cli app runtime-client --out ./vendor
 ```
 
 Use `@fused/runtime` with `auth: oidc({ grant: "brief-caller" })` in production
-and local dev. `fused.call(...)` returns a discriminated `ExecutionReceipt`
-(`status: "completed" | "action_required" | "failed"`) without exposing internal
-`bucketId`/`grantId` to callers; operators inspect attribution and payloads via
-`fused-cli logs <execution-id> [--full]`. See the `fused-grant` skill for
+and `cliDevAuth({ grant: "brief-caller" })` in local dev. `fused.call(...)` returns a discriminated `ExecutionReceipt`
+(`status: "completed" | "action_required" | "failed"`) with status, `output`,
+`actionRequired`, `executionId`, and `readHandle`; operators inspect Grant/Bucket/Token
+attribution, Engine vs. Provider latency, and `execution.payload.read`-gated payloads via
+`fused-cli logs <execution-id> [--full]` or the **Activity** / **Grant Analytics** Execution Receipt drawer. See the `fused-grant` skill for
 declarative `fused/grants/*.ts`, OIDC provider setup, owning-team approvals,
 multi-replica quotas (`FUSED_TOKEN_QUOTAS`), and programmatic agent token
 narrowing.

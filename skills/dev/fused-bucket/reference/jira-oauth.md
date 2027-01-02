@@ -2,8 +2,8 @@
 
 Use one visible bucket consistently for Jira OAuth application credentials,
 user connections, and Execution Grants. `bucket list`
-does not prove `bucket.use`; stop on denial and never create or select a
-fallback bucket. This example uses `default`:
+does not prove `bucket.use`; stop on denial and never create or select another
+bucket. This example uses `default`:
 
 ```shell
 fused-cli bucket list
@@ -45,17 +45,17 @@ Declare `x-fused-token-request-media-type: application/json`,
 `auth.oauth2.token_request_media.v1`.
 
 Keep `offline_access` in the consent request. Engine uses that rotating Jira
-refresh grant in its managed startup/hourly refresh pool, and the normal runtime
-request path refreshes only as a missed-work fallback. Jira access-token expiry
+refresh grant in its managed startup/hourly refresh pool, and a normal runtime
+request also refreshes on demand if the access token is due before background work finishes. Jira access-token expiry
 does not require another browser login while the refresh grant remains valid.
 When Atlassian rejects or expires the refresh grant, Engine marks the exact
 connection `reconnect_required`; repeat consent for the same stable user
-reference and selected bucket rather than creating a replacement bucket.
+reference and selected bucket directly.
 
 ## Attach the provider profile
 
-Reference the imported provider profile by exact auth identity in `fused/services/jira.ts` instead of
-copying its body. Keep the timeout on the immutable Jira
+Reference the imported provider profile by exact auth identity in `fused/services/jira.ts` (do not
+copy its body inline). Keep the timeout on the immutable Jira
 version and do not add retry policy:
 
 ```ts
@@ -109,17 +109,27 @@ After consent, select only an opaque Engine resource UUID. Discover visible
 projects, then issue types for the selected project, then required field
 metadata; do not fan out across projects. Pass the chosen project key and issue
 type ID as runtime input to `@fused/runtime` (`createFused({ engineUrl, auth: oidc({ grant: "jira-notifications" }) })`)
-and route Jira with the exact selector:
+and route Jira with the exact `selector` option on `fused.call(...)`:
 
 ```typescript
-selectors: {
-  jira: {
-    endUserRef: "user-42",
-    authType: "oauth",
-    authName: "OAuth2",
-    resourceId: selectedResource.id,
+const receipt = await fused.call(
+  "jira:createIssue",
+  {
+    fields: {
+      project: { key: selectedProjectKey },
+      issuetype: { id: selectedIssueTypeId },
+      summary: "Notification test issue",
+    },
   },
-}
+  {
+    selector: {
+      endUserRef: "user-42",
+      authType: "oauth",
+      authName: "OAuth2",
+      resourceId: selectedResource.id,
+    },
+  },
+);
 ```
 
 For an authorization-only diagnostic, start consent via `fused-cli service

@@ -30,7 +30,9 @@ export default app("customer-brief", { version: "1.0.0", ownerTeam: "team-crm" }
 });
 ```
 
-Fused Apps contain no hardcoded credentials, buckets, or delivery wrappers. Omit `ownerTeam` for personal ownership, or set `ownerTeam: "<team-slug>"` so the owning team must approve any Execution Grant referencing the app. To redact or tokenize sensitive fields before responses leave Engine (on `/mcp` or across all transports), attach `after: [usePii(...)]` hooks on your TypeScript service modules (`fused/services/*.ts`; see [Config as code](CONFIG_AS_CODE.md)). Credential buckets and caller grants are enforced at runtime by the caller's Execution Grant and minted token.
+Fused Apps contain no hardcoded credentials, buckets, or delivery wrappers. Omit `ownerTeam` for personal ownership, or set `ownerTeam: "<team-slug>"` so the owning team must approve any Execution Grant referencing the app. To redact or tokenize sensitive fields before responses leave Engine (on `/mcp` or across all transports), attach `after() { usePii(...); }` hooks on your TypeScript service modules (`fused/services/*.ts`; see [Config as code](CONFIG_AS_CODE.md)) or wrap return values with `usePii(...)`. Credential buckets and caller grants are enforced at runtime by the caller's Execution Grant and minted token.
+
+Use `fused-cli find --app customer-brief` (press `Space` to multi-select) to discover workspace REST, MCP, A2A, and App operations and insert typed `fused.call(...)` invocations directly into `fused/apps/customer-brief.ts`, and run `fused-cli app sync customer-brief` to generate `fused/generated/index.d.ts` autocomplete types.
 
 ## 2. Plan and deploy
 
@@ -94,7 +96,7 @@ if (summary.status === "action_required") {
 }
 ```
 
-`fused.call(...)` returns a discriminated `ExecutionReceipt` (`status: "completed" | "action_required" | "failed"`) without exposing internal `bucketId`/`grantId` to callers; operators inspect attribution and payloads via `fused-cli logs <execution-id> [--full]`. Inside a Fused App, call primary service operations as `<service>:<op>`, MCP operations as `<service>/mcp:<op>` (zero cross-surface `mcp_` prefixing), and A2A actions as `<service>/a2a:<action>`.
+`fused.call(...)` returns a discriminated `ExecutionReceipt` (`status: "completed" | "action_required" | "failed"`) with execution status, `output`, `actionRequired`, `executionId`, and `readHandle`; operators inspect Grant/Bucket/Token attribution, Engine vs. Provider latency, and `execution.payload.read`-gated payloads via `fused-cli logs <execution-id> [--full]` or the **Activity** / **Grant Analytics** Execution Receipt drawer. Inside a Fused App, call primary service operations as `<service>:<op>`, MCP operations as `<service>/mcp:<op>`, and A2A actions as `<service>/a2a:<action>`.
 
 See the bundled `fused-grant` skill and [Config as code](CONFIG_AS_CODE.md) for declarative `fused/grants/*.ts`, OIDC provider registration, team approvals, multi-replica quotas (`FUSED_TOKEN_QUOTAS`), and programmatic agent token narrowing (`fused.auth.mint` / `fused.tokens.createSubstitute`).
 

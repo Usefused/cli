@@ -19,8 +19,7 @@ Fused Apps (`kind: unified_app`, `fused/apps/*.ts`) live under `fused-cli app`,
 and Execution Grants (`kind: grant`, `fused/grants/*.ts`) live under
 `fused-cli grant`. `service sync` pulls active workspace services from Engine
 into `fused/services/<slug>.ts`, while `grant sync` and `app sync` generate
-local static catalog type bindings. Retired draft delivery wrappers, YAML
-config files, and standalone legacy roots are no longer part of the CLI.
+local static catalog type bindings.
 
 ```sh
 fused-cli service init acme-billing --openapi fused/specs/acme-billing.yaml --owner-team team-billing
@@ -43,9 +42,9 @@ fused-cli app sync --operation acme-billing:getInvoice
 fused-cli app runtime-client --out ./vendor
 ```
 
-Fused Apps are TypeScript files (`fused/apps/<name>.ts`) defining reusable functions compiled by Engine during `app plan` and invoked via Engine's single `POST /v1/execute` and `/mcp` surfaces; credentials and caller access are assigned via Execution Grants. Destructive version actions (`app deactivate`) and exact version inspection (`app show`) require `name@version` or an immutable version ID. Execution Grants declare target buckets (with base-service `serviceBuckets`/`webhookBuckets`/`versionPins`), OIDC trust rules, shared multi-replica quotas (`FUSED_TOKEN_QUOTAS`), and explicit operation/event allowlists (`<service>:<operation>`, `<service>/mcp:<operation>` with zero `mcp_` prefixing, `<service>/a2a:<action>`, `<app>:<function>`, or wildcards `<service>:*`, `<service>/mcp:*`, `<service>/a2a:*`) without storing secrets; see the `fused-grant` skill for OIDC minting of revocable opaque tokens (`fused-tok-...` / `fused-sub-...`), team approvals, and break-glass `--static` tokens.
+Fused Apps are TypeScript files (`fused/apps/<name>.ts`) defining reusable functions compiled by Engine during `app plan` and invoked via Engine's single `POST /v1/execute` and `/mcp` surfaces; credentials and caller access are assigned via Execution Grants. Destructive version actions (`app deactivate`) and exact version inspection (`app show`) require `name@version` or an immutable version ID. Execution Grants declare target buckets (with base-service `serviceBuckets`/`webhookBuckets`/`versionPins`), OIDC trust rules, cluster-wide NATS JetStream quotas (`FUSED_TOKEN_QUOTAS`), and explicit operation/event allowlists (`<service>:<operation>`, `<service>/mcp:<operation>`, `<service>/a2a:<action>`, `<app>:<function>`, or wildcards `<service>:*`, `<service>/mcp:*`, `<service>/a2a:*`) without storing secrets; see the `fused-grant` skill for OIDC minting of revocable opaque tokens (`fused-tok-...` / `fused-sub-...`), team approvals, and break-glass `--static` tokens.
 
-Service reads default to enabled workspace services: `service list`, `service version list`, and `service operation list`, while top-level interactive `fused-cli find [target-slug]` (including `--grant <name>` to include bucket-synced MCP catalogs) searches across enabled workspace services (primary, `/mcp`, and `/a2a` surfaces) and deployed Fused Apps (humans in a TTY; automation should use `service operation list <service-slug> --search <query> --json` or `app show <app-name@version> --json`). Add `--registry` for catalog reads, for example `service list --registry --search gmail` or `find stripe --registry`. Use `fused-cli logs <execution-id> [--full]` to inspect execution attribution (`bucket_id`, `grant_id`, `token_id`) and payloads omitted from runtime `ExecutionReceipt`s. Use `--search` consistently for list filtering. Use `connect <service-name>` to set up or edit provider authentication (the picker highlights configured methods, `--bucket` defaults to `default`, and one quoted `"name=value, name=value"` argument with `--no-input` supports automation, including shell-expanded values). Manage bucket entries with `bucket set <name>[=<value>]`, `bucket get <name>`, and `bucket remove <name>` using `--bucket` and `--type secret|env|cert` (default `secret`), or pass `--service <slug>` (with `--location` on `set`) for service-scoped values and provider credential deletion. Inspect bucket contents with `bucket show <bucket>` (`--services`, `--connections`, `--secrets`, `--values`), and manage opt-in secret reveal via `bucket secret reveal|exportable`.
+Service reads default to enabled workspace services: `service list`, `service version list`, and `service operation list`, while top-level interactive `fused-cli find [target-slug]` supports `Space` multi-select with `--app <name>` (plus optional `--fn <name>`) and `--grant <name>` (resolving bucket-synced MCP catalogs) to insert selected operations across enabled workspace services (primary, `/mcp`, and `/a2a` surfaces) and deployed Fused Apps and sync `fused/generated/index.d.ts` (humans in a TTY; automation should use `service operation list <service-slug> --search <query> --json` or `app show <app-name@version> --json`). Add `--registry` for catalog reads, for example `service list --registry --search gmail` or `find stripe --registry`. Use `fused-cli logs <execution-id> [--full]` to inspect Grant/Bucket/Token attribution, Engine vs. Provider latency, and `execution.payload.read`-gated payloads. Use `--search` consistently for list filtering. Use `connect <service-name>` to set up or edit provider authentication (the picker highlights configured methods, `--bucket` defaults to `default`, and one quoted `"name=value, name=value"` argument with `--no-input` supports automation, including shell-expanded values). Manage bucket entries with `bucket set <name>[=<value>]`, `bucket get <name>`, and `bucket remove <name>` using `--bucket` and `--type secret|env|cert` (default `secret`), or pass `--service <slug>` (with `--location` on `set`) for service-scoped values and provider credential deletion. Inspect bucket contents with `bucket show <bucket>` (`--services`, `--connections`, `--secrets`, `--values`), and manage opt-in secret reveal via `bucket secret reveal|exportable`.
 
 For external applications that authenticate workspace users into Fused Engine's OAuth 2.0 authorization server (control-plane management APIs), register permanent OAuth clients in the Engine dashboard under **Settings → OAuth Clients**, or call `POST <engine-url>/oauth/register` directly for temporary one-hour clients (`https://` or HTTP loopback redirect URIs; query `GET <engine-url>/.well-known/oauth-authorization-server` for `scopes_supported`). Registration grants no workspace access until a user signs in, approves consent, and completes Authorization Code with PKCE S256. For CLI and script management access, use `fused-cli login` or personal API keys (`fused-cli workspace user credential issue`). This is separate from storing third-party provider OAuth credentials with `fused-cli connect` and from runtime Execution Grants (`fused-cli grant`).
 
@@ -53,8 +52,8 @@ For deleting an owned Registry service, scheduling its deletion, or keeping name
 audit history, use `service registry lifecycle|delete|deprecate|cancel-deletion`.
 Read the `fused-workspace` skill's Registry deletion section for exact flags,
 ownership, confirmation, and propagation semantics. `service remove` remains
-workspace-only; `service deprecate --at` remains advisory. Check
-`fused-cli service registry --help` before using these commands with an older CLI.
+workspace-only; `service deprecate --at` remains advisory. Run
+`fused-cli service registry --help` to confirm the installed flags.
 
 ## Standing up an Engine (before you have one to connect to)
 
@@ -137,7 +136,7 @@ error.
   `fused-cli config set engine-url <url>`
 - Credential: `--key` flag, a credential saved by `fused-cli login` or
   `fused-cli config set api-key <key>`, `FUSED_API_KEY` personal/service
-  fallback, or `FUSED_LICENSE_KEY` bootstrap Owner fallback.
+  credential, or `FUSED_LICENSE_KEY` bootstrap Owner credential.
 
 ```shell
 fused-cli --engine-url https://engine.example.com login
@@ -167,8 +166,7 @@ intentional one-command override.
 Use `whoami` to inspect the effective credential selected by that precedence.
 Agents must use `whoami --json` before a production mutation when more than one
 of saved login, `FUSED_API_KEY`, or `FUSED_LICENSE_KEY` may be present; branch
-on `local_credential_source` and the returned Engine identity instead of
-guessing from the shell environment.
+on `local_credential_source` and the returned Engine identity directly.
 It prints only non-secret identity, account/workspace, source, authentication
 method, and expiry data. Use `logout` to revoke the saved managed CLI login and
 clear its local key/expiry metadata. Logout intentionally ignores `--key` and
@@ -183,7 +181,7 @@ saved API key has no managed-login provenance and is left unchanged.
 - `--key` / `--engine-url` -- override config/env for one invocation
 - `-f, --file <path>` -- point at a specific config file, disabling `fused/`
   directory discovery
-- `--no-input` -- fail with remediation rather than opening a prompt;
+- `--no-input` -- fail with remediation without opening a prompt;
   `CI=true` enables this automatically. Browser login is allowed because it
   polls an explicit approval URL without reading terminal input.
 - `--timeout <duration>` -- bound Engine requests (default `1m`; spec imports
@@ -195,9 +193,9 @@ saved API key has no managed-login provenance and is left unchanged.
 
 SIGINT/SIGTERM cancel outstanding Engine requests. `CI=true` also disables the
 release update check; set `FUSED_NO_UPDATE_CHECK=1` when only the update check
-should be disabled. In non-interactive mode, replace prompt-oriented options
-with explicit inputs (for example, use `service import discover --select METHOD:/path`
-and an explicit enrichment decision instead of opening selectors).
+should be disabled. In non-interactive mode, supply prompt-oriented options
+as explicit flags (for example, `service import discover --select METHOD:/path`
+and an explicit enrichment decision).
 
 ## Command surface drifts faster than these skills -- verify with `--help`
 
@@ -209,7 +207,7 @@ subcommand you haven't just confirmed, run `fused-cli <command> --help` (e.g.
 `fused-cli service --help`, `fused-cli grant --help`) to see its actual
 current flags and any subcommands these files don't list yet. `fused-cli
 --readme` dumps the full reference for every command at once, useful when
-you need the whole surface rather than one subcommand. Treat a command list
+you need the complete surface in one pass. Treat a command list
 in any of these skills as a starting point for what's likely available, not
 the final word on exact syntax.
 
@@ -233,8 +231,7 @@ mutation unless its domain skill documents a stable alternative.
 `fused-cli skill install` installs from the immutable `skills/<version>/`
 snapshot shipped beside a release binary when available. This is intentionally
 the first source so agent instructions work offline and stay aligned with the
-installed CLI; network and embedded copies support older or source-built
-installations.
+installed CLI; GitHub and embedded copies cover source-built installations.
 
 ## Permissions and team access
 
@@ -269,7 +266,7 @@ All declarative Fused configs are TypeScript modules under `fused/`:
 - `fused/apps/<name>.ts` — `export default app("<slug>", { version, ownerTeam? }, ...)` with `useFunction(...)`
 - `fused/grants/<name>.ts` — `export default grant("<name>", { bucket, ownerTeam?, allow, trust, ... })`
 
-Legacy YAML config files are not supported in Fused v1. Each declarative
+Each declarative
 primitive owns symmetric `<resource> init|validate|plan|apply|sync`
 commands with an optional positional short name or file path (omit the argument
 to discover every file in that primitive's directory): `service
@@ -294,10 +291,9 @@ fused-cli app init <app-name> --version 1.0.0 --owner-team <team-slug> --descrip
 fused-cli grant init <grant-name> --bucket default --allow <service>:<operation> --owner-team <team-slug>
 ```
 
-For explicit legacy maintenance, `fused-cli service refresh-missing-contracts --limit <n>` refreshes a bounded batch of activated
-versions whose runtime snapshot is missing or unpinned. It never runs as an
-implicit workspace-wide fallback. Preserve its Registry-issued generation pin
-exactly and report partial failures instead of widening or replaying the batch.
+For explicit maintenance, `fused-cli service refresh-missing-contracts --limit <n>` refreshes a bounded batch of activated
+versions whose runtime snapshot is missing or unpinned. It runs only when invoked explicitly. Preserve its Registry-issued generation pin
+exactly and report partial failures without widening or replaying the batch.
 
 ## How plan/apply staleness is caught
 
@@ -311,8 +307,8 @@ the Engine, then writes a local receipt at
 `apply` with no `--plan-id` preflights every selected config before applying
 the first one. It rejects a receipt when its config hash changed, when it has
 no `engine_url`, or when it targets a different Engine. Re-run `plan` against
-the intended Engine to replace an invalid receipt; there is no legacy bypass
-for an unbound or cross-Engine receipt. The all-config preflight prevents a
+the intended Engine to replace an invalid receipt; unbound or cross-Engine
+receipts are always rejected. The all-config preflight prevents a
 bad later receipt from being discovered only after an earlier config was
 already applied. Passing an explicit `--plan-id` uses the current config hash
 and active Engine directly, so use it only when the plan ID was captured from
@@ -331,7 +327,7 @@ then `fused-cli grant mint` or OIDC workload exchange).
 An active apply lease returns `plan_apply_in_progress` with HTTP `Retry-After`,
 `error.details.retry_after_seconds`, and
 `error.details.apply_lease_expires_at`. Respect that bounded delay; do not poll
-aggressively or treat the 409 as a permanent lock. A changed revision instead
+aggressively or treat the 409 as a permanent lock. A changed revision
 requires a new plan.
 
 ## Importing a provider API
@@ -368,7 +364,7 @@ to recover fields already present in the object.
 Import apply failures additionally carry the slim recovery contract
 `code`, `phase`, `operation_id`, `commit_state`, and `recovery` inside
 `error`. `commit_state` is `not_committed`, `committed`, or `unknown`; run the
-exact `recovery` command instead of inferring safety from the HTTP status.
+exact `recovery` command directly without inferring safety from the HTTP status.
 If Registry publication commits but Engine workspace activation fails, apply
 returns `import_workspace_activation_failed` with `phase=workspace_activation`
 and `commit_state=committed`. Treat the import as published, run the pinned
@@ -377,8 +373,7 @@ and never replay the import merely because the composite command exited non-zero
 Engine authentication, authorization, and preflight-audit failures on import
 routes use the same shape before Registry is reached. Authentication recovers
 with `fused-cli login`; permission denial points an authorized workspace owner
-to `fused-cli workspace team access workspace set --help` instead of implying that
-`whoami` can grant access. Transport timeout text never includes the raw Engine
+to `fused-cli workspace team access workspace set --help` (`whoami` only inspects identity and cannot grant access). Transport timeout text never includes the raw Engine
 URL; use the wrapped error only for local logs.
 
 For static machine-readable specifications (OpenAPI 3, Swagger 2, Google
@@ -416,7 +411,7 @@ recover a lost response.
 
 A `pending` status uses `commit_state=unknown` because a concurrent apply may
 hold the plan lock while its writes are still invisible. It carries in-progress
-poll guidance rather than a terminal `recovery` command; wait and read status
+poll guidance (not a terminal `recovery` command); wait and read status
 again without replaying apply. Terminal `failed` or
 `IMPORT_RESULT_UNAVAILABLE` status includes a stable code and a non-looping
 planning recovery command. A complete committed status alone prints the stored
@@ -440,7 +435,7 @@ explicitly, and never place credentials, response bodies, or copied secrets in
 the evidence folder.
 
 Service versions and runtime snapshots carry `contract_version` plus
-`required_capabilities`. The CLI is a transport mirror, not the compatibility
+`required_capabilities`. The CLI is a transport mirror, not the contract
 authority: never remove, default, or locally reinterpret these fields. An
 unknown additive documentation field is harmless, but an unknown required
 capability must remain visible so Registry/Engine can reject execution with
@@ -453,7 +448,7 @@ selection contains only version identity, status, and the execution envelope;
 do not add documentation, authentication, or policy objects to that list path.
 Full version contracts belong only to workflows that actually round-trip them,
 such as service synchronization, and their Registry reads must remain
-set-based rather than issuing one singular resolver per service.
+set-based without issuing one singular resolver per service.
 
 A 2xx apply through Engine also activates the exact imported version in that
 workspace and persists the Registry slug used by later workspace services,
@@ -498,22 +493,21 @@ contract scope is known; it defaults to `endpoints`. The plan persists that choi
 so apply uses the reviewed scope without another selection step. Never infer
 `webhooks` merely because the source is AsyncAPI: use the user's intended
 runtime contract. Re-importing one target on an existing provider version is
-non-destructive to the other target: `endpoints` replaces endpoint rows and
+non-destructive to the other target: `endpoints` updates endpoint rows and
 endpoint/shared execution config while retaining webhook rows and verification
-policy; `webhooks` replaces webhook rows and webhook policy while retaining
+policy; `webhooks` updates webhook rows and webhook policy while retaining
 endpoint rows, authentication, routing, connection profiles, and core execution
-policy. Use `all` only when one reviewed artifact authoritatively contains both.
+policy. Use `all` only when one reviewed source file authoritatively contains both.
 
-For a webhook-only fragment whose `info.version` identifies the source artifact
-rather than the destination service version, pass `--destination-version` with
+For a webhook-only fragment whose `info.version` identifies the source document
+separately from the destination service version, pass `--destination-version` with
 `--target webhooks`. The destination must be an exact existing version of the
-owned service; Registry rejects creation and cross-scope use. `--version` keeps
-its existing meaning as a fallback when the source itself has no version. The
+owned service; Registry rejects creation and cross-scope use. `--version` supplies
+an explicit version when the source document omits one. The
 CLI sends these values separately, records only whether a destination was
 present in OTEL, and rejects a successful response that does not echo the exact
-destination so an older server cannot silently ignore the new field. The
-destination must already use Registry's current execution-contract version;
-partial attachment never relabels a retained older endpoint contract. Apply
+destination so the server must confirm the target explicitly. The destination must already use Registry's current execution-contract version;
+partial attachment never relabels a retained endpoint contract. Apply
 preserves the destination's endpoint provenance, visibility/lifecycle status,
 and endpoint surface, then rederives required capabilities from the final
 retained-plus-webhook contract state.
@@ -567,17 +561,17 @@ default, Registry selects one deterministically (`application/json`, vendor
 `+json`, form, multipart, then schema-backed raw), emits
 `multiple_request_media_types`, and persists that exact choice as
 `default_media_type`. A reviewed import overlay can override the choice. Use
-`--strict` when this inference must block publication instead. The alternatives
+`--strict` when this inference must block publication. The alternatives
 and complete Encoding Objects remain in the runtime contract.
 Binary raw payloads and binary multipart parts cross the Fused boundary as
 strict base64 strings and are decoded immediately before the provider request.
 Raw bodies use the declared `body` payload argument; ambiguous extra body
-arguments are rejected. There is no fallback that guesses JSON when request
-content is absent or declares an unknown serialization.
+arguments are rejected. Request content absent or declaring an unknown
+serialization is never guessed as JSON.
 
 One provider operation with a wire shape the runtime cannot reproduce is
-omitted rather than weakening the whole imported service or publishing a
-bodyless operation. Its `unsupported_oas_feature` diagnostic names the exact
+omitted so the rest of the imported service stays executable and no bodyless
+operation is published. Its `unsupported_oas_feature` diagnostic names the exact
 operation and remains visible in plan `--json` diagnostics. Executable and unknown `x-fused-*` extensions always remain exact and
 strict. Very large sets of inert provider `x-*` metadata may be represented in
 the plan by a deterministic count/hash summary so passive documentation does
@@ -586,7 +580,7 @@ not block otherwise executable operations.
 Each imported schema carries canonical raw JSON, dialect, SHA-256 content hash,
 one Registry-derived runtime projection, and bounded projection diagnostics.
 Unions, composition, null, constraints, and all four `additionalProperties`
-states stay exact in raw even when the compatibility projection is narrower.
+states stay exact in raw even when the runtime projection is narrower.
 `fused-cli grant sync`, `fused-cli app sync`, and runtime clients consume the projection and never reinterpret raw schema.
 Responses retain exact/default/range status keys, descriptions, headers, every
 media representation, examples, and links.
@@ -595,17 +589,17 @@ Imported authentication and routing metadata also remains provider-owned.
 Operation security requirements are an ordered OR-of-AND structure: each
 `security_requirements` entry is an alternative, while every named scheme
 inside that entry must be satisfied together. An empty alternative explicitly
-allows anonymous access. `service operation list --registry` renders that order instead of
+allows anonymous access. `service operation list --registry` preserves that exact order without
 collapsing it to one guessed auth method. `service show --registry` exposes imported
 server variables and a Basic scheme's `basic_password_mode` (`required`,
 `optional`, or `empty`); these describe the provider contract and never carry
 credentials. A missing server-variable default stays missing in CLI transport
-rather than being filled locally.
+and is never filled locally.
 
 OAuth2 schemes retain every named flow, refresh URL, and scope description;
-legacy singular flow fields exist only when the source declared exactly one.
+a singular flow field is present only when the source declared exactly one.
 OAuth1 and HTTP challenge behavior is an explicit generic runtime strategy,
-never a provider-name fallback. Ordered security alternatives may bind one
+never inferred from a provider name. Ordered security alternatives may bind one
 scheme to an exact declared server (for example an mTLS endpoint), while an
 empty alternative remains anonymous. Workspace profiles choose `oauth2_flow`;
 CLI never accepts tokens, signing keys, or challenge responses in that selector.
@@ -623,7 +617,7 @@ composition. Review these as non-secret execution contracts: signing
 material appears only as a bucket `secret_ref`. CLI transports the normalized
 shape but never resolves the reference, trusts inbound routing headers as the
 callback URL, advances upload/discovery state, or composes specs; those actions
-belong to the version-compatible Engine.
+belong to the Engine.
 
 OpenAPI 3.2 preserves exact `QUERY` and custom method tokens, named servers,
 `in: querystring` content, device-authorization metadata, response summaries,
@@ -631,14 +625,14 @@ tag hierarchy, and sequential or positional media encodings. Tag hierarchy is
 documentation-only; CLI transports the other canonical fields but never
 serializes a whole query string, frames a provider stream, or
 interprets multipart positions. Registry resolves reusable media types; gated
-`$self`, XML execution, external URI security names, and discriminator fallback
-features must remain diagnostics rather than local approximations.
+`$self`, XML execution, external URI security names, and discriminator default
+features remain diagnostics and are never approximated locally.
 Device Authorization is not an executable flow: public admission must reject
 it even when the source metadata was retained for a precise diagnostic.
 
 Registry returns concise structured diagnostics when source information
 cannot be represented exactly. Correct the source or explicit service config
-metadata rather than silencing a diagnostic by guessing provider behavior.
+metadata directly without silencing a diagnostic by guessing provider behavior.
 
 Postman and other sources may omit a provider version. Supply the provider's
 actual version explicitly in `fused/services/<slug>.ts` (`version: "<version>"`)
@@ -677,12 +671,12 @@ global `--no-input` (or set `CI=true`), choose `--all` or exact `--select`
 flags, and accept offered proposal IDs with repeated `--accept-proposal` or
 reject all optional enrichment with `--reject-enrichment`. This path sends
 typed actions without opening or waiting for browser review. `--no-browser` is
-different: it remains an interactive review, prints the URL instead of opening
+different: it remains an interactive review, prints the URL without opening
 it, and waits for the browser decision.
 
 At `plan_ready`, `service import discover` atomically writes
 `.fused/.state/import.plan.json`. That single default file is the most recent
-discovery plan, so the next command that writes that path replaces it. Use
+discovery plan, so the next command that writes that path overwrites it. Use
 `--receipt-out <path>` to retain another plan; that path is also atomically
 replaced when it already exists. Apply the chosen file with `fused-cli service
 import apply --receipt <path>`. With no `--receipt`, the separate `fused-cli
@@ -714,7 +708,7 @@ fused-cli service apply jira
 Then run `fused-cli bucket list`. Treat its results as visible through
 `bucket.read`, not proven usable, and choose visible `default` or another
 visible candidate. Run connect with that exact candidate; on `bucket.use`
-denial, stop and report it instead of creating a fallback. Create only for an
+denial, stop and report it without creating another bucket. Create only for an
 explicit user request or stated enterprise, tenant, or environment isolation
 requirement with workspace `bucket.manage`; creation does not grant
 `bucket.use`, and self-granting is forbidden. Store the OAuth application pair

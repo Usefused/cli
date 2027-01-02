@@ -1,6 +1,6 @@
 ---
 name: fused-config
-description: "Use this skill for cross-cutting Fused config: execution policy (rate limits, retries, pagination, a base_url override for a wrong/missing spec URL, event_extraction_path, incoming_webhook_config, and whether it's published to the Registry vs. only enforced locally in this workspace), import overlays that supply reviewed non-secret provider facts missing from a machine-readable source, or connection profiles (auth type, OAuth/OIDC resource discovery, dynamic request bindings) attached to a service version or declared directly in an OpenAPI/Postman spec via x-fused-connect. Trigger on 'execution policy', 'rate limit'/'retry config', 'pagination', 'base_url override', 'import overlay', '--overlay', 'webhook verification'/'incoming_webhook_config', 'local override', 'connection profile', 'resource_discovery', 'binding', '${resource...}', or 'x-fused-connect'. For workspace service allowlists, Fused Apps, or bucket/secret storage, read fused-workspace/fused-unified-app/fused-bucket instead."
+description: "Use this skill for cross-cutting Fused config: execution policy (rate limits, retries, pagination, a base_url override for a wrong/missing spec URL, event_extraction_path, incoming_webhook_config, and whether it's published to the Registry vs. only enforced locally in this workspace), import overlays that supply reviewed non-secret provider facts missing from a machine-readable source, or connection profiles (auth type, OAuth/OIDC resource discovery, dynamic request bindings) attached to a service version or declared directly in an OpenAPI/Postman spec via x-fused-connect. Trigger on 'execution policy', 'rate limit'/'retry config', 'pagination', 'base_url override', 'import overlay', '--overlay', 'webhook verification'/'incoming_webhook_config', 'local override', 'connection profile', 'resource_discovery', 'binding', '${resource...}', or 'x-fused-connect'. For workspace service allowlists, Fused Apps, or bucket/secret storage, read fused-workspace, fused-unified-app, or fused-bucket."
 ---
 
 # Cross-cutting runtime config: execution policy & connection profiles
@@ -20,8 +20,8 @@ variable's optional default, enum, and required flag. Do not add these fields
 to bucket auth material or normalize them in CLI config; Registry validates the
 contract and Engine resolves credentials and connection routing at execution.
 Workspace/service and Execution Grant planning preserves the chosen OR branches and validates bucket metadata for
-every scheme in each AND set; a single selector never replaces secondary
-credentials such as mTLS certificates or an additional API token.
+every scheme in each AND set; a single selector leaves secondary
+credentials such as mTLS certificates or an additional API token intact.
 Provider documents may retain protocol-relative or path-relative servers.
 Registry resolves a path-relative server only against the persisted HTTP(S)
 document URL; uploaded sources remain unresolved. Engine never guesses an
@@ -61,8 +61,8 @@ imported OpenAPI/Postman contracts may declare provider connection profiles.
 Service modules never own a bucket's credentials or an app's auth reference.
 
 **For exact flags and subcommand syntax, always run `fused-cli <command>
---help` (or `fused-cli --readme` for the full CLI reference) rather than
-guessing** — these files only cover the *shape* of each config domain so you
+--help` (or `fused-cli --readme` for the full CLI reference) to verify the
+live surface** — these files only cover the *shape* of each config domain so you
 know which command/field to reach for. Flags drift faster than these files.
 
 ## Which reference file to read
@@ -82,7 +82,7 @@ themselves, read `fused-workspace`, `fused-unified-app`, `fused-grant`, or
 Pagination v3 is inherited provider/runtime policy: preserve its ordered
 request, response, continuation, termination, GraphQL, and limit fields exactly,
 and never add it to Fused App or Execution Grant config. Engine applies endpoint policy before the
-effective version/service fallback and streams successful pages as separate
+effective version/service default and streams successful pages as separate
 chunks.
 Quota, concurrency, and retry v3 are Engine-owned execution contracts: preserve
 ordered dimensions, explicit bucket identities/enforcement modes, response
@@ -108,7 +108,7 @@ use a bucket secret (`fused-cli connect <service-slug>` -- see
 whether `apply` runs from a laptop or CI. Binding literal values have the
 same bucket-storage path via `fused-cli bucket set --service <slug> --location <location>`.
 
-When two OAuth/OIDC services can use compatible application credentials in one
+When two OAuth/OIDC services share an application registration in one
 bucket, standalone consent (`fused-cli service connect --auth-ref`) selects its
 exact auth type and name and may reference `"${bucket.auth.<source-service>.<source-auth-name>}"`.
 This is a complete,

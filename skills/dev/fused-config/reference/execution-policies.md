@@ -144,10 +144,10 @@ templates. Always declare termination behavior, repeated-value handling, and
 all four hard limits. Next URLs require an explicit same-origin or allowlist
 policy because a provider response must not redirect Engine toward an
 unreviewed credential-bearing origin. All live config and import ingress accepts
-only the canonical v3 policy shape; older strategy objects are rejected.
+only the canonical v3 policy shape.
 
 Do not repeat pagination in Fused App or Execution Grant config. Engine resolves endpoint policy
-first, then the effective version/service fallback. `@fused/runtime` callers submit
+first, then the effective version/service default. `@fused/runtime` callers submit
 one logical Engine call and receive one aggregate JSON document after every
 successful page completes. A runtime caller may set only a maximum-page
 invocation bound; Engine rejects invalid bounds and never accepts caller-owned
@@ -212,14 +212,11 @@ traffic (`POST /v1/execute`, `/mcp`, and Fused App host calls all read it), and 
 inbound webhook verification at this workspace's own registered slugs too.
 `rate_limit`/`retry`/`pagination`/`base_url`/`server_variables` are resolved per request at
 dispatch time; the two webhook fields are resolved once per `apply` (a local
-override still wins over the Registry-sourced value there, just captured at
-apply time instead of read per inbound request, since ingress denormalizes
-this onto the registration once rather than re-resolving it on every
-delivery). A connection-resource-forced dynamic binding
-(`${resource.base_url}`, see `connection-profiles.md`) still wins over a
-`base_url` override at dispatch time -- it's the more specific, per-connection
-value; `execution_policy.base_url` is the static fallback underneath it, not
-a way to override a live connection's routing.
+override wins over the Registry-sourced value, captured at apply time so
+ingress denormalizes it onto the registration once per apply). A connection-resource-forced dynamic binding
+(`${resource.base_url}`, see `connection-profiles.md`) takes precedence over a
+`base_url` override at dispatch time because it is the more specific, per-connection
+value; `execution_policy.base_url` sets the service/version static base URL underneath it.
 
 `public: true` is a *separate*, additional action: it also publishes
 `rate_limit`/`retry`/`pagination`/`base_url`/`event_extraction_path`/

@@ -21,7 +21,7 @@ only its hash and binds it to the authenticated subject. Use `--no-browser` to
 print the approval URL for an interactive remote session. `login --no-input`
 is valid because browser approval does not require terminal input; combine it
 with `--no-browser` to print the URL for approval elsewhere. Unattended
-automation should use `--key`, `FUSED_API_KEY`, or `FUSED_LICENSE_KEY` instead.
+automation should use `--key`, `FUSED_API_KEY`, or `FUSED_LICENSE_KEY`.
 
 Inspect or revoke the saved login without revealing its credential:
 
@@ -71,8 +71,8 @@ non-interactive behaviour and disables release update checks;
 `FUSED_NO_UPDATE_CHECK=1` disables only the update check.
 
 Agent-readable commands expose `--json`, including reads, plans, Fused App
-init/apply, Execution Grant and OIDC provider commands (`grant init|create|list|get|mint|export|approvals|approve|reject|revoke|provider`),
-`service sync`, `sync --grant`, and per-operation team access commands. Paginated
+init/apply, Execution Grant and OIDC provider commands (`grant init|validate|plan|apply|list|show|mint|approve|reject|revoke|delete|provider|sync`),
+`service sync`, `app sync`, `logs`, and per-operation team access commands. Paginated
 output contains `items`, `total`, `limit`, and `offset`. A command using `--json`
 writes a structured error to stderr on failure and exits non-zero.
 

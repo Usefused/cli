@@ -34,14 +34,13 @@ agents, set `discovery: { skip: true }` in `fused/services/<name>.ts` to
 register the endpoint without credentials at definition time (or
 `discovery: { secret: "<secret-name>", bucket?: "<bucket>" }` for authenticated
 static discovery), then sync bucket-scoped MCP catalogs in Engine. Imported MCP
-operations are always addressed as `<service>/mcp:<operation>` (zero `mcp_`
-prefixing) and A2A actions as `<service>/a2a:<action>`. See [Config as code](CONFIG_AS_CODE.md) and the
+operations are always addressed as `<service>/mcp:<operation>` and A2A actions as `<service>/a2a:<action>`. See [Config as code](CONFIG_AS_CODE.md) and the
 bundled `fused-workspace` skill for `service(...)`, `ownerTeam`, `usePii(...)`,
 and `cache`.
 
 ## Importing from API documentation (`service import`)
 
-When a provider only exposes HTML documentation pages instead of a specification
+When a provider exposes HTML documentation pages without a machine-readable specification
 file, use `service import discover` to crawl admitted documentation pages,
 select exact operations, review optional `x-fused-*` proposals, and produce a
 reviewable import plan receipt:
@@ -107,7 +106,7 @@ fused-cli service import status <operation-id>
 ```
 
 Reapplying the exact `plan_id` and `review_hash` is idempotent and returns the
-stored committed result instead of mutating Registry again. Pass `--json` to
+stored committed result without mutating Registry again. Pass `--json` to
 `service import apply` when automation needs the validated committed proof,
 including operation, service, version, revision, action, and commit state.
 
@@ -118,11 +117,11 @@ exists: do not repeat the import. Run the reported
 `fused-cli service add ... --service-id ... --version ...` command to activate
 that exact immutable version in the workspace.
 
-## Diagnostics, execution compatibility, and identity
+## Diagnostics, execution contracts, and identity
 
 Registry applies safe documentation corrections by default and emits structured
 diagnostics (`diagnostics[].correction`) distinguishing completed repairs
-(`repaired`) from unspecified schemas (`incomplete`). Original source artifacts
+(`repaired`) from unspecified schemas (`incomplete`). Original source files
 remain unchanged; the reviewed adapter version pins the effective contract used
 by both plan and apply.
 

@@ -59,7 +59,7 @@ fused-cli service apply acme-billing
 
 ### 3. Create an Execution Grant, mint tokens, and sync typed definitions
 
-Browse available `<service>:<operation>`, `<service>/mcp:<operation>` (zero `mcp_` prefixing), `<service>/a2a:<action>`, and `<app>:<function>` IDs interactively with `fused-cli find` (or `fused-cli find --grant <name>` to include bucket-synced MCP catalogs), scaffold a declarative Execution Grant at `fused/grants/<grant-name>.ts`, bind a credential bucket and explicit operation allowlist, and apply it:
+Browse available `<service>:<operation>`, `<service>/mcp:<operation>`, `<service>/a2a:<action>`, and `<app>:<function>` IDs interactively with `fused-cli find` (press `Space` to multi-select and pass `--grant <name>` or `--app <name>` to write selections directly into your TypeScript source and sync `.types`), scaffold a declarative Execution Grant at `fused/grants/<grant-name>.ts`, bind a credential bucket and explicit operation allowlist, and apply it:
 
 ```bash
 fused-cli find
@@ -71,12 +71,13 @@ fused-cli grant plan billing-worker
 fused-cli grant apply billing-worker
 ```
 
-Generate typed local catalog declarations for `@fused/runtime` (TypeScript, Python, or Go) directly from the Grant with zero static secrets, and mint a short-lived revocable opaque local dev token `fused-tok-...` (or pass `--static --name <label>` when break-glass static tokens are enabled on the Grant):
+Generate typed local catalog declarations for `@fused/runtime` (TypeScript, Python, or Go) directly from the Grant with zero static secrets, mint a short-lived revocable opaque local dev token `fused-tok-...` (or pass `--static --name <label>` when break-glass static tokens are enabled on the Grant), and inspect execution attribution or permission-gated payloads with `fused-cli logs`:
 
 ```bash
 fused-cli grant sync billing-worker --language typescript
 fused-cli grant mint billing-worker
 fused-cli app runtime-client --out ./vendor
+fused-cli logs <execution-id> [--full]
 ```
 
 ### 4. Author and deploy a Fused App (optional)
@@ -95,7 +96,7 @@ Fused Apps never hardcode credentials or buckets—credentials and caller access
 
 ### 5. Team ownership and per-operation access
 
-Declare `ownerTeam` directly in `fused/services/*.ts` (`fused-cli service init --owner-team <team-slug>`), `fused/apps/*.ts` (`fused-cli app init --owner-team <team-slug>`), and `fused/grants/*.ts` (`fused-cli grant init --owner-team <team-slug>`) so owning teams review and approve Grants targeting their resources (`fused-cli grant show <grant> --approvals`, `fused-cli grant approve`, `fused-cli grant reject`, `fused-cli grant revoke <grant> --approval`). For narrow least-privilege delegation to a single provider operation instead of full service-wide access, manage Stage 1 per-operation team grants:
+Declare `ownerTeam` directly in `fused/services/*.ts` (`fused-cli service init --owner-team <team-slug>`), `fused/apps/*.ts` (`fused-cli app init --owner-team <team-slug>`), and `fused/grants/*.ts` (`fused-cli grant init --owner-team <team-slug>`) so owning teams review and approve Grants targeting their resources (`fused-cli grant show <grant> --approvals`, `fused-cli grant approve`, `fused-cli grant reject`, `fused-cli grant revoke <grant> --approval`). For narrow least-privilege delegation to a single provider operation without granting service-wide access, manage Stage 1 per-operation team grants:
 
 ```bash
 fused-cli workspace team access operation grant platform billing rest:POST:/v1/charges

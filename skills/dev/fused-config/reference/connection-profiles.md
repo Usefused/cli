@@ -27,7 +27,7 @@ Three related but distinct things use different owners:
 
   The source service must be enabled in the workspace with that named pair
   stored in the selected bucket. Engine validates the exact source scheme,
-  completeness, compatibility, and non-chaining invariant.
+  completeness, credential-family match, and non-chaining invariant.
   Credential fields depend on the selected type:
 
   | `type` | required bucket fields |
@@ -50,7 +50,7 @@ Three related but distinct things use different owners:
 
   Engine derives the callback from its validated canonical public URL and
   persists it with the consent session; neither credential input nor an HTTP
-  Host header can select the redirect. A target service may reuse a compatible
+  Host header can select the redirect. A target service may reuse an eligible
   source application through `${bucket.auth.<source-service>.<authName>}`.
   Consent, callback exchange, managed refresh, and runtime execution readiness
   use that same exact resolver.
@@ -70,8 +70,7 @@ Three related but distinct things use different owners:
   `application/json` must be declared by the imported
   `x-fused-token-request-media-type` extension. JSON exchange requires Engine's
   `auth.oauth2.token_request_media.v1` execution capability; an Engine missing
-  it rejects the service contract instead of attempting a differently encoded
-  token request.
+  it rejects the service contract fail-closed.
   Outbound access-token placement is also imported: the OAuth2 scheme's
   `x-fused-oauth-token-placement` extension selects a validated header and
   `raw` or `bearer` format. It requires `auth.oauth2.token_placement.v1` and
@@ -79,7 +78,7 @@ Three related but distinct things use different owners:
   Authorization default. This is public routing metadata; access-token values
   remain in Engine connections. See [OpenAPI/Postman](openapi-postman.md).
   The same imported public policy can require PKCE, join requested scopes with
-  a comma instead of a space, add reviewed fixed authorization/token
+  a comma (`scopes_delimiter: comma`), add reviewed fixed authorization/token
   parameters, and declare refresh-token rotation. Engine always owns and
   overwrites state, client credentials, redirect URI, grant/code/refresh
   values, scopes, nonce, and PKCE fields; imported maps can never supply those
@@ -159,10 +158,10 @@ export default service("jira", {
 `authorizationCode` and selects a flow already declared by that exact Registry
 scheme. It carries no client secret, token, or signing material. Omit it only
 when the scheme has zero or one unambiguous flow; Engine rejects a missing or
-unknown selection for a multi-flow scheme instead of choosing a preferred flow.
+unknown selection for a multi-flow scheme fail-closed.
 
-`resource_discovery.version` is `1` and `stage` is `post_auth`; Registry may
-normalize older omitted ingress values, but new config should always state both.
+`resource_discovery.version` is `1` and `stage` is `post_auth`; always state
+both explicitly in config.
 Discovery is an Engine-owned OAuth callback workflow, not a runtime client method:
 `@fused/runtime` callers select an opaque `resourceId` after discovery and never call
 the discovery operation or parse its provider response themselves.
@@ -171,9 +170,9 @@ the discovery operation or parse its provider response themselves.
 version; `server` names an imported server environment, not an arbitrary
 URL. The portable JSONPath subset is `$.field`, `$.nested.field`,
 `$[*].field`, `$[*].nested.field`. `resource_input` (fields +
-`base_url_template`) is the alternative for services with no discovery
+`base_url_template`) is used for services with no discovery
 endpoint — the caller supplies the routing value (e.g. a Zendesk subdomain)
-instead.
+directly.
 
 ### Typed resource input
 
@@ -243,17 +242,16 @@ value: "${resource.base_url}"               // its routing URL
 value: "${resource.metadata.portal_id}"     // a declared metadata key
 ```
 
-For a literal sourced dynamically rather than hardcoded, set it as a bucket
-value (`fused-cli bucket set ... --service <slug> --location <location>` -- see `fused-bucket`) instead of writing it
-inline here.
+For a literal stored in a bucket (without hardcoding in source), set it as a bucket
+value (`fused-cli bucket set ... --service <slug> --location <location>` -- see `fused-bucket`).
 
 `prefix-${resource.base_url}` is rejected — build URLs with
-`base_url_template` instead. `location` is one of `base_url`, `header`,
+`base_url_template`. `location` is one of `base_url`, `header`,
 `query`, `path`, or literal-only `body` (dynamic values can't target
 `body`). `mode` is `default` or `force`. Runtime precedence: service
 defaults → default bindings → runtime parameters → forced literal bindings →
 forced resource bindings → provider authentication. Forced query values
-replace rather than append; `Authorization`, `Proxy-Authorization`, `Host`,
+overwrite existing entries; `Authorization`, `Proxy-Authorization`, `Host`,
 and other protected/hop-by-hop headers can never be targeted.
 
 ## Profile ownership, provenance, and where each lives

@@ -2,8 +2,7 @@
 
 Fused manages declarative TypeScript modules under `fused/` for all three
 primitives: Services (`fused/services/*.ts`), Fused Apps (`fused/apps/*.ts`),
-and Execution Grants (`fused/grants/*.ts`). Legacy YAML config files are not
-supported in Fused v1.
+and Execution Grants (`fused/grants/*.ts`).
 
 ## Create or pull a config
 
@@ -74,7 +73,7 @@ fused-cli service apply acme-billing
 `ownerTeam` locks team ownership declaratively so any Execution Grant targeting
 the service requires owning-team approval. Post-call `after()` hooks accept one
 or more `usePii(...)` calls (method shorthand `after() { ... }` or arrow
-function `after: () => { ... }`; array syntax is not supported) and stay
+function `after: () => { ... }`) and stay
 workspace-local. For remote auth-gated or OAuth MCP servers and A2A agents, add
 `discovery: { skip: true }` to register the endpoint without credentials at
 definition time (or `discovery: { secret: "<secret-name>", bucket?: "<bucket>" }`
@@ -178,9 +177,9 @@ fused-cli grant init checkout-backend \
 
 Execution Grants (`kind: grant`) declare runtime authority in Git without storing
 credentials, using OIDC workload trust rules (`trust.github`, `trust.k8s`,
-`trust.gcp`, or generic `trust.oidc`). Primary contracts and Capability Apps use
+`trust.gcp`, or generic `trust.oidc`). Primary contracts and Fused Apps use
 `<service>:<operation>` / `<app>:<function>`, MCP operations always use
-`<service>/mcp:<operation>` (zero cross-surface `mcp_` prefixing), and A2A
+`<service>/mcp:<operation>`, and A2A
 actions always use `<service>/a2a:<action>` (`sendMessage`, `getTask`,
 `cancelTask`). `<service>:*` narrows monotonically to `<service>/mcp:*` or
 `<service>/a2a:*`, while `serviceBuckets`, `webhookBuckets`, and `versionPins`
@@ -260,7 +259,7 @@ const fused = createFused({
 });
 ```
 
-For narrow Stage 1 per-operation team permissions instead of service-wide access,
+For narrow Stage 1 per-operation team permissions without granting service-wide access,
 use `fused-cli workspace team access operation {grant,list,impact,revoke}`. See
 the bundled `fused-grant` skill for OIDC provider setup, team approvals,
 and break-glass static tokens.
@@ -315,7 +314,7 @@ unbound, or cross-Fused receipts.
 
 CLI-managed config files and receipts are replaced atomically. Existing file
 permissions are preserved, and structured content is validated before it
-replaces the previous file.
+overwrites the previous file.
 
 ## Sync remote state
 

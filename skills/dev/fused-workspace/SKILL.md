@@ -6,9 +6,9 @@ description: "Manage Fused workspace services, TypeScript service modules (fused
 # Workspace & Service Config (`fused/services/*.ts`)
 
 Workspace state can be managed entirely in the UI. Local config is optional and
-pure TypeScript in Fused v1: each service lives in its own module under
+authored in TypeScript: each service lives in its own module under
 `fused/services/<slug>.ts` exporting a single `export default service("<slug>", { ... })`
-declaration. Legacy YAML config files are not supported. Every module is
+declaration. Every module is
 managed by `fused-cli service init|validate|plan|apply|sync` (omit the target
 argument on `service plan`/`apply` to compose all `fused/services/*.ts` together) and can
 declare enabled versions, team ownership, Registry visibility, deprecation
@@ -60,7 +60,6 @@ skill), and store credentials with the bucket commands in `fused-bucket`. Set
 <team-slug>`) to require owning-team approval on Execution Grants that target
 the service.
 
-There is no `runtime_config` field and no YAML config format in Fused v1.
 `pagination` and `baseUrl` live under `executionPolicy` (one composable v3
 pagination policy per service/version, with provider-contract endpoint
 pagination remaining the more specific tier; `baseUrl` is an override for a
@@ -69,19 +68,17 @@ wrong or missing spec-derived base URL, enforced locally and, with
 `fused-config`'s `reference/execution-policies.md`). Static default `headers`
 can be authored on spec-backed service imports (`from: { openapi: ... },
 headers: { ... }`), while existing third-party Registry services keep their
-imported header contract rather than exposing a `default_headers` override in
-`executionPolicy`.
+imported header contract directly.
 
 `public` is Registry visibility of the service page itself (via
 `updateServicePublic`) -- `true` makes it visible to every Registry
 consumer, `false` keeps it private to this account. Only the owning account
 can set it; it's omitted entirely for a third-party service you don't own.
-Don't confuse this with `executionPolicy.public`, a different owner-only
+Don't confuse this with `executionPolicy.public`, a separate owner-only
 toggle that publishes rate limit/retry/pagination/baseUrl/webhook-verification
-settings to the Registry instead -- and unlike this `public`,
-`executionPolicy` itself always has a real *local* effect in this
-workspace regardless of whether `executionPolicy.public` is set (see
-`fused-config`).
+settings to the Registry; `executionPolicy` itself always has a real *local*
+effect in this workspace regardless of whether `executionPolicy.public` is set
+(see `fused-config`).
 An exact version execution policy wins over the local service default for that
 version. Pagination is not copied into Fused App or Execution Grant config;
 Engine resolves it at dispatch and streams each provider page separately.
@@ -160,7 +157,7 @@ export default service("acme-billing", {
 ```
 
 - Post-call PII hooks are declared with function syntax (`after() { usePii(...); }`
-  or `after: () => usePii(...)`); array syntax `after: [...]` is rejected.
+  or `after: () => usePii(...)`).
 - `--owner-team <team-slug>` emits `ownerTeam: "<team-slug>"` directly inside
   `export default service(...)` so `fused-cli service plan <service-name>`
   and `fused-cli service apply <service-name>` enforce team ownership.
@@ -171,11 +168,11 @@ export default service("acme-billing", {
   `fused-cli grant sync` and `fused-cli app sync`, which generate Runtime SDK
   catalog types).
 - **Surface-qualified operation IDs**: Primary contracts (OpenAPI, GraphQL,
-  Postman, Google Discovery) remain `<service>:<operation>`. Attached or
+  Postman, Google Discovery) use `<service>:<operation>`. Attached or
   standalone MCP operations always use `<service>/mcp:<operation>` (or
-  `@<provider>/<slug>/mcp:<operation>`) with zero cross-surface `mcp_`
-  prefixing even when OpenAPI shares the same operation name (`github:get_me`
-  vs `github/mcp:get_me`). A2A Agent operations always use
+  `@<provider>/<slug>/mcp:<operation>`) under their exact upstream tool names
+  even when OpenAPI shares the same operation name (`github:get_me` and
+  `github/mcp:get_me`). A2A Agent operations always use
   `<service>/a2a:<action>` (`sendMessage`, `getTask`, `cancelTask`).
 
 ### 3-layer MCP & A2A onboarding and discovery
@@ -220,8 +217,8 @@ migrate. Actually deactivating it later is a separate step: `service remove <slu
 
 Removal itself is blocked by default if any Fused App or Execution Grant in the same
 Registry account still references the service or version being removed --
-the plan comes back with a blocker requiring an explicit decision rather
-than silently breaking those consumers. Pass `--force` on the corresponding
+the plan comes back with a blocker requiring an explicit decision so active
+consumers are never silently broken. Pass `--force` on the corresponding
 remove command to accept that and remove it anyway.
 There's no automatic date-triggered cutover from `deletionDate` / `effectiveAt` alone --
 perform the workspace removal separately when appropriate. Do not describe
@@ -259,7 +256,7 @@ fused-cli service registry cancel-deletion <service> --json
 `<service>` accepts an owned slug, `@provider/slug`, or an exact service UUID.
 These commands work independently of workspace activation. After deletion,
 use the retained UUID to inspect lifecycle state because normal catalogue lookup
-no longer resolves deleted definitions. Never substitute a similarly named service.
+resolves only active definitions. Never substitute a similarly named service.
 
 `--delete-at` requires a future RFC3339 timestamp with a timezone (`Z` or an
 explicit offset). The CLI normalizes it to UTC; the Registry validates it again
@@ -277,8 +274,8 @@ A successful mutation returns a JSON receipt with `ok`, `scope: "registry"`,
 `service_id`, `action`, and `delete_at`. It acknowledges the Registry mutation,
 not completed reconciliation by every Engine. On a timeout or lost response,
 inspect `lifecycle <UUID>` before deciding whether to retry; do not infer failure
-or silently replay deletion. Old CLI, Engine, or Registry builds must be upgraded
-to support this lifecycle; never substitute advisory deprecation for a missing endpoint.
+or silently replay deletion. Always keep CLI, Engine, and Registry builds aligned
+for this lifecycle; never substitute advisory deprecation for a missing endpoint.
 
 Confirmed deletion removes full definitions, schemas, documentation, profiles,
 policies, and import payloads. Small service/version/operation IDs and names plus
@@ -344,11 +341,11 @@ action. It checks the access-filtered workspace first by exact name or slug
 (`service.read`) and reuses that result. Only when absent does it call the
 Registry's set-based reference resolver (`catalogue.read`), which shares the
 lexical ranking and provider-identity policy of `service list --registry --search`. In a
-terminal, ambiguous results open selection and every Registry fallback is
+terminal, ambiguous results open selection and every Registry lookup is
 confirmed before the selected Registry result is activated. In CI or `--no-input`,
 unique or exact results are activated deterministically; ambiguous results fail
 until the caller supplies an exact provider-qualified slug or service ID. A permission error is not a miss:
-stop instead of falling through, changing credentials, or guessing another
+stop immediately without querying Registry, changing credentials, or guessing another
 service. Do not require a separate `service list --registry` command first.
 
 For add, a provider-qualified identity must use the complete
@@ -367,11 +364,11 @@ additive service mutation for only the resolved references. It reads no local
 workspace file, creates no local config, and cannot remove an unrelated active
 service.
 
-Passing `--file` explicitly selects declarative authoring instead: pass a
+Passing `--file` explicitly selects declarative authoring: pass a
 single `.ts` file path (for one service) or a directory such as
 `-f fused/services` (for one or more services) to create or update
 `fused/services/<slug>.ts` atomically, and Engine state remains unchanged
-unless `--apply` is also passed. Legacy YAML targets are rejected. The command
+unless `--apply` is also passed. The command
 never implicitly edits local files under `fused/services/` when `--file` is
 omitted. Use `service plan` and `service apply` for the reviewable full declarative path.
 If a later scoped activation
@@ -384,7 +381,7 @@ separate commands for different explicit provider versions. Use `service list` f
 ## Permissions and team access
 
 Finding a Registry service does not imply permission to activate it. The add
-command's workspace lookup requires `service.read`; only its Registry fallback
+command's workspace lookup requires `service.read`; Registry lookup
 requires `catalogue.read`. File-free use and explicit `--file --apply` use call
 the scoped additive Engine endpoint for each resolved target. Explicit
 `--file` without `--apply` only authors local intent. Planning a declarative draft requires `workspace.read` and `service.manage`
@@ -394,7 +391,7 @@ credential material can require `credentials.manage`. Built-in Admin and Owner
 workspace roles provide the activation permissions, while Builder and Viewer
 do not.
 
-If lookup or Registry fallback reports a permission denial, stop before writing
+If lookup or Registry search reports a permission denial, stop before writing
 the config or activating a service. If declarative plan/apply or scoped activation reports a denial,
 preserve the local draft and report any already-committed sibling activations.
 Report the missing permission and resource; do not describe a local file edit as
