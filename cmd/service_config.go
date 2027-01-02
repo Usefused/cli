@@ -58,8 +58,72 @@ func init() {
 	addJSONOutputFlag(serviceValidateCmd)
 	servicePlanCmd.Flags().Bool(jsonOutputFlag, false, "Print plan result JSON, including summary and notifications")
 	servicePlanCmd.Flags().String("receipt-out", "", "Write the plan receipt to a specific path")
+	addServiceDiscoveryFlags(servicePlanCmd)
 	serviceApplyCmd.Flags().String("plan-id", "", "Apply a specific remote plan ID for a single service config")
 	serviceApplyCmd.Flags().String("receipt", "", "Read a specific plan receipt for a single service config")
+	addServiceDiscoveryFlags(serviceApplyCmd)
+}
+
+// addServiceDiscoveryFlags registers optional authenticated remote URL discovery flags onto a service lifecycle command.
+func addServiceDiscoveryFlags(cmd *cobra.Command) {
+	cmd.Flags().String("discovery-secret", "", "Bucket secret name used for authenticated spec, MCP, or GraphQL URL discovery")
+	cmd.Flags().String("discovery-bucket", "default", "Bucket name or UUID for --discovery-secret")
+	cmd.Flags().String("discovery-header", "", "Optional HTTP header name for --discovery-secret (for example Authorization or X-API-Key)")
+}
+
+// parseServiceDiscoveryFlags reads and validates optional --discovery-* flag overrides from cmd fail-closed.
+func parseServiceDiscoveryFlags(cmd *cobra.Command) (discoveryCLIOptions, error) {
+	var opts discoveryCLIOptions
+	// Return zero overrides when invoked from synthetic tests without a Cobra command.
+	if cmd == nil {
+		return opts, nil
+	}
+	flags := cmd.Flags()
+	// Validate --discovery-secret only when explicitly supplied on the command line.
+	if flags.Lookup("discovery-secret") != nil && flags.Changed("discovery-secret") {
+		secret, err := flags.GetString("discovery-secret")
+		// Propagate pflag read failures fail-closed.
+		if err != nil {
+			return discoveryCLIOptions{}, err
+		}
+		// Reject blank, whitespace-containing, or inline-credential --discovery-secret values without echoing raw secrets.
+		if err := configfile.ValidateDiscoverySecretName(secret); err != nil {
+			return discoveryCLIOptions{}, fmt.Errorf("--discovery-secret: %w", err)
+		}
+		opts.secret = secret
+		opts.secretChanged = true
+	}
+	// Read default or explicit --discovery-bucket value while tracking whether the caller explicitly passed it.
+	if flags.Lookup("discovery-bucket") != nil {
+		bucket, err := flags.GetString("discovery-bucket")
+		// Propagate pflag read failures fail-closed.
+		if err != nil {
+			return discoveryCLIOptions{}, err
+		}
+		opts.bucket = bucket
+		// Validate explicit --discovery-bucket overrides fail-closed so blank values never fall through silently.
+		if flags.Changed("discovery-bucket") {
+			if err := configfile.ValidateDiscoveryBucketRef(bucket); err != nil {
+				return discoveryCLIOptions{}, fmt.Errorf("--discovery-bucket: %w", err)
+			}
+			opts.bucketChanged = true
+		}
+	}
+	// Validate --discovery-header only when explicitly supplied on the command line.
+	if flags.Lookup("discovery-header") != nil && flags.Changed("discovery-header") {
+		header, err := flags.GetString("discovery-header")
+		// Propagate pflag read failures fail-closed.
+		if err != nil {
+			return discoveryCLIOptions{}, err
+		}
+		// Require a valid RFC 9110 HTTP header token when --discovery-header is specified.
+		if err := configfile.ValidateDiscoveryHeaderName(header); err != nil {
+			return discoveryCLIOptions{}, fmt.Errorf("--discovery-header: %w", err)
+		}
+		opts.header = header
+		opts.headerChanged = true
+	}
+	return opts, nil
 }
 
 // runServiceValidate validates one targeted or all discovered service configs offline without contacting Engine.
@@ -103,12 +167,18 @@ func runServicePlan(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	discoveryOpts, err := parseServiceDiscoveryFlags(cmd)
+	// Reject invalid --discovery-* flag values locally before contacting Engine.
+	if err != nil {
+		return err
+	}
 	return runConfigPlan(planOptions{
 		scope:       configScopeService,
 		targetFile:  target,
 		filter:      filterWorkspace,
 		jsonOut:     wantsJSON(cmd),
 		receiptOut:  receiptOut,
+		discovery:   discoveryOpts,
 		output:      cmd.OutOrStdout(),
 		auditCtx:    cmd.Context(),
 		auditAction: cmd.CommandPath(),
@@ -132,6 +202,11 @@ func runServiceApply(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	discoveryOpts, err := parseServiceDiscoveryFlags(cmd)
+	// Reject invalid --discovery-* flag values locally before reading receipts or contacting Engine.
+	if err != nil {
+		return err
+	}
 	// Warn operators on a best-effort basis before committing service changes to a production Engine.
 	warnIfProductionEnvironment(cmd)
 	return runConfigApply(withApplyAudit(cmd, applyOptions{
@@ -140,6 +215,7 @@ func runServiceApply(cmd *cobra.Command, args []string) error {
 		filter:      filterWorkspace,
 		planID:      planID,
 		receiptPath: receiptPath,
+		discovery:   discoveryOpts,
 		output:      cmd.OutOrStdout(),
 	}))
 }

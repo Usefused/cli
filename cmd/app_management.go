@@ -100,9 +100,9 @@ func appListCommand() *cobra.Command {
 			return writeJSONPage(cmd, page.Items, page.Total, appListFlags)
 		}
 		w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 8, 2, ' ', 0)
-		fmt.Fprintln(w, "NAME\tAPP_ID\tVERSIONS\tLATEST\tSTABLE")
+		fmt.Fprintln(w, "NAME\tAPP_ID\tVERSIONS\tLATEST\tSTATUS")
 		for _, a := range page.Items {
-			fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n", a.Name, a.AppFamilyID, a.VersionCount, a.LatestVersion, a.StableVersion)
+			fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n", a.Name, a.AppFamilyID, a.VersionCount, a.LatestVersion, a.LatestStatus)
 		}
 		// Output failures cannot report a successful page.
 		if err := w.Flush(); err != nil {
@@ -140,10 +140,10 @@ func appVersionListCommand() *cobra.Command {
 			return writeJSONPage(cmd, page.Items, page.Total, appVersionFlags)
 		}
 		writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 8, 2, ' ', 0)
-		fmt.Fprintln(writer, "NAME\tVERSION\tAPP_ID\tVERSION_ID\tSTABLE\tSTABLE_VERSION_ID\tSTATUS\tCREATED")
+		fmt.Fprintln(writer, "NAME\tVERSION\tAPP_ID\tVERSION_ID\tSTATUS\tCREATED")
 		for _, app := range page.Items {
-			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\n",
-				app.Name, app.Version, app.AppFamilyID, app.AppID, app.Stable, app.StableVersionID, app.Status, app.CreatedAt)
+			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				app.Name, app.Version, app.AppFamilyID, app.AppID, app.Status, app.CreatedAt)
 		}
 		// Report incomplete table writes as errors.
 		if err := writer.Flush(); err != nil {
@@ -157,20 +157,46 @@ func appVersionListCommand() *cobra.Command {
 	return c
 }
 
-// runAppShow prints confirmed Engine-owned metadata for one exact Fused App version.
+// runAppShow prints confirmed Engine-owned metadata and public `<app>:<function>` entries for one exact Fused App version.
 func runAppShow(cmd *cobra.Command, client *api.Client, id string) error {
 	result, err := client.GetApp(id)
 	// No synthetic metadata replaces a failed read.
 	if err != nil {
 		return err
 	}
-	// Machine output retains all Engine metadata verbatim.
+	// Machine output retains all Engine metadata and structured function schemas verbatim.
 	if wantsJSON(cmd) {
 		return writeJSON(cmd, result)
 	}
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "name:\t%s\nkind:\t%s\nversion:\t%s\nstatus:\t%s\napp_id:\t%s\nversion_id:\t%s\n",
-		result.Name, result.Kind, result.Version, result.Status, result.AppFamilyID, result.AppID)
-	return err
+	out := cmd.OutOrStdout()
+	// Emit core version identity header lines first.
+	if _, err := fmt.Fprintf(out, "name:\t%s\nkind:\t%s\nversion:\t%s\nstatus:\t%s\napp_id:\t%s\nversion_id:\t%s\n",
+		result.Name, result.Kind, result.Version, result.Status, result.AppFamilyID, result.AppID); err != nil {
+		return err
+	}
+	// Render exported public functions as `<app>:<function>` call IDs so operators can copy them into Grants or fused.call(...).
+	if len(result.Entries) > 0 {
+		if _, err := fmt.Fprintln(out, "functions:"); err != nil {
+			return err
+		}
+		for _, entry := range result.Entries {
+			callID := result.Name + ":" + entry.Name
+			meta := ""
+			// Include idempotency mode when configured above "off" so callers see Idempotency-Key requirements immediately.
+			if mode := strings.TrimSpace(entry.Idempotency); mode != "" && mode != "off" {
+				meta = fmt.Sprintf("  (idempotency: %s)", mode)
+			}
+			desc := ""
+			// Append concise description when authored on useFunction.
+			if trimmedDesc := strings.TrimSpace(entry.Description); trimmedDesc != "" {
+				desc = "  " + trimmedDesc
+			}
+			if _, err := fmt.Fprintf(out, "  %s%s%s\n", callID, meta, desc); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // runAppDeactivate disables one exact Fused App version and never retries the mutation.

@@ -60,7 +60,7 @@ most 20 ranked matches and has no next-page flag.
 | Existing Fused App plan | `app.unified_app.manage` and `service.read` for referenced services |
 | Fused App apply | `app.unified_app.create` for new or `app.unified_app.manage` for existing apps, plus `service.consume` for referenced services |
 | Fused App inspection (`app list`/`show`/`versions`) | `app.unified_app.read` |
-| Execution Grant & static token management (`grant create`/`plan`/`apply`/`mint`/`tokens`/`revoke`) | `token.manage` plus `bucket.use` for bound outbound buckets (and `bucket.webhooks.subscribe` for webhook buckets/events); `token.read` to list/get/export; approving team membership for `grant approve`/`reject`/`revoke-approval`; `access.manage` (`access.read` to inspect) for `grant provider` |
+| Execution Grant & static token management (`grant init`/`plan`/`apply`/`mint`/`show`/`revoke`/`delete`) | `token.manage` plus `bucket.use` for bound outbound buckets (and `bucket.webhooks.subscribe` for webhook buckets/events); `token.read` to list/show; approving team membership for `grant approve`/`reject` and `grant revoke --approval`; `access.manage` (`access.read` to inspect) for `grant provider` |
 | Fused App deactivate | `app.unified_app.manage` |
 | Bucket queries | `bucket.read`; values need `bucket.values.read`; secret metadata needs `credentials.metadata.read`; connections need `connection.read` |
 | Bucket/value/secret mutations | Workspace `bucket.manage` to create; `bucket.manage` for values; `credentials.manage` for secrets |
@@ -190,7 +190,7 @@ or runs a Fused App against that bucket, so a platform team can maintain
 one company credential container without granting every application team
 `bucket.manage`. A workspace-shared Fused App scope is visible and usable
 workspace-wide, but runtime calls still authenticate with an Execution Grant's
-minted JWT or static token; sharing does not mint or distribute runtime tokens.
+minted or static opaque token (`fused-tok-...` / `fused-sub-...`); sharing does not mint or distribute runtime tokens.
 
 Use `workspace team access ...` instead when only selected teams need the resource or
 when a team needs management rights.
@@ -214,7 +214,6 @@ fused-cli service init acme-billing --openapi fused/specs/acme-billing.yaml --ow
 # - fused/services/<name>.ts: export default service("...", { version: "1.0.0", ownerTeam: "platform" }, ...)
 # - fused/apps/<name>.ts:     export default app("...", { version: "1.0.0", ownerTeam: "platform" }, ...)
 # - fused/grants/<name>.ts:   export default grant("...", { ownerTeam: "platform", ... })
-# (Imperative `fused-cli grant create` also accepts `--owner-team <team-slug>`.)
 ```
 
 Omit `ownerTeam` for personal ownership. Plan output lists required

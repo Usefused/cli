@@ -86,7 +86,7 @@ func configureServiceSurface() {
 		serviceListFlags = workspaceServiceListFlags
 		return runServiceOperations(cmd, args[0])
 	})
-	relocateCommand(serviceOperationCmd, serviceOperationFindCmd, serviceOperationFindCmd.Use, serviceOperationFindCmd.Short)
+	relocateCommand(RootCmd, findCmd, findCmd.Use, findCmd.Short)
 	for _, c := range []*cobra.Command{serviceShowCmd, serviceOperationShowCmd} {
 		c.Flags().Bool("registry", false, "Read the Registry catalog instead of enabled workspace services")
 		c.PreRunE = requireWorkspaceService

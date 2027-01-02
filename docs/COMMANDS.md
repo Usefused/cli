@@ -19,7 +19,7 @@ npm install ./vendor/fused-runtime/fused-runtime-0.1.0.tgz
 for TypeScript/JavaScript runtimes (Node 24+, Bun, Deno, edge workers), including
 compiled JS and declaration files. It prints the exact install command for its
 bundled version. Runtime calls authenticate against Engine's single `POST /v1/execute`
-route using short-lived Ed25519 JWTs minted from an Execution Grant (`fused-cli grant`,
+route using short-lived revocable opaque tokens (`fused-tok-...` / `fused-sub-...`) minted from an Execution Grant (`fused-cli grant`,
 OIDC workload exchange via `auth: oidc({ grant })`, or `fused-cli grant mint`) or an
 opt-in break-glass static token (`fused-cli grant mint --static`). Pair it with
 `fused-cli grant sync <name>` to generate typed local catalog definitions for your
@@ -63,7 +63,7 @@ reads keep the same safe projection as human output: secret values, decrypted
 connect credentials, and static token secrets are never returned by list
 commands. Plan commands retain their existing `--json` plan-result contract;
 `service import apply`, Fused App apply, Execution Grant and OIDC provider commands
-(`grant create|plan|apply|mint|export|approve|reject|revoke|revoke-approval|revoke-token|provider`),
+(`grant init|validate|plan|apply|list|show|mint|approve|reject|revoke|delete|provider`),
 per-operation team access commands, `service sync`, `app sync`, and `grant sync` also provide stable JSON.
 
 When a command using `--json` fails, stdout remains reserved for successful
@@ -534,7 +534,7 @@ fused-cli app init customer-brief -f fused/apps/custom.ts --json
 | `--description` | | Optional summary of what the Fused App does | `""` |
 | `--json` | | Print the scaffold result as JSON | `false` |
 
-See [Fused Apps](UNIFIED_APPS.md) for authoring `useFunction` and `fused.call(...)`, planning/applying the app, and authorizing callers via Execution Grants (`fused-cli grant init` / `fused-cli grant create`).
+See [Fused Apps](UNIFIED_APPS.md) for authoring `useFunction` and `fused.call(...)`, planning/applying the app, and authorizing callers via Execution Grants (`fused-cli grant init` + `fused-cli grant plan` + `fused-cli grant apply`).
 
 ## `app plan [app-name-or-path]`
 
@@ -561,9 +561,20 @@ Apply the saved plan for one targeted or all discovered Fused App configurations
 
 Validate one targeted or all discovered Fused App (`kind: unified_app`) configuration files offline without contacting Engine. Supports `--json`.
 
+## `find [target-slug]`
+
+Interactively search operations across all enabled workspace services (primary `<service>:<operation>`, MCP `<service>/mcp:<operation>` with zero cross-surface `mcp_` prefixing, and A2A `<service>/a2a:<action>`) and deployed Fused Apps (`<app>:<function>`). Scope to one service or Fused App when `<target-slug>` is supplied, pass `--grant <name>` to resolve bucket-synced MCP catalogs and add selected operations directly to a Grant's `allow` list, or pass `--registry` with `<target-slug>` to browse an unactivated Registry service. Type `<target>:`, `<target>/mcp:`, `<target>/a2a:`, or fuzzy text, press Enter to search, `c` to copy an `await fused.call(...)` snippet, and `s` (or `--sync`) to merge TypeScript types into `fused/generated/index.d.ts`.
+
+```sh
+fused-cli find
+fused-cli find --grant billing-worker
+fused-cli find billing-ops
+fused-cli find stripe --registry
+```
+
 ## `app list`
 
-List each visible Fused App family once. `--limit` defaults to 20 and `--offset` to 0. `--json` returns `items` and `total`, stable family identity, version count, and latest/stable version metadata.
+List each visible Fused App family once. `--limit` defaults to 20 and `--offset` to 0. `--json` returns `items` and `total`, stable family identity, version count, and latest version metadata.
 
 ```sh
 fused-cli app list
@@ -576,7 +587,7 @@ List immutable versions of one Fused App, or all visible versions when the selec
 
 ## `app show <app-name@version-or-version-id>`
 
-Inspect one exact Fused App version. There is no implicit latest-version selection.
+Inspect one exact Fused App version, including its exported `<app>:<function>` entries (with idempotency requirements and JSON schemas in `--json` mode). There is no implicit latest-version selection.
 
 ## `app deactivate <app-name@version-or-version-id>`
 
@@ -584,13 +595,13 @@ Permanently deactivate one exact Fused App version. Human-readable references mu
 
 ## `grant`
 
-Manage Execution Grants (`kind: grant`), OIDC workload identity providers and trust bindings, team-owned service and Fused App approval gates, ephemeral developer JWT minting, opt-in break-glass static tokens, and Grant export. All control-plane reads (`grant list`, `grant get`, `grant tokens`, `grant approvals`, `grant provider list/get`) query Engine GraphQL (`/engine/graphql`), while only `GET /v1/grants/{grant}/catalog` (used by `fused-cli grant sync`) is a REST `GET` route. All `grant` subcommands accept `--json`.
+Manage Execution Grants (`kind: grant`), OIDC workload identity providers, team-owned service and Fused App approval gates, ephemeral developer opaque token minting (`fused-tok-...`), and opt-in break-glass static tokens. All control-plane reads (`grant list`, `grant show`, `grant show --tokens`, `grant show --approvals`, `grant provider list/show`) query Engine GraphQL (`/engine/graphql`), while only `GET /v1/grants/{grant}/catalog` (used by `fused-cli grant sync`) is a REST `GET` route. All `grant` subcommands accept `--json`.
 
-> **Substitute token minting is SDK-only:** Task-scoped narrowed tokens and depth-1 substitute tokens are minted programmatically in `@fused/runtime` via `fused.auth.mint(...)` (OIDC narrowing) or `fused.tokens.createSubstitute(...)` (depth-1 substitute from a delegable parent token). There is no CLI substitute command.
+> **Substitute token minting is SDK-only:** Task-scoped narrowed tokens (`fused-tok-...`) and depth-1 substitute tokens (`fused-sub-...`) are minted programmatically in `@fused/runtime` via `fused.auth.mint(...)` (OIDC narrowing) or `fused.tokens.createSubstitute(...)` (depth-1 substitute from a delegable parent token). There is no CLI substitute command.
 
 ### Declarative Grant lifecycle (`grant init|validate|plan|apply`)
 
-Scaffold, validate, plan, and apply declarative TypeScript Grants under `fused/grants/*.ts` (`import { grant } from "@fused/runtime"` or `import { grant, trust } from "@fused/runtime"`):
+Execution Grants and their OIDC workload/actor trust rules (`trust.github`, `trust.k8s`, `trust.gcp`, `trust.oidc`) are managed exclusively as declarative TypeScript modules under `fused/grants/*.ts` (`import { grant } from "@fused/runtime"` or `import { grant, trust } from "@fused/runtime"`):
 
 ```sh
 fused-cli grant init billing-worker --bucket default --allow acme-billing:getInvoice --owner-team team-billing
@@ -606,60 +617,34 @@ Create an Execution Grant at `fused/grants/<grant-name>.ts` (or the `.ts` path g
 | Flag | Description | Default |
 |---|---|---|
 | `--bucket` | Default credential bucket slug or UUID | `"default"` |
-| `--allow` | Flat-catalog operations to allow (repeatable or comma-separated; defaults to a clearly commented starter placeholder when omitted) | `[]` |
+| `--allow` | Flat-catalog operations to allow (`<service>:<op>`, `<service>/mcp:<op>`, `<service>/a2a:<action>`, `<app>:<fn>`, or wildcards `<service>:*`, `<service>/mcp:*`, `<service>/a2a:*`; repeatable or comma-separated) | `[]` |
 | `--owner-team` | Optional owning workspace team slug emitted as `ownerTeam` | `""` |
 | `--allow-static-tokens` | Opt into break-glass static token issuance under this Grant | `false` |
-| `--allow-developer-mint` | Allow eligible developers to mint short-lived local dev JWTs via `fused-cli grant mint` | `true` |
+| `--allow-developer-mint` | Allow eligible developers to mint short-lived local dev tokens (`fused-tok-...`) via `fused-cli grant mint` | `true` |
 | `--can-delegate` | Allow depth-0 minted tokens to derive depth-1 narrowed substitute tokens | `false` |
 | `--json` | Print the scaffold result as JSON | `false` |
 
-### `grant create <grant-name>`
-
-Create an Execution Grant bound to one or more buckets and explicit flat-catalog operations (`<service>:<operation>`, `<app>:<function>`, or `<service>:*`) and/or webhook events.
-
-```sh
-fused-cli grant create billing-worker \
-  --bucket default \
-  --allow stripe:listInvoices \
-  --allow hubspot:getContact \
-  --transport runtime,mcp \
-  --allow-developer-mint \
-  --json
-```
-
-| Flag | Description | Default |
-|---|---|---|
-| `--allow` | Flat-catalog operations to allow (repeatable or comma-separated) | `[]` |
-| `--bucket` | Default credential bucket slug or UUID | `""` |
-| `--service-bucket` | Per-service outbound bucket override in `service=bucket` format (repeatable) | `[]` |
-| `--webhook-bucket` | Per-service webhook bucket override in `service=bucket` format (repeatable) | `[]` |
-| `--version-pin` | Per-target version pin in `target=version` format (repeatable) | `[]` |
-| `--event` | Webhook events to allow (for example `github:push`) | `[]` |
-| `--transport` | Allowed runtime transports: `runtime`, `mcp`, `webhooks` | `[]` |
-| `--actor-mode` | End-user `actor_token` policy: `none`, `optional`, or `required` | `""` |
-| `--max-ttl` | Maximum minted token lifetime (for example `15m` or `900`) | `""` |
-| `--default-ttl` | Default minted token lifetime (for example `10m` or `600`) | `""` |
-| `--rate-limit-rpm` | Optional Grant-wide per-minute execution rate ceiling | `0` |
-| `--concurrency-limit` | Optional Grant-wide maximum concurrent executions ceiling | `0` |
-| `--owner-team` | Optional owning team slug or UUID | `""` |
-| `--allow-static-tokens` | Opt into break-glass static token issuance under this Grant | `false` |
-| `--allow-developer-mint` | Allow eligible developers to mint short-lived local dev JWTs via `grant mint` | `false` |
-| `--can-delegate` | Allow depth-0 minted tokens to derive depth-1 narrowed substitute tokens | `false` |
-
-### `grant list` / `grant get` / `grant delete` / `grant revoke`
+### `grant list` / `grant show` / `grant delete`
 
 ```sh
 fused-cli grant list [--json]
-fused-cli grant get <grant-name-or-id> [--json]
+fused-cli grant show <grant-name-or-id> [--json]
+fused-cli grant show <grant-name-or-id> --tokens [--json]
+fused-cli grant show <grant-name-or-id> --approvals [--json]
 fused-cli grant delete <grant-name-or-id> [--json]
-fused-cli grant revoke <grant-name-or-id> [--json]
 ```
 
-`grant revoke` bumps `grant_rev` and immediately invalidates all minted JWTs, live `/mcp` or SSE sessions, and static tokens under the Grant.
+| Flag (`grant show`) | Description | Default |
+|---|---|---|
+| `--tokens` | List non-secret metadata for active, expired, and revoked static tokens issued under the Grant (plus a shell-safely quoted `Reuse command:` for each root static token) | `false` |
+| `--approvals` | Show per-service and per-app owning-team approval gates and pending staged change requests | `false` |
+| `--json` | Print structured JSON output | `false` |
+
+`--tokens` and `--approvals` are mutually exclusive.
 
 ### `grant mint <grant-name-or-id>`
 
-Mint a short-lived Ed25519 runtime JWT to stdout (zero files written; `--json` emits the RFC 8693 envelope consumed by `@fused/runtime` `cliDevAuth()`). Pass `--static --name <label>` to issue an opt-in break-glass static token when the Grant sets `allowStaticTokens: true` (forbidden when `actorMode: "required"`).
+Mint a short-lived revocable opaque runtime token (`fused-tok-...`) to stdout (zero files written; `--json` emits the RFC 8693 envelope consumed by `@fused/runtime` `cliDevAuth()`). Pass `--static --name <label>` to issue an opt-in break-glass static token (`fused-tok-...`) when the Grant sets `allowStaticTokens: true` (forbidden when `actorMode: "required"`).
 
 ```sh
 fused-cli grant mint billing-worker
@@ -669,64 +654,42 @@ fused-cli grant mint billing-worker --static --name ci-break-glass --expires-in 
 
 | Flag | Description | Default |
 |---|---|---|
-| `--static` | Issue a break-glass static token bound to the Grant instead of an ephemeral JWT | `false` |
-| `--name` | Audit label (required with `--static`, optional for ephemeral JWTs) | `""` |
-| `--allow` | Narrowed subset of flat-catalog operations | `[]` |
+| `--static` | Issue a break-glass static token bound to the Grant instead of a short-lived dev token | `false` |
+| `--name` | Audit label (required with `--static`, optional for short-lived dev tokens) | `""` |
+| `--allow` | Narrowed subset of flat-catalog operations (`<service>:*` narrows monotonically to `<service>/mcp:*` or `<service>/a2a:*`) | `[]` |
 | `--event` | Narrowed subset of webhook events | `[]` |
 | `--transport` | Narrowed subset of transports: `runtime`, `mcp`, `webhooks` | `[]` |
 | `--expires-in` | Narrowed lifetime in seconds or duration (for example `300` or `5m`) | `""` |
-| `--rate-limit-rpm` | Narrowed per-minute execution rate ceiling | `0` |
-| `--concurrency-limit` | Narrowed maximum concurrent executions ceiling | `0` |
+| `--rate-limit-rpm` | Narrowed per-minute execution rate ceiling (shared across `[token, parent, grant]` tiers via NATS JetStream KV `FUSED_TOKEN_QUOTAS`) | `0` |
+| `--concurrency-limit` | Narrowed maximum concurrent executions ceiling (shared across `[token, parent, grant]` tiers via `FUSED_TOKEN_QUOTAS`) | `0` |
 | `--can-delegate` | Allow issued static token to derive depth-1 substitute tokens (`--static` only) | `false` |
 
-### `grant tokens <grant-name-or-id>` / `grant revoke-token <token-id>`
+### `grant approve` / `grant reject`
+
+Decide owning-team approval gates (for team-owned services and Fused Apps) or staged widening change requests:
 
 ```sh
-fused-cli grant tokens billing-worker [--json]
-fused-cli grant revoke-token <token-id> [--json]
-```
-
-`grant tokens` lists non-secret metadata for active, expired, and revoked static tokens under the Grant and prints a shell-safely quoted `Reuse command:` for each root static token so you can rotate or recreate it with identical scope and bounds. `grant revoke-token` revokes one static token and cascades any derived substitute tokens.
-
-### `grant bind-oidc` / `grant unbind-oidc`
-
-Attach or remove an OIDC workload (and optional end-user `actor_token`) trust binding on an Execution Grant:
-
-```sh
-fused-cli grant bind-oidc billing-worker \
-  --name ci-deploy \
-  --provider github-actions \
-  --claim repository_owner_id=12345678 \
-  --claim repository=acme-corp/billing-api \
-  --json
-fused-cli grant unbind-oidc billing-worker <binding-id> --json
-```
-
-`bind-oidc` flags: `--name` (required), `--provider` (required), `--claim key=value` (repeatable), `--claim-rules-json <json-array>`, `--actor-provider <provider>`, `--actor-audience <aud>`, `--actor-claim-key <claim>` (default `sub`). Widening a team-locked approved Grant stages a zero-downtime change request (`HTTP 202`).
-
-### `grant export <grant-name-or-id>`
-
-Render an existing live Execution Grant as declarative TypeScript (`--format ts`, default) or shell-safely quoted CLI commands (`--format cli`):
-
-```sh
-fused-cli grant export billing-worker --format ts --out fused/grants/billing-worker.ts
-fused-cli grant export billing-worker --format cli
-```
-
-### `grant approvals` / `grant approve` / `grant reject` / `grant revoke-approval`
-
-Inspect and decide owning-team approval gates (for team-owned services and Fused Apps) or staged widening change requests:
-
-```sh
-fused-cli grant approvals billing-worker [--json]
 fused-cli grant approve billing-worker [--service <slug-or-id>] [--app <slug-or-id>] [--team <team>] [--change-request <uuid>] [--reason <text>] [--json]
 fused-cli grant reject billing-worker [--service <slug-or-id>] [--app <slug-or-id>] [--team <team>] [--change-request <uuid>] [--reason <text>] [--json]
-fused-cli grant revoke-approval billing-worker [--service <slug-or-id>] [--app <slug-or-id>] [--team <team>] [--reason <text>] [--json]
 ```
 
-`grant revoke-approval` withdraws team approval and immediately kills live minted JWTs, static tokens, and active `/mcp` or SSE sessions by bumping `grant_rev`.
+### `grant revoke`
 
-### `grant provider add|list|get|delete|test`
+Revoke an Execution Grant, one break-glass static token (`--token`), or owning-team approval (`--approval`):
+
+```sh
+fused-cli grant revoke <grant-name-or-id> [--json]
+fused-cli grant revoke --token <token-id> [--json]
+fused-cli grant revoke <grant-name-or-id> --approval [--service <slug-or-id>] [--app <slug-or-id>] [--team <team>] [--reason <text>] [--json]
+```
+
+| Mode | Effect |
+|---|---|
+| `grant revoke <grant>` | Bumps `grant_rev` and immediately invalidates all minted `fused-tok`/`fused-sub` tokens, live `/mcp` or SSE sessions, and static tokens under the Grant |
+| `grant revoke --token <token-id>` | Revokes one token and cascades revocation to any derived depth-1 `fused-sub-...` substitute tokens |
+| `grant revoke <grant> --approval` | Withdraws owning-team approval and immediately kills live minted tokens, static tokens, and active `/mcp` or SSE sessions by bumping `grant_rev` |
+
+### `grant provider add|list|show|delete|test`
 
 Manage trusted external OIDC providers for zero-secret workload/actor token verification:
 
@@ -741,7 +704,7 @@ fused-cli grant provider add k8s-prod \
   --ca-bundle-file ./cluster-ca.pem \
   --json
 fused-cli grant provider list [--json]
-fused-cli grant provider get <provider-name-or-id> [--json]
+fused-cli grant provider show <provider-name-or-id> [--json]
 fused-cli grant provider test <provider-name-or-id> [--json]
 fused-cli grant provider delete <provider-name-or-id> [--json]
 ```
@@ -782,7 +745,7 @@ fused-cli app sync --operation acme-billing:getInvoice --check
 
 | Flag | Description | Default |
 |---|---|---|
-| `--operation` | Additional exact `<service>:<operation>` ID to include from enabled workspace services (repeatable) | `[]` |
+| `--operation` | Additional exact `<service>:<operation>`, `<service>/mcp:<operation>`, or `<service>/a2a:<action>` ID to include from enabled workspace services (repeatable) | `[]` |
 | `--language` | Target language: `typescript`, `python`, or `go` | `"typescript"` |
 | `--go-package` | Go package name for generated source (valid only with `--language go`) | `"fusedcatalog"` |
 | `--types-out` | Output path for generated catalog types (defaults per `--language`) | `"fused/generated/index.d.ts"` |

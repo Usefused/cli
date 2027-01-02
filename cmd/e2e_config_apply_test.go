@@ -36,7 +36,7 @@ export default app("billing", { version: "1.0.0" }, () => ({}));
 		t.Fatal("expected app apply request")
 	}
 	// Human apply output must advertise the single /v1/execute route and grant guidance.
-	if !strings.Contains(out, server.URL+"/v1/execute") || !strings.Contains(out, "fused-cli grant create") {
+	if !strings.Contains(out, server.URL+"/v1/execute") || !strings.Contains(out, "fused-cli grant init") {
 		t.Fatalf("unexpected apply output: %q", out)
 	}
 }
@@ -67,7 +67,7 @@ func TestE2EStandaloneTSCapabilityAppPlanAndApply(t *testing.T) {
 		t.Fatal("expected app apply request for standalone .ts Capability App")
 	}
 	// Human output must advertise the single /v1/execute route and grant creation guidance.
-	if !strings.Contains(out, server.URL+"/v1/execute") || !strings.Contains(out, "fused-cli grant create") {
+	if !strings.Contains(out, server.URL+"/v1/execute") || !strings.Contains(out, "fused-cli grant init") {
 		t.Fatalf("unexpected apply output: %q", out)
 	}
 }

@@ -54,24 +54,31 @@ reference and selected bucket rather than creating a replacement bucket.
 
 ## Attach the provider profile
 
-Reference the imported provider profile by exact auth identity instead of
-copying its body into workspace config. Keep the timeout on the immutable Jira
+Reference the imported provider profile by exact auth identity in `fused/services/jira.ts` instead of
+copying its body. Keep the timeout on the immutable Jira
 version and do not add retry policy:
 
-```yaml
-apiVersion: fused/v1
-kind: workspace
-services:
-  jira:
-    service_id: "<jira-service-id>"
-    versions:
-      - version: "<official-jira-version>"
-        service_version_id: "<jira-service-version-id>"
-        execution_policy:
-          timeout_ms: 60000
-        connection_profiles:
-          - auth_type: oauth
-            auth_name: OAuth2
+```ts
+import { service } from "@fused/services";
+
+export default service("jira", {
+  serviceId: "<jira-service-id>",
+  versions: [
+    {
+      version: "<official-jira-version>",
+      serviceVersionId: "<jira-service-version-id>",
+      executionPolicy: {
+        timeoutMs: 60000,
+      },
+      connectionProfiles: [
+        {
+          authType: "oauth",
+          authName: "OAuth2",
+        },
+      ],
+    },
+  ],
+});
 ```
 
 Plan/apply should expose `profile_provenance: provider` and a separate
@@ -83,19 +90,17 @@ visibility.
 
 ## Authorize and execute
 
-Create an Execution Grant (or declare `fused/grants/jira-notifications.ts`
-with OIDC workload trust rules; see the `fused-grant` skill) scoped to the
+Scaffold, plan, and apply an Execution Grant (`fused/grants/jira-notifications.ts`,
+with optional OIDC workload trust rules; see the `fused-grant` skill) scoped to the
 `default` bucket and the exact Jira operations needed, then sync types directly
-from the Grant and mint a short-lived local dev JWT:
+from the Grant and mint a short-lived local dev token (`fused-tok-...`):
 
 ```shell
-fused-cli grant create jira-notifications --bucket default \
-  --allow jira:searchProjects \
-  --allow jira:getCreateIssueMetaIssueTypes \
-  --allow jira:getCreateIssueMetaIssueTypeId \
-  --allow jira:createIssue \
-  --allow-developer-mint \
+fused-cli grant init jira-notifications --bucket default \
+  --allow jira:searchProjects,jira:getCreateIssueMetaIssueTypes,jira:getCreateIssueMetaIssueTypeId,jira:createIssue \
   --json
+fused-cli grant plan jira-notifications --json
+fused-cli grant apply jira-notifications --json
 fused-cli grant sync jira-notifications --language typescript
 fused-cli grant mint jira-notifications
 ```

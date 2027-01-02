@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -46,16 +45,6 @@ var grantApplyCmd = &cobra.Command{
 	}),
 }
 
-var grantCreateCmd = &cobra.Command{
-	Use:   "create <grant-name>",
-	Short: "Create an execution grant",
-	Args:  cobra.ExactArgs(1),
-	RunE: WithTelemetry("cli.grant.create", func(cmd *cobra.Command, args []string) error {
-		defer resetLocalCommandFlags(cmd)
-		return runGrantCreate(cmd, args[0])
-	}),
-}
-
 var grantListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List workspace execution grants",
@@ -66,13 +55,17 @@ var grantListCmd = &cobra.Command{
 	}),
 }
 
-var grantGetCmd = &cobra.Command{
-	Use:   "get <grant-name-or-id>",
-	Short: "Show details for one execution grant",
-	Args:  cobra.ExactArgs(1),
-	RunE: WithTelemetry("cli.grant.get", func(cmd *cobra.Command, args []string) error {
+var grantShowCmd = &cobra.Command{
+	Use:   "show <grant-name-or-id>",
+	Short: "Show an execution grant, or list its active tokens or approval gates",
+	Long: `Show details and authorized scope for an execution grant, or pass one view flag:
+
+  --tokens     List execution tokens (short-lived and long-lived) issued under the grant
+  --approvals  Show per-service approval gates and pending change requests`,
+	Args: cobra.ExactArgs(1),
+	RunE: WithTelemetry("cli.grant.show", func(cmd *cobra.Command, args []string) error {
 		defer resetLocalCommandFlags(cmd)
-		return runGrantGet(cmd, args[0])
+		return runGrantShow(cmd, args[0])
 	}),
 }
 
@@ -87,77 +80,34 @@ var grantDeleteCmd = &cobra.Command{
 }
 
 var grantRevokeCmd = &cobra.Command{
-	Use:   "revoke <grant-name-or-id>",
-	Short: "Revoke an execution grant and immediately kill all minted JWTs, live sessions, and static tokens",
-	Args:  cobra.ExactArgs(1),
+	Use:   "revoke [grant-name-or-id]",
+	Short: "Revoke an execution grant, one token (--token), or team approval (--approval)",
+	Long: `Revoke an execution grant and immediately kill all active tokens and live sessions,
+or pass one target selector flag:
+
+  --token <token-id>  Revoke one execution token (minted or static) and any derived substitute tokens
+  --approval          Withdraw team approval for <grant-name-or-id> (--service, --app, --team, --reason)`,
+	Args: cobra.MaximumNArgs(1),
 	RunE: WithTelemetry("cli.grant.revoke", func(cmd *cobra.Command, args []string) error {
 		defer resetLocalCommandFlags(cmd)
-		return runGrantRevoke(cmd, args[0])
+		return runGrantRevoke(cmd, args)
 	}),
 }
 
 var grantMintCmd = &cobra.Command{
 	Use:   "mint <grant-name-or-id>",
-	Short: "Mint a short-lived runtime JWT (or --static break-glass token) from an execution grant",
-	Long: `Mints a short-lived Ed25519 runtime JWT via POST /v1/grants/{grant}/mint by default
+	Short: "Mint a revocable execution token from an execution grant",
+	Long: `Mints a short-lived opaque execution token (fused-tok-...) via POST /v1/grants/{grant}/mint
 and prints it to stdout without writing to disk (compatible with cliDevAuth() in --json mode).
+Every minted token is tracked under 'grant show <grant> --tokens' and can be deactivated
+individually with 'grant revoke --token <token-id>'.
 
-Pass --static to issue a break-glass static secret via POST /v1/grants/{grant}/tokens
+Pass --static to issue a long-lived or non-expiring token via POST /v1/grants/{grant}/tokens
 when the Grant explicitly enables allowStaticTokens.`,
 	Args: cobra.ExactArgs(1),
 	RunE: WithTelemetry("cli.grant.mint", func(cmd *cobra.Command, args []string) error {
 		defer resetLocalCommandFlags(cmd)
 		return runGrantMint(cmd, args[0])
-	}),
-}
-
-var grantTokensCmd = &cobra.Command{
-	Use:   "tokens <grant-name-or-id>",
-	Short: "List static execution tokens issued under an execution grant",
-	Args:  cobra.ExactArgs(1),
-	RunE: WithTelemetry("cli.grant.tokens", func(cmd *cobra.Command, args []string) error {
-		defer resetLocalCommandFlags(cmd)
-		return runGrantTokens(cmd, args[0])
-	}),
-}
-
-var grantRevokeTokenCmd = &cobra.Command{
-	Use:   "revoke-token <token-id>",
-	Short: "Revoke one static execution token and any derived substitute tokens",
-	Args:  cobra.ExactArgs(1),
-	RunE: WithTelemetry("cli.grant.revoke_token", func(cmd *cobra.Command, args []string) error {
-		defer resetLocalCommandFlags(cmd)
-		return runGrantRevokeToken(cmd, args[0])
-	}),
-}
-
-var grantBindOIDCCmd = &cobra.Command{
-	Use:   "bind-oidc <grant-name-or-id>",
-	Short: "Attach an OIDC workload or actor trust binding to an execution grant",
-	Args:  cobra.ExactArgs(1),
-	RunE: WithTelemetry("cli.grant.bind_oidc", func(cmd *cobra.Command, args []string) error {
-		defer resetLocalCommandFlags(cmd)
-		return runGrantBindOIDC(cmd, args[0])
-	}),
-}
-
-var grantUnbindOIDCCmd = &cobra.Command{
-	Use:   "unbind-oidc <grant-name-or-id> <binding-id>",
-	Short: "Remove an OIDC trust binding from an execution grant",
-	Args:  cobra.ExactArgs(2),
-	RunE: WithTelemetry("cli.grant.unbind_oidc", func(cmd *cobra.Command, args []string) error {
-		defer resetLocalCommandFlags(cmd)
-		return runGrantUnbindOIDC(cmd, args[0], args[1])
-	}),
-}
-
-var grantApprovalsCmd = &cobra.Command{
-	Use:   "approvals <grant-name-or-id>",
-	Short: "Show per-service approval gates and pending change requests for an execution grant",
-	Args:  cobra.ExactArgs(1),
-	RunE: WithTelemetry("cli.grant.approvals", func(cmd *cobra.Command, args []string) error {
-		defer resetLocalCommandFlags(cmd)
-		return runGrantApprovals(cmd, args[0])
 	}),
 }
 
@@ -181,16 +131,6 @@ var grantRejectCmd = &cobra.Command{
 	}),
 }
 
-var grantRevokeApprovalCmd = &cobra.Command{
-	Use:   "revoke-approval <grant-name-or-id>",
-	Short: "Withdraw team approval and immediately kill live minted tokens and sessions",
-	Args:  cobra.ExactArgs(1),
-	RunE: WithTelemetry("cli.grant.revoke_approval", func(cmd *cobra.Command, args []string) error {
-		defer resetLocalCommandFlags(cmd)
-		return runGrantRevokeApproval(cmd, args[0])
-	}),
-}
-
 // init registers the unified top-level `grant` command group, its provider subgroup, and all action-local flags.
 func init() {
 	RootCmd.AddCommand(grantCmd)
@@ -200,21 +140,13 @@ func init() {
 		grantPlanCmd,
 		grantApplyCmd,
 		grantSyncCmd,
-		grantCreateCmd,
 		grantListCmd,
-		grantGetCmd,
-		grantExportCmd,
+		grantShowCmd,
 		grantDeleteCmd,
 		grantRevokeCmd,
 		grantMintCmd,
-		grantTokensCmd,
-		grantRevokeTokenCmd,
-		grantBindOIDCCmd,
-		grantUnbindOIDCCmd,
-		grantApprovalsCmd,
 		grantApproveCmd,
 		grantRejectCmd,
-		grantRevokeApprovalCmd,
 	)
 	registerGrantProviderCommands()
 
@@ -222,21 +154,13 @@ func init() {
 		grantValidateCmd,
 		grantPlanCmd,
 		grantApplyCmd,
-		grantCreateCmd,
 		grantListCmd,
-		grantGetCmd,
-		grantExportCmd,
+		grantShowCmd,
 		grantDeleteCmd,
 		grantRevokeCmd,
 		grantMintCmd,
-		grantTokensCmd,
-		grantRevokeTokenCmd,
-		grantBindOIDCCmd,
-		grantUnbindOIDCCmd,
-		grantApprovalsCmd,
 		grantApproveCmd,
 		grantRejectCmd,
-		grantRevokeApprovalCmd,
 	)
 
 	// Declarative plan/apply flags mirror `app plan` and `app apply`.
@@ -244,23 +168,9 @@ func init() {
 	grantApplyCmd.Flags().String("plan-id", "", "Apply a specific remote plan ID for a single grant config")
 	grantApplyCmd.Flags().String("receipt", "", "Read a specific plan receipt for a single grant config")
 
-	// Creation flags stay owned exclusively by `grant create`.
-	grantCreateCmd.Flags().StringSlice("allow", nil, "Flat-catalog operations to allow (for example acme-billing:getInvoice)")
-	grantCreateCmd.Flags().String("bucket", "", "Default credential bucket slug or UUID")
-	grantCreateCmd.Flags().StringArray("service-bucket", nil, "Per-service outbound bucket override in service=bucket format (repeatable)")
-	grantCreateCmd.Flags().StringArray("webhook-bucket", nil, "Per-service webhook bucket override in service=bucket format (repeatable)")
-	grantCreateCmd.Flags().StringArray("version-pin", nil, "Per-target version pin in target=version format (repeatable)")
-	grantCreateCmd.Flags().StringSlice("event", nil, "Webhook events to allow (for example github:push)")
-	grantCreateCmd.Flags().StringSlice("transport", nil, "Allowed runtime transports: runtime, mcp, webhooks")
-	grantCreateCmd.Flags().String("actor-mode", "", "End-user actor_token enforcement policy: none, optional, or required")
-	grantCreateCmd.Flags().String("max-ttl", "", "Maximum minted token lifetime (for example 15m or 900)")
-	grantCreateCmd.Flags().String("default-ttl", "", "Default minted token lifetime (for example 10m or 600)")
-	grantCreateCmd.Flags().Int("rate-limit-rpm", 0, "Optional Grant-wide per-minute execution rate ceiling")
-	grantCreateCmd.Flags().Int("concurrency-limit", 0, "Optional Grant-wide maximum concurrent executions ceiling")
-	grantCreateCmd.Flags().String("owner-team", "", "Optional owning team slug or UUID")
-	grantCreateCmd.Flags().Bool("allow-static-tokens", false, "Allow break-glass static token issuance under this grant")
-	grantCreateCmd.Flags().Bool("allow-developer-mint", false, "Allow eligible developers to mint short-lived local dev JWTs via fused-cli grant mint")
-	grantCreateCmd.Flags().Bool("can-delegate", false, "Allow depth-0 minted tokens to derive depth-1 narrowed substitute tokens")
+	// View flags stay owned exclusively by `grant show`.
+	grantShowCmd.Flags().Bool("tokens", false, "List static execution tokens issued under the grant")
+	grantShowCmd.Flags().Bool("approvals", false, "Show per-service approval gates and pending change requests for the grant")
 
 	// Unified mint flags stay owned exclusively by `grant mint`.
 	grantMintCmd.Flags().Bool("static", false, "Issue a break-glass static token bound to this grant instead of an ephemeral JWT")
@@ -272,15 +182,6 @@ func init() {
 	grantMintCmd.Flags().Int("rate-limit-rpm", 0, "Optional narrowed per-minute execution rate ceiling")
 	grantMintCmd.Flags().Int("concurrency-limit", 0, "Optional narrowed maximum concurrent executions ceiling")
 	grantMintCmd.Flags().Bool("can-delegate", false, "Allow issued static token to derive depth-1 substitute tokens (valid only with --static)")
-
-	// OIDC trust binding flags stay owned exclusively by `grant bind-oidc`.
-	grantBindOIDCCmd.Flags().String("name", "", "Unique name for this OIDC trust binding on the grant (required)")
-	grantBindOIDCCmd.Flags().String("provider", "", "Trusted OIDC provider name or UUID (required)")
-	grantBindOIDCCmd.Flags().StringArray("claim", nil, "Exact top-level JWT claim match in key=value format (repeatable)")
-	grantBindOIDCCmd.Flags().String("claim-rules-json", "", "JSON array of declarative claim rules (eq, in, contains, prefix, exists, path)")
-	grantBindOIDCCmd.Flags().String("actor-provider", "", "Optional OIDC provider name or UUID for verifying end-user actor_token JWTs")
-	grantBindOIDCCmd.Flags().String("actor-audience", "", "Optional expected audience for actor_token JWTs")
-	grantBindOIDCCmd.Flags().String("actor-claim-key", "", "Verified actor_token claim used to derive end_user_ref (default sub)")
 
 	// Approval decision flags stay owned exclusively by their respective decision subcommands.
 	grantApproveCmd.Flags().String("service", "", "Optional locked service slug or UUID to approve")
@@ -295,14 +196,13 @@ func init() {
 	grantRejectCmd.Flags().String("change-request", "", "Optional staged widening change request UUID")
 	grantRejectCmd.Flags().String("reason", "", "Optional reason explaining the rejection decision")
 
-	grantRevokeApprovalCmd.Flags().String("service", "", "Optional locked service slug or UUID whose approval should be withdrawn")
-	grantRevokeApprovalCmd.Flags().String("app", "", "Optional Fused App slug or UUID whose approval should be withdrawn")
-	grantRevokeApprovalCmd.Flags().String("team", "", "Optional approving team slug or UUID")
-	grantRevokeApprovalCmd.Flags().String("reason", "", "Optional reason explaining the approval withdrawal")
-
-	// Export flags stay owned exclusively by `grant export`.
-	grantExportCmd.Flags().String("format", grantExportFormatTS, "Export format: ts (fused/grants/*.ts) or cli (reproducible fused-cli commands)")
-	grantExportCmd.Flags().String("out", "", "Optional destination file path to write the exported grant")
+	// Revoke target selector flags stay owned exclusively by `grant revoke`.
+	grantRevokeCmd.Flags().String("token", "", "Revoke one static execution token UUID and any derived substitute tokens")
+	grantRevokeCmd.Flags().Bool("approval", false, "Withdraw team approval and immediately kill live minted tokens and sessions")
+	grantRevokeCmd.Flags().String("service", "", "Optional locked service slug or UUID whose approval should be withdrawn (requires --approval)")
+	grantRevokeCmd.Flags().String("app", "", "Optional Fused App slug or UUID whose approval should be withdrawn (requires --approval)")
+	grantRevokeCmd.Flags().String("team", "", "Optional approving team slug or UUID (requires --approval)")
+	grantRevokeCmd.Flags().String("reason", "", "Optional reason explaining the approval withdrawal (requires --approval)")
 }
 
 // runGrantValidate validates local Execution Grant configs without contacting Engine.
@@ -382,141 +282,6 @@ func runGrantApply(cmd *cobra.Command, args []string) error {
 	}))
 }
 
-// runGrantCreate validates flags locally, submits POST /v1/grants, and records an audit event on success.
-func runGrantCreate(cmd *cobra.Command, rawName string) error {
-	req, err := buildGrantCreateRequest(cmd, rawName)
-	// Reject malformed scopes, TTLs, modes, or references locally before contacting Engine.
-	if err != nil {
-		return err
-	}
-	client, err := getAPIClient()
-	// Creating an Execution Grant requires control-plane authentication.
-	if err != nil {
-		return err
-	}
-	grant, err := client.CreateExecutionGrant(cmd.Context(), req)
-	// Failed grant creation must never emit an applied-change audit event.
-	if err != nil {
-		return err
-	}
-	recordAppliedChange(cmd.Context(), cmd.CommandPath(), "execution_grant")
-	// Structured output exposes the full ExecutionGrant DTO for automation.
-	if wantsJSON(cmd) {
-		return writeJSON(cmd, grant)
-	}
-	return writeExecutionGrantDetail(cmd.OutOrStdout(), grant)
-}
-
-// buildGrantCreateRequest parses and validates all `grant create` flags fail-closed.
-func buildGrantCreateRequest(cmd *cobra.Command, rawName string) (api.ExecutionGrantCreateRequest, error) {
-	name, err := parseSafeIdentifierArg("grant-name", rawName)
-	// Reject blank, whitespace, or path-unsafe grant names locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	allow, err := parseTrimmedStringSliceFlag(cmd, "allow")
-	// Reject blank --allow entries fail-closed.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	events, err := parseTrimmedStringSliceFlag(cmd, "event")
-	// Reject blank --event entries fail-closed.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	// Require at least one capability grant so dead empty grants fail fast.
-	if len(allow) == 0 && len(events) == 0 {
-		return api.ExecutionGrantCreateRequest{}, errors.New("at least one --allow operation or --event grant is required")
-	}
-
-	defaultBucketID, defaultBucket, err := parseBucketRefFlag(cmd, "bucket")
-	// Send UUID bucket references via default_bucket_id and friendly slugs via default_bucket matching Engine's ExecutionGrantWriteRequest.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	serviceBuckets, err := parseKeyValueArrayFlag(cmd, "service-bucket")
-	// Reject malformed or conflicting service=bucket pairs locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	webhookBuckets, err := parseKeyValueArrayFlag(cmd, "webhook-bucket")
-	// Reject malformed or conflicting webhook service=bucket pairs locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	versionPins, err := parseKeyValueArrayFlag(cmd, "version-pin")
-	// Reject malformed or conflicting target=version pairs locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	transports, err := parseTransportsFlag(cmd)
-	// Restrict transports to {runtime, mcp, webhooks} locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	actorMode, err := parseOptionalGrantActorModeFlag(cmd)
-	// Restrict actor-mode to {none, optional, required} locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	maxTTL, defaultTTL, err := parseGrantTTLFlags(cmd)
-	// Enforce positive whole-second durations and default_ttl <= max_ttl locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	rateLimitRPM, err := parseOptionalPositiveIntFlag(cmd, "rate-limit-rpm")
-	// Reject zero or negative RPM ceilings locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	concurrencyLimit, err := parseOptionalPositiveIntFlag(cmd, "concurrency-limit")
-	// Reject zero or negative concurrency ceilings locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	ownerTeam, err := parseOptionalTeamFlag(cmd, "owner-team")
-	// Reject blank, nil-UUID, or whitespace-bearing team identifiers locally.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	allowStatic, err := parseOptionalBoolFlag(cmd, "allow-static-tokens")
-	// Propagate pflag read errors fail-closed while omitting unchanged defaults.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	allowDevMint, err := parseOptionalBoolFlag(cmd, "allow-developer-mint")
-	// Propagate pflag read errors fail-closed while omitting unchanged defaults.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-	canDelegate, err := parseOptionalBoolFlag(cmd, "can-delegate")
-	// Propagate pflag read errors fail-closed while omitting unchanged defaults.
-	if err != nil {
-		return api.ExecutionGrantCreateRequest{}, err
-	}
-
-	return api.ExecutionGrantCreateRequest{
-		Name:               name,
-		OwnerTeamID:        ownerTeam,
-		DefaultBucketID:    defaultBucketID,
-		DefaultBucket:      defaultBucket,
-		ServiceBuckets:     serviceBuckets,
-		WebhookBuckets:     webhookBuckets,
-		Allow:              allow,
-		VersionPins:        versionPins,
-		Events:             events,
-		Transports:         transports,
-		ActorMode:          actorMode,
-		DefaultTTLSec:      defaultTTL,
-		MaxTTLSec:          maxTTL,
-		AllowStaticTokens:  allowStatic,
-		AllowDeveloperMint: allowDevMint,
-		CanDelegate:        canDelegate,
-		RateLimitRPM:       rateLimitRPM,
-		ConcurrencyLimit:   concurrencyLimit,
-	}, nil
-}
-
 // runGrantMint dispatches either ephemeral JWT minting (default) or break-glass static token issuance (--static).
 func runGrantMint(cmd *cobra.Command, rawGrantRef string) error {
 	grantRef, err := parseSafePathRefArg("grant-name-or-id", rawGrantRef)
@@ -569,9 +334,9 @@ func runGrantMint(cmd *cobra.Command, rawGrantRef string) error {
 	if err != nil {
 		return err
 	}
-	// Reject --can-delegate in ephemeral mode because JWT delegation is controlled strictly by the Grant.
+	// Reject --can-delegate in short-lived mint mode because delegation is inherited strictly from the Grant.
 	if !staticMode && canDelegate != nil {
-		return errors.New("--can-delegate is only valid with --static; ephemeral JWT delegation is controlled by the Grant")
+		return errors.New("--can-delegate is only valid with --static; short-lived token delegation is controlled by the Grant")
 	}
 	// Break-glass static tokens require an explicit audit label matching Engine's POST /v1/grants/{grant}/tokens contract.
 	if staticMode && name == "" {
@@ -579,12 +344,12 @@ func runGrantMint(cmd *cobra.Command, rawGrantRef string) error {
 	}
 
 	client, err := getAPIClient()
-	// Both ephemeral JWT minting and static token issuance authenticate via the active Fused login or API key.
+	// Both short-lived minting and static token issuance authenticate via the active Fused login or API key.
 	if err != nil {
 		return err
 	}
 
-	// Static mode issues a break-glass fused-tok-... secret bound to the Grant via POST /v1/grants/{grant}/tokens.
+	// Static mode issues a long-lived fused-tok-... credential bound to the Grant via POST /v1/grants/{grant}/tokens.
 	if staticMode {
 		issued, issueErr := client.IssueGrantStaticToken(cmd.Context(), grantRef, api.GrantStaticTokenIssueRequest{
 			Name:             name,
@@ -608,7 +373,7 @@ func runGrantMint(cmd *cobra.Command, rawGrantRef string) error {
 		return writeCreatedExecutionTokenHuman(cmd.OutOrStdout(), grantRef, issued)
 	}
 
-	// Default mode mints a short-lived Ed25519 JWT via POST /v1/grants/{grant}/mint without writing to disk.
+	// Default mode mints a short-lived opaque fused-tok-... credential via POST /v1/grants/{grant}/mint without writing to disk.
 	minted, mintErr := client.MintGrantToken(cmd.Context(), grantRef, api.GrantMintRequest{
 		Name:             name,
 		Allow:            allow,
@@ -626,12 +391,39 @@ func runGrantMint(cmd *cobra.Command, rawGrantRef string) error {
 	if wantsJSON(cmd) {
 		return writeJSON(cmd, minted)
 	}
-	// Human mode prints only the raw signed JWT cleanly to stdout for shell capture and never writes to disk.
+	// Human mode prints only the raw opaque token cleanly to stdout for shell capture and never writes to disk.
 	_, err = fmt.Fprintln(cmd.OutOrStdout(), minted.AccessToken)
 	return err
 }
 
-// runGrantTokens lists static tokens issued under one Grant via GET /v1/grants/{grant}/tokens.
+// runGrantShow dispatches `grant show <grant>` across default grant detail, `--tokens`, and `--approvals`.
+func runGrantShow(cmd *cobra.Command, rawRef string) error {
+	showTokens, err := cmd.Flags().GetBool("tokens")
+	// Propagate pflag read errors fail-closed.
+	if err != nil {
+		return err
+	}
+	showApprovals, err := cmd.Flags().GetBool("approvals")
+	// Propagate pflag read errors fail-closed.
+	if err != nil {
+		return err
+	}
+	// Reject combining multiple view selectors so JSON output always has a single unambiguous schema.
+	if showTokens && showApprovals {
+		return errors.New("pass at most one of --tokens or --approvals")
+	}
+	// Dispatch static token listing when --tokens is selected.
+	if showTokens {
+		return runGrantTokens(cmd, rawRef)
+	}
+	// Dispatch approval gate and staged change-request inspection when --approvals is selected.
+	if showApprovals {
+		return runGrantApprovals(cmd, rawRef)
+	}
+	return runGrantShowDetail(cmd, rawRef)
+}
+
+// runGrantTokens lists static tokens issued under one Grant via Engine GraphQL.
 func runGrantTokens(cmd *cobra.Command, rawGrantRef string) error {
 	grantRef, err := parseSafePathRefArg("grant-name-or-id", rawGrantRef)
 	// Reject blank, nil-UUID, or path-unsafe grant references locally.
@@ -655,65 +447,7 @@ func runGrantTokens(cmd *cobra.Command, rawGrantRef string) error {
 	return writeExecutionTokenTable(cmd.OutOrStdout(), grantRef, tokens, time.Now().UTC())
 }
 
-// runGrantRevokeToken revokes one static token (and any derived substitutes) via DELETE /v1/tokens/{token_id}.
-func runGrantRevokeToken(cmd *cobra.Command, rawTokenID string) error {
-	tokenID, err := parseRequiredUUIDArg("token-id", rawTokenID)
-	// Enforce an exact non-nil UUID before issuing a destructive revocation mutation.
-	if err != nil {
-		return err
-	}
-	client, err := getAPIClient()
-	// Revoking a static token requires control-plane authentication.
-	if err != nil {
-		return err
-	}
-	// Failed revocation must never emit an applied-change audit event.
-	if err := client.RevokeExecutionToken(tokenID.String()); err != nil {
-		return err
-	}
-	recordAppliedChange(cmd.Context(), cmd.CommandPath(), "execution_token")
-	// Structured output provides a stable revocation receipt for scripts.
-	if wantsJSON(cmd) {
-		return writeJSON(cmd, map[string]string{"id": tokenID.String(), "status": "revoked"})
-	}
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Execution token %s revoked.\n", tokenID)
-	return err
-}
-
-// parseOptionalGrantActorModeFlag validates --actor-mode against {none, optional, required} when supplied.
-func parseOptionalGrantActorModeFlag(cmd *cobra.Command) (string, error) {
-	// Return empty when omitted so Engine applies its default actor_mode ("none").
-	if !cmd.Flags().Changed("actor-mode") {
-		return "", nil
-	}
-	raw, err := cmd.Flags().GetString("actor-mode")
-	// Propagate pflag read errors fail-closed.
-	if err != nil {
-		return "", err
-	}
-	return api.ValidateGrantActorMode(raw)
-}
-
-// parseGrantTTLFlags parses optional --max-ttl and --default-ttl and rejects inverted bounds locally.
-func parseGrantTTLFlags(cmd *cobra.Command) (*int, *int, error) {
-	maxTTL, err := parseOptionalSecondsOrDurationIntFlag(cmd, "max-ttl")
-	// Reject non-positive or malformed --max-ttl values locally.
-	if err != nil {
-		return nil, nil, err
-	}
-	defaultTTL, err := parseOptionalSecondsOrDurationIntFlag(cmd, "default-ttl")
-	// Reject non-positive or malformed --default-ttl values locally.
-	if err != nil {
-		return nil, nil, err
-	}
-	// Reject default TTLs exceeding max TTL before dialing Engine.
-	if defaultTTL != nil && maxTTL != nil && *defaultTTL > *maxTTL {
-		return nil, nil, errors.New("--default-ttl cannot exceed --max-ttl")
-	}
-	return maxTTL, defaultTTL, nil
-}
-
-// runGrantList queries GET /v1/grants and renders a JSON array or human summary table.
+// runGrantList queries Engine GraphQL and renders a JSON array or human summary table.
 func runGrantList(cmd *cobra.Command) error {
 	client, err := getAPIClient()
 	// Listing Execution Grants requires control-plane authentication.
@@ -732,8 +466,8 @@ func runGrantList(cmd *cobra.Command) error {
 	return writeExecutionGrantTable(cmd.OutOrStdout(), grants)
 }
 
-// runGrantGet inspects one Execution Grant via GET /v1/grants/{id}.
-func runGrantGet(cmd *cobra.Command, rawRef string) error {
+// runGrantShowDetail inspects one Execution Grant via Engine GraphQL.
+func runGrantShowDetail(cmd *cobra.Command, rawRef string) error {
 	grantRef, err := parseSafePathRefArg("grant-name-or-id", rawRef)
 	// Reject blank, nil-UUID, or path-unsafe grant references locally.
 	if err != nil {
@@ -753,12 +487,7 @@ func runGrantGet(cmd *cobra.Command, rawRef string) error {
 	if wantsJSON(cmd) {
 		return writeJSON(cmd, grant)
 	}
-	// Surface human detail followed by a concise export hint for converting to code or CLI scripts.
-	if err := writeExecutionGrantDetail(cmd.OutOrStdout(), grant); err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Export:\tfused-cli grant export %s --format ts|cli\n", grant.Name)
-	return err
+	return writeExecutionGrantDetail(cmd.OutOrStdout(), grant)
 }
 
 // runGrantDelete removes one Execution Grant via DELETE /v1/grants/{id}.
@@ -786,8 +515,54 @@ func runGrantDelete(cmd *cobra.Command, rawRef string) error {
 	return err
 }
 
-// runGrantRevoke revokes one Execution Grant via POST /v1/grants/{id}/revoke.
-func runGrantRevoke(cmd *cobra.Command, rawRef string) error {
+// runGrantRevoke dispatches `grant revoke` across grant-wide revocation, `--token <id>`, and `--approval`.
+func runGrantRevoke(cmd *cobra.Command, args []string) error {
+	hasToken := cmd.Flags().Changed("token")
+	approvalMode, err := cmd.Flags().GetBool("approval")
+	// Propagate pflag read errors fail-closed.
+	if err != nil {
+		return err
+	}
+	// Reject combining mutually-exclusive revocation targets.
+	if hasToken && approvalMode {
+		return errors.New("--token and --approval cannot be combined")
+	}
+	hasApprovalFilters := cmd.Flags().Changed("service") || cmd.Flags().Changed("app") || cmd.Flags().Changed("team") || cmd.Flags().Changed("reason")
+
+	// Static token revocation targets an exact token UUID without a positional grant argument.
+	if hasToken {
+		// Reject unexpected positional grant argument or approval-only filter flags when --token is set.
+		if len(args) > 0 {
+			return errors.New("grant name must be omitted when revoking a static token with --token")
+		}
+		if hasApprovalFilters {
+			return errors.New("--service, --app, --team, and --reason are only valid with --approval")
+		}
+		rawTokenID, tokenErr := parseRequiredNonEmptyStringFlag(cmd, "token")
+		// Reject explicit blank --token values fail-closed.
+		if tokenErr != nil {
+			return tokenErr
+		}
+		return runGrantRevokeToken(cmd, rawTokenID)
+	}
+
+	// Both --approval withdrawal and full grant revocation require the positional <grant-name-or-id> target.
+	if len(args) != 1 {
+		return errors.New("grant-name-or-id is required unless --token is specified")
+	}
+	// Dispatch team-approval withdrawal when --approval is set.
+	if approvalMode {
+		return runGrantRevokeApproval(cmd, args[0])
+	}
+	// Reject approval-only filter flags when --approval was omitted so partial withdrawal is never mistaken for full grant revocation.
+	if hasApprovalFilters {
+		return errors.New("--service, --app, --team, and --reason require --approval")
+	}
+	return runGrantRevokeGrant(cmd, args[0])
+}
+
+// runGrantRevokeGrant revokes one Execution Grant via POST /v1/grants/{id}/revoke.
+func runGrantRevokeGrant(cmd *cobra.Command, rawRef string) error {
 	grantRef, err := parseSafePathRefArg("grant-name-or-id", rawRef)
 	// Reject blank, nil-UUID, or path-unsafe grant references locally before revoking.
 	if err != nil {
@@ -812,200 +587,32 @@ func runGrantRevoke(cmd *cobra.Command, rawRef string) error {
 	return err
 }
 
-// runGrantBindOIDC validates binding flags locally, submits POST /v1/grants/{id}/oidc-bindings,
-// and handles both immediate attachment (201) and staged widening approval (202).
-func runGrantBindOIDC(cmd *cobra.Command, rawGrantRef string) error {
-	grantRef, err := parseSafePathRefArg("grant-name-or-id", rawGrantRef)
-	// Reject blank, nil-UUID, or path-unsafe grant references locally.
-	if err != nil {
-		return err
-	}
-	req, err := buildGrantBindOIDCRequest(cmd)
-	// Reject missing provider, empty claim predicates, or malformed JSON rules before dialing Engine.
+// runGrantRevokeToken revokes one static token (and any derived substitutes) via DELETE /v1/tokens/{token_id}.
+func runGrantRevokeToken(cmd *cobra.Command, rawTokenID string) error {
+	tokenID, err := parseRequiredUUIDArg("token-id", rawTokenID)
+	// Enforce an exact non-nil UUID before issuing a destructive revocation mutation.
 	if err != nil {
 		return err
 	}
 	client, err := getAPIClient()
-	// Attaching OIDC trust bindings requires control-plane authentication.
+	// Revoking a static token requires control-plane authentication.
 	if err != nil {
 		return err
 	}
-	result, err := client.BindGrantOIDC(cmd.Context(), grantRef, req)
-	// Failed binding mutations must never emit an applied-change audit event.
-	if err != nil {
+	// Failed revocation must never emit an applied-change audit event.
+	if err := client.RevokeExecutionToken(tokenID.String()); err != nil {
 		return err
 	}
-	// Staged widening (HTTP 202) preserves active workloads while awaiting locked-service team approval.
-	if result.PendingApproval {
-		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "execution_grant_change_request")
-		// Structured output emits the exact pending_approval envelope including staged, change_request, and grant.
-		if wantsJSON(cmd) {
-			return writeJSON(cmd, api.GrantOIDCBindingPendingResponse{
-				Status:        result.Status,
-				Staged:        result.Staged,
-				ChangeRequest: result.ChangeRequest,
-				Grant:         result.Grant,
-			})
-		}
-		return writeGrantBindPendingHuman(cmd.OutOrStdout(), grantRef, result)
-	}
-	recordAppliedChange(cmd.Context(), cmd.CommandPath(), "execution_grant_oidc_binding")
-	// Structured output emits Engine's canonical {"binding": ..., "grant": ...} envelope.
+	recordAppliedChange(cmd.Context(), cmd.CommandPath(), "execution_token")
+	// Structured output provides a stable revocation receipt for scripts.
 	if wantsJSON(cmd) {
-		return writeJSON(cmd, api.GrantOIDCBindingCreatedResponse{
-			Binding: result.Binding,
-			Grant:   result.Grant,
-		})
+		return writeJSON(cmd, map[string]string{"id": tokenID.String(), "status": "revoked"})
 	}
-	return writeGrantBindCreatedHuman(cmd.OutOrStdout(), grantRef, result)
-}
-
-// buildGrantBindOIDCRequest parses and validates `grant bind-oidc` flags, combining --claim and --claim-rules-json.
-func buildGrantBindOIDCRequest(cmd *cobra.Command) (api.GrantOIDCBindingCreateRequest, error) {
-	name, err := parseRequiredNonEmptyStringFlag(cmd, "name")
-	// Every OIDC trust binding requires a unique non-empty name on the grant.
-	if err != nil {
-		return api.GrantOIDCBindingCreateRequest{}, err
-	}
-	// Reject whitespace or control characters in binding names locally.
-	if hasWhitespaceOrControl(name) {
-		return api.GrantOIDCBindingCreateRequest{}, errors.New("--name must not contain whitespace or control characters")
-	}
-	providerRef, err := parseRequiredPathRefFlag(cmd, "provider")
-	// Every OIDC trust binding must reference a trusted workload OIDC provider.
-	if err != nil {
-		return api.GrantOIDCBindingCreateRequest{}, err
-	}
-
-	claimRules, err := parseGrantBindClaimRules(cmd)
-	// Enforce at least one validated non-regex claim predicate locally to block confused-deputy bindings.
-	if err != nil {
-		return api.GrantOIDCBindingCreateRequest{}, err
-	}
-	actorProvider, err := parseOptionalPathRefFlag(cmd, "actor-provider")
-	// Reject blank, nil-UUID, or unsafe optional actor provider references locally.
-	if err != nil {
-		return api.GrantOIDCBindingCreateRequest{}, err
-	}
-	actorAudience, err := parseOptionalNonEmptyStringFlag(cmd, "actor-audience")
-	// Reject explicit blank --actor-audience flags fail-closed.
-	if err != nil {
-		return api.GrantOIDCBindingCreateRequest{}, err
-	}
-	actorClaimKey, err := parseOptionalNonEmptyStringFlag(cmd, "actor-claim-key")
-	// Reject explicit blank --actor-claim-key flags fail-closed.
-	if err != nil {
-		return api.GrantOIDCBindingCreateRequest{}, err
-	}
-	// Reject whitespace or control runes in the actor claim key locally.
-	if actorClaimKey != "" && hasWhitespaceOrControl(actorClaimKey) {
-		return api.GrantOIDCBindingCreateRequest{}, errors.New("--actor-claim-key must not contain whitespace or control characters")
-	}
-
-	return api.GrantOIDCBindingCreateRequest{
-		Name:                  name,
-		OIDCProviderID:        providerRef,
-		ClaimRules:            claimRules,
-		ActorProviderID:       actorProvider,
-		ActorExpectedAudience: actorAudience,
-		ActorEndUserRefClaim:  actorClaimKey,
-	}, nil
-}
-
-// parseGrantBindClaimRules parses ergonomic `--claim key=val` pairs and optional `--claim-rules-json` rules.
-func parseGrantBindClaimRules(cmd *cobra.Command) ([]api.ClaimRule, error) {
-	rules := make([]api.ClaimRule, 0)
-	// Parse literal top-level claim equality predicates (`key=val` -> {claim: key, op: "eq", value: val}).
-	if cmd.Flags().Changed("claim") {
-		entries, err := cmd.Flags().GetStringArray("claim")
-		// Propagate pflag read errors fail-closed.
-		if err != nil {
-			return nil, err
-		}
-		for idx, raw := range entries {
-			key, val, ok := strings.Cut(raw, "=")
-			key = strings.TrimSpace(key)
-			val = strings.TrimSpace(val)
-			// Require a non-empty literal claim key and non-empty scalar value on every --claim entry.
-			if !ok || key == "" || val == "" {
-				return nil, fmt.Errorf("--claim %d: expected key=value", idx+1)
-			}
-			rule := api.ClaimRule{
-				Claim: key,
-				Op:    "eq",
-				Value: val,
-			}
-			// Validate each synthesized rule against Engine's declarative predicate invariants.
-			if err := api.ValidateClaimRule(rule); err != nil {
-				return nil, fmt.Errorf("--claim %d: %w", idx+1, err)
-			}
-			rules = append(rules, rule)
-		}
-	}
-
-	// Parse optional structured JSON claim rules supporting in, contains, prefix, exists, and nested path.
-	if cmd.Flags().Changed("claim-rules-json") {
-		rawJSON, err := parseRequiredNonEmptyStringFlag(cmd, "claim-rules-json")
-		// Reject explicit blank --claim-rules-json strings locally.
-		if err != nil {
-			return nil, err
-		}
-		var parsed []api.ClaimRule
-		// Require a non-empty JSON array of valid ClaimRule objects.
-		if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil || len(parsed) == 0 {
-			return nil, errors.New("--claim-rules-json must be a non-empty JSON array of claim rules")
-		}
-		for idx, rule := range parsed {
-			// Validate every JSON claim predicate locally so unsupported operators like regex fail fast.
-			if err := api.ValidateClaimRule(rule); err != nil {
-				return nil, fmt.Errorf("--claim-rules-json[%d]: %w", idx, err)
-			}
-			rules = append(rules, rule)
-		}
-	}
-
-	// Enforce non-empty claim rules (1..32) so multi-tenant OIDC issuers can never be bound unrestricted.
-	if len(rules) == 0 {
-		return nil, errors.New("at least one --claim key=value or --claim-rules-json predicate is required")
-	}
-	// Enforce Engine's maximum of 32 claim rules per trust binding locally.
-	if len(rules) > 32 {
-		return nil, errors.New("at most 32 claim rules are allowed per OIDC trust binding")
-	}
-	return rules, nil
-}
-
-// runGrantUnbindOIDC removes one OIDC trust binding via DELETE /v1/grants/{id}/oidc-bindings/{binding_id}.
-func runGrantUnbindOIDC(cmd *cobra.Command, rawGrantRef, rawBindingRef string) error {
-	grantRef, err := parseSafePathRefArg("grant-name-or-id", rawGrantRef)
-	// Reject blank, nil-UUID, or path-unsafe grant references locally.
-	if err != nil {
-		return err
-	}
-	bindingRef, err := parseSafePathRefArg("binding-id", rawBindingRef)
-	// Reject blank, nil-UUID, or path-unsafe binding identifiers locally.
-	if err != nil {
-		return err
-	}
-	client, err := getAPIClient()
-	// Removing OIDC trust bindings requires control-plane authentication.
-	if err != nil {
-		return err
-	}
-	// Failed unbinding must never record an applied-change audit event.
-	if err := client.UnbindGrantOIDC(cmd.Context(), grantRef, bindingRef); err != nil {
-		return err
-	}
-	recordAppliedChange(cmd.Context(), cmd.CommandPath(), "execution_grant_oidc_binding")
-	// Structured output provides a stable receipt for automation pipelines.
-	if wantsJSON(cmd) {
-		return writeJSON(cmd, map[string]string{"grant": grantRef, "binding_id": bindingRef, "status": "deleted"})
-	}
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "OIDC binding %s removed from grant %s.\n", bindingRef, grantRef)
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Execution token %s revoked.\n", tokenID)
 	return err
 }
 
-// runGrantApprovals loads approval gates and any pending change request via GET /v1/grants/{id}/approvals.
+// runGrantApprovals loads approval gates and any pending change request via Engine GraphQL.
 func runGrantApprovals(cmd *cobra.Command, rawGrantRef string) error {
 	grantRef, err := parseSafePathRefArg("grant-name-or-id", rawGrantRef)
 	// Reject blank, nil-UUID, or path-unsafe grant references locally.
@@ -1215,33 +822,7 @@ func writeExecutionGrantDetail(out io.Writer, grant *api.ExecutionGrant) error {
 	return err
 }
 
-// writeGrantBindCreatedHuman renders concise confirmation after an immediate HTTP 201 OIDC binding.
-func writeGrantBindCreatedHuman(out io.Writer, grantRef string, result *api.BindGrantOIDCResult) error {
-	// Prefer printing binding ID and name when Engine returned the created binding directly.
-	if result.Binding != nil {
-		_, err := fmt.Fprintf(out, "OIDC binding %s (%s) attached to grant %s (%d claim rules).\n", result.Binding.Name, result.Binding.ID, grantRef, len(result.Binding.ClaimRules))
-		return err
-	}
-	_, err := fmt.Fprintf(out, "OIDC binding attached to grant %s (rev %d).\n", grantRef, result.Grant.GrantRev)
-	return err
-}
-
-// writeGrantBindPendingHuman renders actionable staged-approval guidance when POST .../oidc-bindings returns HTTP 202.
-func writeGrantBindPendingHuman(out io.Writer, grantRef string, result *api.BindGrantOIDCResult) error {
-	fmt.Fprintln(out, "OIDC trust binding staged for team-owner approval (active workloads remain unaffected).")
-	fmt.Fprintf(out, "Grant: %s\n", grantRef)
-	fmt.Fprintf(out, "Status: %s\n", result.Status)
-	// Print the change request ID and exact approval command when Engine supplied a staged change request.
-	if result.ChangeRequest != nil {
-		fmt.Fprintf(out, "Change request ID: %s\n", result.ChangeRequest.ID)
-		_, err := fmt.Fprintf(out, "Next step: fused-cli grant approve %s --change-request %s\n", grantRef, result.ChangeRequest.ID)
-		return err
-	}
-	_, err := fmt.Fprintf(out, "Inspect pending approvals: fused-cli grant approvals %s\n", grantRef)
-	return err
-}
-
-// writeGrantApprovalsHuman renders locked service and Fused App approval gates and any staged change request for `grant approvals`.
+// writeGrantApprovalsHuman renders locked service and Fused App approval gates and any staged change request for `grant show --approvals`.
 func writeGrantApprovalsHuman(out io.Writer, resp *api.GrantApprovalsResponse) error {
 	fmt.Fprintf(out, "grant_id:\t%s\n", resp.GrantID)
 	fmt.Fprintf(out, "approval_status:\t%s\n", resp.ApprovalStatus)

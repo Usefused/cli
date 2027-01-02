@@ -13,12 +13,62 @@ const (
 	maxServiceSourceBytes   = 256 * 1024
 	maxServiceSlugLength    = 128
 	maxServiceVersionLength = 128
+
+	// OperationSurfaceMCP identifies the secondary MCP operation namespace (`<service>/mcp:<operation>`).
+	OperationSurfaceMCP = "mcp"
+	// OperationSurfaceA2A identifies the secondary A2A operation namespace (`<service>/a2a:<action>`).
+	OperationSurfaceA2A = "a2a"
 )
 
 var (
 	plainServiceSlugPattern  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$`)
 	scopedServiceSlugPattern = regexp.MustCompile(`^@[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$`)
 )
+
+// IsValidOperationSurface reports whether surface names one of Fused's closed-set secondary operation surfaces ("mcp" or "a2a").
+func IsValidOperationSurface(surface string) bool {
+	return surface == OperationSurfaceMCP || surface == OperationSurfaceA2A
+}
+
+// FormatOperationTarget reconstructs the canonical operation target from a base service slug and optional surface ("mcp" or "a2a").
+func FormatOperationTarget(baseTarget, surface string) string {
+	// Primary API contracts and Capability Apps omit a secondary surface segment.
+	if surface == "" {
+		return baseTarget
+	}
+	return baseTarget + "/" + surface
+}
+
+// StripOperationSurfaceSuffix strips an optional trailing `/mcp` or `/a2a` secondary surface qualifier
+// from a plain or `@<provider>/<slug>` target without requiring full slug validity (useful for finder prefix filtering).
+func StripOperationSurfaceSuffix(target string) (baseTarget, surface string, hasSurface bool) {
+	trimmed := strings.TrimSpace(target)
+	lower := strings.ToLower(trimmed)
+	// Strip closed-set `/mcp` or `/a2a` suffixes while preserving plain and `@provider/slug` base prefixes.
+	for _, surf := range []string{OperationSurfaceMCP, OperationSurfaceA2A} {
+		suffix := "/" + surf
+		if strings.HasSuffix(lower, suffix) && len(lower) > len(suffix) {
+			base := trimmed[:len(trimmed)-len(suffix)]
+			// Require a concrete slug after `@provider/` so `@acme/mcp` (a service named "mcp") is never misparsed as a surface.
+			if !strings.HasPrefix(base, "@") || strings.Contains(base[1:], "/") {
+				return base, surf, true
+			}
+		}
+	}
+	return trimmed, "", false
+}
+
+// SplitOperationTarget parses `<slug>`, `<slug>/mcp`, `<slug>/a2a`, `@<provider>/<slug>`,
+// `@<provider>/<slug>/mcp`, or `@<provider>/<slug>/a2a` into its canonical lowercase base target
+// and optional closed-set secondary surface, failing closed on inline version pins or unknown surfaces.
+func SplitOperationTarget(target string) (baseTarget, surface string, hasSurface, ok bool) {
+	base, surf, hasSurf := StripOperationSurfaceSuffix(strings.ToLower(strings.TrimSpace(target)))
+	// ValidServiceSlug admits only plain `<slug>` or `@<provider>/<slug>` (rejecting inline `@version`, extra slashes, unknown surfaces, and `..`).
+	if !ValidServiceSlug(base) {
+		return "", "", false, false
+	}
+	return base, surf, hasSurf, true
+}
 
 // ValidServiceSlug reports whether slug satisfies Fused's canonical lowercase service slug grammar (plain or @scope/name).
 func ValidServiceSlug(slug string) bool {
@@ -59,8 +109,7 @@ func parseEngineServiceRef(raw string) (string, string, error) {
 	if trimmed == "" || trimmed != raw {
 		return "", "", fmt.Errorf("invalid engine service reference %q", raw)
 	}
-	slug := trimmed
-	version := ""
+	searchStart := 0
 	// Scoped `@org/name[@version]` places the optional version delimiter after the scope slash.
 	if strings.HasPrefix(trimmed, "@") {
 		slashIdx := strings.IndexByte(trimmed, '/')
@@ -68,31 +117,21 @@ func parseEngineServiceRef(raw string) (string, string, error) {
 		if slashIdx <= 1 || slashIdx >= len(trimmed)-1 {
 			return "", "", fmt.Errorf("invalid scoped engine service reference %q", raw)
 		}
-		// Split optional `@<version>` suffix appearing after the scoped name segment.
-		if atOffset := strings.IndexByte(trimmed[slashIdx+1:], '@'); atOffset >= 0 {
-			splitAt := slashIdx + 1 + atOffset
-			slug = trimmed[:splitAt]
-			version = trimmed[splitAt+1:]
-			// Reject trailing `@` with a missing version label.
-			if version == "" {
-				return "", "", fmt.Errorf("engine service reference %q has empty version after '@'", raw)
-			}
-			// Reject extra `@` separators inside the version suffix.
-			if strings.Contains(version, "@") {
-				return "", "", fmt.Errorf("invalid engine service version %q in %q", version, raw)
-			}
-		}
-	} else if s, v, hasAt := strings.Cut(trimmed, "@"); hasAt {
-		// Reject trailing `@` with an empty version label on plain slugs.
-		if v == "" {
+		searchStart = slashIdx + 1
+	}
+	slug, version := trimmed, ""
+	// Split optional `@<version>` suffix appearing after the base service name segment.
+	if atOffset := strings.IndexByte(trimmed[searchStart:], '@'); atOffset >= 0 {
+		splitAt := searchStart + atOffset
+		slug, version = trimmed[:splitAt], trimmed[splitAt+1:]
+		// Reject trailing `@` with a missing version label.
+		if version == "" {
 			return "", "", fmt.Errorf("engine service reference %q has empty version after '@'", raw)
 		}
-		// Reject extra `@` separators inside the plain-slug version suffix.
-		if strings.Contains(v, "@") {
-			return "", "", fmt.Errorf("invalid engine service version %q in %q", v, raw)
+		// Reject extra `@` separators inside the version suffix.
+		if strings.Contains(version, "@") {
+			return "", "", fmt.Errorf("invalid engine service version %q in %q", version, raw)
 		}
-		slug = s
-		version = v
 	}
 	// Validate the target base slug against Fused's canonical lowercase service slug grammar.
 	if !ValidServiceSlug(slug) {

@@ -127,9 +127,9 @@ func TestRenderGoCatalogDeterministicStructsConstantsAndWrappers(t *testing.T) {
 		"Count            float64",
 		"InvoiceIds       []string",
 		"TotalAmountCents int64",
-		"func AcmeBillingGetInvoice(ctx context.Context, client *fused.Client, input AcmeBillingGetInvoiceInput, opts ...fused.CallOption) (AcmeBillingGetInvoiceOutput, error)",
+		"func AcmeBillingGetInvoice(ctx context.Context, client *fused.Client, input AcmeBillingGetInvoiceInput, opts ...fused.CallOption) (fused.ExecutionReceipt[AcmeBillingGetInvoiceOutput], error)",
 		"return fused.Call[AcmeBillingGetInvoiceInput, AcmeBillingGetInvoiceOutput](ctx, client, OpAcmeBillingGetInvoice, input, opts...)",
-		"func BillingOpsSummarizeOpenInvoices(ctx context.Context, client *fused.Client, input BillingOpsSummarizeOpenInvoicesInput, opts ...fused.CallOption) (BillingOpsSummarizeOpenInvoicesOutput, error)",
+		"func BillingOpsSummarizeOpenInvoices(ctx context.Context, client *fused.Client, input BillingOpsSummarizeOpenInvoicesInput, opts ...fused.CallOption) (fused.ExecutionReceipt[BillingOpsSummarizeOpenInvoicesOutput], error)",
 		"return fused.Call[BillingOpsSummarizeOpenInvoicesInput, BillingOpsSummarizeOpenInvoicesOutput](ctx, client, OpBillingOpsSummarizeOpenInvoices, input, opts...)",
 	}
 	for _, snippet := range expectedSnippets {
@@ -552,6 +552,61 @@ func TestRenderGoCatalogValidationAndEmptyCatalog(t *testing.T) {
 		// Every invalid or unformatted Go payload must fail ValidateGoCatalog before atomic publication.
 		if err := ValidateGoCatalog(bad); err == nil {
 			t.Fatalf("ValidateGoCatalog accepted invalid payload #%d: %q", i, string(bad))
+		}
+	}
+}
+
+// TestRenderGoCatalogSurfaceQualifiedOperations verifies colliding primary, `/mcp`, `/a2a`, and scoped `@provider/slug/mcp`
+// operations generate distinct, gofmt-clean Go constants, input/output types, and typed wrappers.
+func TestRenderGoCatalogSurfaceQualifiedOperations(t *testing.T) {
+	catalog := &api.CatalogResponse{
+		Operations: []api.CatalogOperationDescriptor{
+			{
+				Operation: "github-mcp:get_me",
+				Kind:      "service",
+				Target:    "github-mcp",
+			},
+			{
+				Operation: "github-mcp/mcp:get_me",
+				Kind:      "service",
+				Target:    "github-mcp",
+				InputSchema: map[string]any{
+					"type":       "object",
+					"required":   []any{"include_orgs"},
+					"properties": map[string]any{"include_orgs": map[string]any{"type": "boolean"}},
+				},
+			},
+			{
+				Operation: "@acme/billing/mcp:search_invoices",
+				Kind:      "service",
+				Target:    "@acme/billing",
+			},
+			{
+				Operation: "dispute-agent/a2a:sendMessage",
+				Kind:      "service",
+				Target:    "dispute-agent",
+			},
+		},
+	}
+
+	rendered, err := RenderGoCatalog(catalog, "fusedcatalog")
+	// Surface-qualified MCP and A2A operations must generate valid, gofmt-formatted Go code.
+	if err != nil {
+		t.Fatalf("RenderGoCatalog surface-qualified: %v", err)
+	}
+	assertValidGoCatalog(t, rendered)
+	for _, want := range []string{
+		`"github-mcp:get_me"`,
+		`"github-mcp/mcp:get_me"`,
+		`"@acme/billing/mcp:search_invoices"`,
+		`"dispute-agent/a2a:sendMessage"`,
+		`OpGithubMcpGetMe`,
+		`OpGithubMcpMcpGetMe`,
+		`OpDisputeAgentA2aSendMessage`,
+	} {
+		// Every surface-qualified operation must emit a quoted string constant and collision-free Go identifier.
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered Go catalog missing %q:\n%s", want, rendered)
 		}
 	}
 }

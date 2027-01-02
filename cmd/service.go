@@ -29,10 +29,11 @@ var serviceOperationIncludeRequest bool
 var serviceOperationIncludeResponses bool
 var serviceWebhooksVersion string
 
-// visibleServiceOperations omits retired methods from text and JSON views of older catalogues.
+// visibleServiceOperations omits retired SOAP operations from text and JSON views of older catalogues.
 func visibleServiceOperations(ops []cliapi.Integration) []cliapi.Integration {
 	return slices.DeleteFunc(ops, func(op cliapi.Integration) bool {
-		return strings.EqualFold(op.Method, "SOAP")
+		// Exclude retired SOAP operations whether marked on method or provider_protocol.
+		return strings.EqualFold(op.Method, "SOAP") || strings.EqualFold(op.ProviderProtocol, "soap")
 	})
 }
 

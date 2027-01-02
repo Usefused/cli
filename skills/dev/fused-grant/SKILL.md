@@ -1,6 +1,6 @@
 ---
 name: fused-grant
-description: "Scaffold, create, configure, approve, mint, and export Fused Execution Grants (OIDC workload identity minting and break-glass static tokens) via fused-cli grant init, fused-cli grant, or fused/grants/*.ts. Trigger on 'grant', 'grant init', 'execution token', 'OIDC minting', 'static token', 'grant export', 'grant approve', 'trust.github', 'trust.k8s', 'fused/grants', or 'ownerTeam'."
+description: "Scaffold, configure, approve, inspect, and mint Fused Execution Grants (OIDC workload identity minting and break-glass static tokens) via fused-cli grant init, fused-cli grant, or fused/grants/*.ts. Trigger on 'grant', 'grant init', 'execution token', 'OIDC minting', 'static token', 'grant approve', 'trust.github', 'trust.k8s', 'fused/grants', or 'ownerTeam'."
 ---
 
 # Execution Grants (`kind: grant`)
@@ -16,40 +16,49 @@ the installed command surface.
 - **Zero secrets in Grants**: Grants live safely in Git (`fused/grants/*.ts`)
   and Engine control-plane APIs without embedding bearer secrets or provider
   keys.
-- **Short-lived OIDC JWTs by default**: Production workloads exchange verified
-  OIDC identity tokens at `POST /v1/tokens/exchange` for short-lived Ed25519
-  runtime JWTs. Developers mint local short-lived JWTs with
-  `fused-cli grant mint <grant>` when `allowDeveloperMint: true`.
-- **Opt-in break-glass static tokens**: Static opaque secrets
-  (`fused-cli grant mint <grant> --static --name <label>`) require
+- **Declarative TypeScript is the single source of truth**: Author Grants and
+  their `trust` bindings in `fused/grants/*.ts` (`fused-cli grant init` →
+  `grant validate` → `grant plan` → `grant apply`), matching `service` and `app`.
+- **Revocable opaque tokens by default**: Production workloads exchange verified
+  OIDC identity assertions at `POST /v1/tokens/exchange` (RFC 8693 or JSON) for
+  short-lived revocable opaque tokens (`fused-tok-...`), and depth-1 substitutes
+  mint revocable opaque `fused-sub-...` tokens. Developers mint short-lived
+  local opaque tokens with `fused-cli grant mint <grant>` when
+  `allowDeveloperMint: true`.
+- **Opt-in break-glass static tokens**: Static opaque tokens (`fused-tok-...`,
+  via `fused-cli grant mint <grant> --static --name <label>`) require
   `allowStaticTokens: true` on the Grant and are unconditionally forbidden when
   `actorMode: "required"`.
+- **Surface-qualified operation grammar**:
+  - Primary API contracts (OpenAPI, GraphQL, Postman, Google Discovery) and
+    Capability Apps use `<service>:<operation>` / `<app>:<function>` (for
+    example `stripe:GetPaymentLinks`, `github:get_me`, `billing-ops:refundInvoice`).
+  - MCP operations (tools, prompts, resources, resource templates) always use
+    `<service>/mcp:<operation>` or `@<provider>/<slug>/mcp:<operation>` (for
+    example `stripe/mcp:get_stripe_account_info`, `github/mcp:get_me`) with
+    **zero** cross-surface `mcp_` prefixing even when OpenAPI on the same
+    service exposes the same name.
+  - A2A Agent operations always use `<service>/a2a:<action>` or
+    `@<provider>/<slug>/a2a:<action>` (`sendMessage`, `getTask`, `cancelTask`,
+    for example `dispute-agent/a2a:sendMessage`).
+  - Wildcards & narrowing: `<service>:*` authorizes every surface on
+    `<service>` and narrows monotonically to `<service>/mcp:*` (MCP-only) or
+    `<service>/a2a:*` (A2A-only). `serviceBuckets`, `webhookBuckets`, and
+    `versionPins` remain keyed strictly on the base `<service>` target.
+- **Shared multi-replica quotas**: `rateLimitRpm` and `concurrencyLimit`
+  ceilings are shared across `[token, parent, grant]` tiers and coordinated
+  across Engine replicas via NATS JetStream KV (`FUSED_TOKEN_QUOTAS`).
 - **Engine UI and control-plane transport**: Manage Grants, OIDC providers,
   approvals, and static tokens in the Engine UI at `/integrations/grants` (and
-  `/integrations/grants/:id` for one Grant's tabs). All control-plane reads
-  (`grant list`, `grant get`, `grant tokens`, `grant approvals`, `grant provider
-  list|get`) query Engine GraphQL at `/engine/graphql`; only
+  `/integrations/grants/:id` for one Grant's tabs, including TypeScript `.ts`
+  export). All control-plane reads (`grant list`, `grant show`,
+  `grant show --tokens`, `grant show --approvals`, `grant provider list|show`)
+  query Engine GraphQL at `/engine/graphql`; only
   `GET /v1/grants/{grant}/catalog` (used by `fused-cli grant sync`) is a REST
   `GET` endpoint. Control-plane mutations use REST `/v1/grants/...` and
   `/v1/oidc-providers/...`.
 
-## Create a Grant (CLI or declarative `.ts`)
-
-### Quick CLI creation
-
-```sh
-fused-cli grant create checkout-backend \
-  --bucket prod-billing \
-  --allow acme-billing:getInvoice \
-  --transport runtime,mcp \
-  --allow-developer-mint \
-  --json
-```
-
-Pass `--allow-static-tokens` only when a legacy caller needs break-glass static
-tokens.
-
-### Declarative TypeScript (`fused/grants/<name>.ts`)
+## Author & apply a Grant (`fused/grants/<name>.ts`)
 
 Scaffold a starter Execution Grant at `fused/grants/<grant-name>.ts` without overwriting existing files (defaults to `--bucket default`, `--allow-developer-mint=true`, and commented `trust.github(...)` / `trust.k8s(...)` examples ready to uncomment):
 
@@ -64,18 +73,24 @@ fused-cli grant init checkout-backend \
 
 Pass `--allow-static-tokens` only when break-glass static tokens are explicitly needed, or `--allow-developer-mint=false` to disable local developer minting.
 
-Import `{ grant, trust } from "@fused/runtime"` and declare OIDC trust with
-`trust.github`, `trust.k8s`, `trust.gcp`, or generic `trust.oidc`:
+Import `{ grant, trust } from "@fused/runtime"` and declare OIDC trust directly in code with `trust.github`, `trust.k8s`, `trust.gcp`, or generic `trust.oidc`:
 
 ```ts
 import { grant, trust } from "@fused/runtime";
 
 export default grant("checkout-backend", {
   bucket: "prod-billing",
+  serviceBuckets: {
+    // Keyed strictly on the base service target (never /mcp or /a2a).
+    github: "github-oauth",
+  },
   ownerTeam: "checkout-devs",
   allow: [
     "acme-billing:getInvoice",
     "billing-ops:refundInvoice",
+    "github:get_me",
+    "github/mcp:get_me",
+    "dispute-agent/a2a:sendMessage",
   ],
   transports: ["runtime", "mcp"],
   actorMode: "optional",
@@ -128,20 +143,9 @@ fused-cli grant plan --json
 fused-cli grant apply --json
 ```
 
-### Export an existing CLI or UI Grant
+## Workspace OIDC providers
 
-Convert any live Grant into declarative TypeScript (`fused/grants/<name>.ts`)
-or shell-safely quoted CLI commands (`grant create` + `grant bind-oidc`):
-
-```sh
-fused-cli grant export checkout-backend --format ts --out fused/grants/checkout-backend.ts
-fused-cli grant export checkout-backend --format cli
-```
-
-## OIDC providers and trust bindings
-
-Register and dry-run verify workload or actor OIDC issuers before attaching
-trust bindings:
+Register and dry-run verify workload or actor OIDC issuers once per identity provider before referencing them in `fused/grants/*.ts`:
 
 ```sh
 # Built-in presets for GitHub Actions and Google Cloud:
@@ -157,16 +161,10 @@ fused-cli grant provider add k8s-prod \
   --ca-bundle-file ./cluster-ca.pem \
   --json
 
-# SSRF-safe JWKS verification dry-run:
+# Inspect and run an SSRF-safe JWKS verification dry-run:
+fused-cli grant provider list --json
+fused-cli grant provider show k8s-prod --json
 fused-cli grant provider test k8s-prod --json
-
-# Imperatively bind a provider to an existing Grant:
-fused-cli grant bind-oidc checkout-backend \
-  --name ci-deploy \
-  --provider github-actions \
-  --claim repository_owner_id=12345678 \
-  --claim repository=acme-corp/checkout-api \
-  --json
 ```
 
 ## Team-owned service and Fused App approvals
@@ -177,8 +175,9 @@ team-owned service or Fused App (directly or transitively) requires
 approval from an active member of each owning team.
 
 ```sh
-# Inspect pending approval gates and staged widening change requests:
-fused-cli grant approvals checkout-backend --json
+# Inspect grant details or pending approval gates and staged widening change requests:
+fused-cli grant show checkout-backend --json
+fused-cli grant show checkout-backend --approvals --json
 
 # Approve or reject gates owned by your team:
 fused-cli grant approve checkout-backend --service acme-billing --reason "reviewed scope" --json
@@ -186,37 +185,41 @@ fused-cli grant approve checkout-backend --app billing-ops --json
 fused-cli grant approve checkout-backend --team team-billing --change-request <change-request-id> --json
 fused-cli grant reject checkout-backend --team team-billing --reason "scope too broad" --json
 
-# Instant-kill withdrawal (bumps grant_rev; terminates minted JWTs, static tokens, and live /mcp or SSE sessions immediately):
-fused-cli grant revoke-approval checkout-backend --service acme-billing --reason "incident containment" --json
+# Instant-kill withdrawal (bumps grant_rev; terminates minted fused-tok/fused-sub tokens, static tokens, and live /mcp or SSE sessions immediately):
+fused-cli grant revoke checkout-backend --approval --service acme-billing --reason "incident containment" --json
 ```
 
 Widening an already-approved Grant returns HTTP `202` (`pending_approval`) and
 stages a change request so active workloads keep running without downtime until
 all required owning teams approve.
 
-## Minting, reusing static token configs, and catalog sync
+## Minting, inspecting static tokens, revocation, and catalog sync
 
 ```sh
-# 1. Local dev short-lived Ed25519 JWT (stdout only, zero files written; --json matches cliDevAuth()):
+# 1. Local dev short-lived opaque token fused-tok-... (stdout only, zero files written; --json matches cliDevAuth()):
 fused-cli grant mint checkout-backend --json
 
-# 2. Break-glass static token (requires allowStaticTokens: true and actorMode != "required"):
+# 2. Break-glass static token fused-tok-... (requires allowStaticTokens: true and actorMode != "required"):
 fused-cli grant mint checkout-backend --static --name ci-break-glass --expires-in 24h --json
 
 # 3. Inspect active, expired, & revoked static tokens and copy each token's exact reusable mint command:
-fused-cli grant tokens checkout-backend
+fused-cli grant show checkout-backend --tokens
 
-# 4. Revoke one static token (and cascade any derived substitutes):
-fused-cli grant revoke-token <token-id> --json
+# 4. Revoke one token (and cascade any derived fused-sub-... substitutes), or revoke the entire Grant:
+fused-cli grant revoke --token <token-id> --json
+fused-cli grant revoke checkout-backend --json
 
-# 5. Generate typed catalog definitions directly from a Grant with zero static tokens (REST GET /v1/grants/{grant}/catalog):
+# 5. Discover primary, A2A, and bucket-synced MCP operations for a Grant interactively:
+fused-cli find --grant checkout-backend
+
+# 6. Generate typed catalog definitions directly from a Grant with zero static tokens (REST GET /v1/grants/{grant}/catalog):
 fused-cli grant sync checkout-backend --language typescript --types-out ./fused/generated/index.d.ts
 fused-cli grant sync checkout-backend --language python --types-out ./fused/generated/fused_catalog.pyi
 fused-cli grant sync checkout-backend --language go --go-package fusedcatalog --types-out ./fused/generated/fused_catalog_gen.go
 ```
 
 In human output, both `fused-cli grant mint <grant> --static` and
-`fused-cli grant tokens <grant>` print a shell-safely quoted `Reuse command:`
+`fused-cli grant show <grant> --tokens` print a shell-safely quoted `Reuse command:`
 (`fused-cli grant mint '<grant>' --static ...`) for every root static token
 (active, expired, or revoked) so you can recreate or rotate a token with the
 exact same saved scope and limits without reconstructing flags by hand.
@@ -237,21 +240,31 @@ const fused = createFused({
   auth: oidc({ grant: "checkout-backend" }),
 });
 
-// Direct operation call:
-const invoice = await fused.call("acme-billing:getInvoice", { id: "inv_123" });
+// Direct operation call returning a discriminated ExecutionReceipt ("completed" | "action_required" | "failed").
+// Internal bucketId/grantId attribution is never exposed on receipts; inspect via `fused-cli logs <execution-id> [--full]`.
+const receipt = await fused.call(
+  "github/mcp:get_me",
+  {},
+  { selector: { endUserRef: "user_42" } },
+);
+if (receipt.status === "action_required") {
+  console.log("Authorize user:", receipt.actionRequired.authorizeUrl);
+} else if (receipt.status === "completed") {
+  console.log(receipt.output);
+}
 
-// Option A (preferred): mint a task-scoped JWT for an Agent's MCP client via OIDC narrowing:
+// Option A (preferred): mint a task-scoped opaque fused-tok-... for an Agent's MCP client via OIDC narrowing:
 const mcpToken = await fused.auth.mint({
-  allow: ["acme-billing:getInvoice"],
+  allow: ["acme-billing:getInvoice", "github/mcp:*"],
   transports: ["mcp"],
   actorToken: endUserIdToken,
   expiresIn: 300,
 });
 
-// Option B: derive a depth-1 narrowed substitute from a delegable parent token:
+// Option B: derive a depth-1 narrowed opaque fused-sub-... substitute from a delegable parent token:
 const subToken = await fused.tokens.createSubstitute({
   name: "triage-agent",
-  allow: ["acme-billing:getInvoice"],
+  allow: ["acme-billing:getInvoice", "dispute-agent/a2a:sendMessage"],
   transports: ["mcp"],
   expiresIn: 300,
 });
@@ -259,10 +272,10 @@ const subToken = await fused.tokens.createSubstitute({
 
 ## Permissions and team access
 
-- Managing Execution Grants, OIDC bindings, and static tokens requires
+- Managing Execution Grants and static tokens requires
   `token.manage` plus `bucket.use` for bound outbound buckets (and
   `bucket.webhooks.subscribe` when binding webhook buckets/events).
-- Listing or exporting Grants and inspecting static token metadata requires
+- Listing or inspecting Grants and static token metadata requires
   `token.read` (or ownership / approving-team membership for Grant visibility).
 - Managing workspace OIDC providers or team RBAC requires `access.manage`
   (`access.read` to inspect).

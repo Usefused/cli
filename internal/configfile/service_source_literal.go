@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -75,6 +76,7 @@ type ServiceSourceDecl struct {
 	EngineTargetSlug    string                          `json:"engine_target_slug,omitempty"`
 	EngineTargetVersion string                          `json:"engine_target_version,omitempty"`
 	Attach              []ServiceSourceSurface          `json:"attach,omitempty"`
+	Discovery           *ServiceSourceDiscovery         `json:"discovery,omitempty"`
 	Headers             map[string]string               `json:"headers,omitempty"`
 	HasHeaders          bool                            `json:"has_headers,omitempty"`
 	HasAuth             bool                            `json:"has_auth,omitempty"`
@@ -585,6 +587,13 @@ func ValidateServiceSourceDecl(decl ServiceSourceDecl) error {
 	if decl.HasHeaders || len(decl.Headers) > 0 {
 		// Propagate RFC/smuggling/secret/template violations immediately.
 		if err := ValidateServiceSourceHeaders(decl.Headers); err != nil {
+			return err
+		}
+	}
+	// Validate optional authenticated URL discovery secret reference even when ServiceSourceDecl was constructed directly.
+	if decl.Discovery != nil {
+		// Reject missing/empty secret names, raw inline credentials, or invalid HTTP header tokens fail-closed.
+		if err := ValidateServiceSourceDiscovery(decl.Discovery); err != nil {
 			return err
 		}
 	}
@@ -1264,6 +1273,14 @@ func serviceSourceFingerprint(decl ServiceSourceDecl) string {
 			b.Write(rawHooks)
 		}
 	}
+	b.WriteByte(0)
+	// Include canonical discovery JSON so differing discovery bucket/secret/header declarations conflict.
+	if decl.Discovery != nil {
+		if rawDisc, err := json.Marshal(decl.Discovery); err == nil {
+			b.WriteString("discovery:")
+			b.Write(rawDisc)
+		}
+	}
 	return b.String()
 }
 
@@ -1723,6 +1740,8 @@ func parseOneServiceSourceSpecField(p *tsLiteralParser, key string, decl *Servic
 		return nil
 	case "headers":
 		return applyServiceSourceHeadersValue(decl, val)
+	case "discovery":
+		return applyServiceSourceDiscoveryValue(decl, val)
 	case "security":
 		// Capture the verified static OR-of-AND security tuples for ImportOverlay lowering.
 		decl.HasSecurity = true
@@ -2469,6 +2488,146 @@ func applyServiceSourceHeadersValue(decl *ServiceSourceDecl, val any) error {
 		decl.Headers = headers
 		decl.HasHeaders = true
 	}
+	return nil
+}
+
+// ValidateDiscoveryHeaderName verifies an optional discovery HTTP header name is a non-empty RFC 9110 field-name token.
+func ValidateDiscoveryHeaderName(header string) error {
+	trimmed := strings.TrimSpace(header)
+	// Require an exact non-empty header token without leading/trailing whitespace or CR/LF/NUL bytes.
+	if trimmed == "" || trimmed != header || !headerNameTokenRe.MatchString(trimmed) || strings.ContainsAny(header, "\r\n\x00") {
+		return fmt.Errorf("invalid discovery header name %q: must be a valid HTTP header field name", header)
+	}
+	return nil
+}
+
+// ValidateDiscoverySecretName ensures a discovery secret field names an Engine bucket secret rather than an empty string or raw credential.
+func ValidateDiscoverySecretName(secret string) error {
+	trimmed := strings.TrimSpace(secret)
+	// Reject blank or whitespace-padded secret names without echoing potentially sensitive values.
+	if trimmed == "" || trimmed != secret {
+		return errors.New("service discovery.secret must be a non-empty secret name without leading or trailing whitespace")
+	}
+	for _, r := range trimmed {
+		// Reject whitespace, control characters, assignment syntax, and ${...} interpolation delimiters without echoing raw input.
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(".${}=", r) {
+			return errors.New("invalid discovery secret name: must be a bucket secret name without whitespace, '.', '=', or ${...} syntax")
+		}
+	}
+	// Block accidental inline credential tokens without echoing the secret-shaped value into errors or telemetry.
+	if looksLikeSecretHeaderLiteral(trimmed) {
+		return errors.New("discovery secret appears to contain an inline credential literal; pass the bucket secret name instead")
+	}
+	return nil
+}
+
+// ValidateDiscoveryBucketRef ensures an optional discovery bucket reference is non-empty and free of whitespace or control characters.
+func ValidateDiscoveryBucketRef(bucket string) error {
+	trimmed := strings.TrimSpace(bucket)
+	// Reject blank or whitespace-padded bucket names/UUIDs when explicitly supplied.
+	if trimmed == "" || trimmed != bucket {
+		return errors.New("service discovery.bucket must be a non-empty bucket name or UUID without leading or trailing whitespace")
+	}
+	for _, r := range trimmed {
+		// Reject whitespace, control runes, and template interpolation characters in bucket selectors.
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune("${}", r) {
+			return fmt.Errorf("invalid discovery bucket %q: must not contain whitespace, control characters, or ${...} syntax", bucket)
+		}
+	}
+	return nil
+}
+
+// ValidateServiceSourceDiscovery checks a ServiceSourceDiscovery struct for either Skip=true or a required secret name with optional bucket/header.
+func ValidateServiceSourceDiscovery(discovery *ServiceSourceDiscovery) error {
+	// Nil discovery configs represent unauthenticated URL discovery and need no validation.
+	if discovery == nil {
+		return nil
+	}
+	// Endpoint-only skip mode cannot be combined with secret, bucket, or header fields.
+	if discovery.Skip {
+		if strings.TrimSpace(discovery.Secret) != "" || strings.TrimSpace(discovery.Bucket) != "" || strings.TrimSpace(discovery.Header) != "" {
+			return errors.New(`service discovery "skip: true" cannot be combined with "secret", "bucket", or "header"`)
+		}
+		return nil
+	}
+	// Require a valid non-empty Engine bucket secret name when skip is not enabled.
+	if err := ValidateDiscoverySecretName(discovery.Secret); err != nil {
+		return err
+	}
+	// Validate optional bucket override when present; omitted bucket defaults to "default" on Engine.
+	if discovery.Bucket != "" {
+		if err := ValidateDiscoveryBucketRef(discovery.Bucket); err != nil {
+			return err
+		}
+	}
+	// Validate optional HTTP header name override when present.
+	if discovery.Header != "" {
+		if err := ValidateDiscoveryHeaderName(discovery.Header); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyServiceSourceDiscoveryValue parses and validates a static `discovery: { skip: true } | { secret, bucket?, header? }` object literal onto decl.
+func applyServiceSourceDiscoveryValue(decl *ServiceSourceDecl, val any) error {
+	discObj, ok := val.(TSObject)
+	// Require a static object literal for discovery configuration.
+	if !ok {
+		return errors.New("service discovery must be a static object literal")
+	}
+	var disc ServiceSourceDiscovery
+	sawSecret := false
+	sawSkip := false
+	for _, field := range discObj.Fields {
+		// Enforce the closed set of admitted discovery keys fail-closed.
+		switch field.Key {
+		case "skip":
+			boolVal, isBool := field.Value.(bool)
+			// Require a static boolean literal when opting into endpoint-only registration.
+			if !isBool {
+				return errors.New(`service discovery "skip" must be a static boolean literal`)
+			}
+			sawSkip = true
+			disc.Skip = boolVal
+		case "secret":
+			strVal, isStr := field.Value.(string)
+			// Require a static string literal for the bucket secret name.
+			if !isStr {
+				return errors.New(`service discovery "secret" must be a non-empty static string literal`)
+			}
+			sawSecret = true
+			disc.Secret = strVal
+		case "bucket":
+			strVal, isStr := field.Value.(string)
+			// Require a non-empty static string literal when overriding the target bucket.
+			if !isStr || strings.TrimSpace(strVal) == "" {
+				return errors.New(`service discovery "bucket" must be a non-empty static string literal`)
+			}
+			disc.Bucket = strVal
+		case "header":
+			strVal, isStr := field.Value.(string)
+			// Require a non-empty static string literal when overriding the discovery HTTP header name.
+			if !isStr || strings.TrimSpace(strVal) == "" {
+				return errors.New(`service discovery "header" must be a non-empty static string literal`)
+			}
+			disc.Header = strVal
+		default:
+			return fmt.Errorf(`unsupported option %q in service discovery; only "skip", "secret", "bucket", and "header" are allowed`, field.Key)
+		}
+	}
+	// Require either `skip: true` or a non-empty `secret` field so `{}` or `{ skip: false }` never masks intent.
+	if !disc.Skip && !sawSecret {
+		if sawSkip {
+			return errors.New(`service discovery with "skip: false" requires a non-empty "secret" or omit "discovery"`)
+		}
+		return errors.New(`service discovery requires either "skip: true" or a non-empty "secret" string literal`)
+	}
+	// Run full skip/secret/bucket/header checks before storing onto decl.
+	if err := ValidateServiceSourceDiscovery(&disc); err != nil {
+		return err
+	}
+	decl.Discovery = &disc
 	return nil
 }
 

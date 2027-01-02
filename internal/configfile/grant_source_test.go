@@ -319,3 +319,76 @@ export default grant("stripe-scoped", {
 		t.Fatalf("unexpected scoped pin/bucket maps: pins=%#v svc=%#v hooks=%#v", parsed.Grant.VersionPins, parsed.Grant.ServiceBuckets, parsed.Grant.WebhookBuckets)
 	}
 }
+
+// TestParseGrantSourceSurfaceQualifiedTargets verifies `/mcp` and `/a2a` operation targets (including wildcards and
+// scoped `@provider/slug` refs) parse cleanly while rejecting unknown surfaces and surface-suffixed versionPins/serviceBuckets.
+func TestParseGrantSourceSurfaceQualifiedTargets(t *testing.T) {
+	source := `import { grant } from "@fused/runtime";
+
+export default grant("multi-surface-demo", {
+  bucket: "default",
+  serviceBuckets: {
+    "github-mcp": "github-oauth",
+    "@acme/billing": "billing-prod",
+  },
+  versionPins: {
+    "github-mcp": "1.0.0",
+    "@acme/billing": "2",
+  },
+  allow: [
+    "stripe:GetPaymentLinks",
+    "stripe/mcp:get_stripe_account_info",
+    "github-mcp:get_me",
+    "github-mcp/mcp:get_me",
+    "github-mcp/mcp:*",
+    "@acme/billing/mcp:search_invoices",
+    "@acme/billing/mcp:*",
+    "dispute-agent/a2a:sendMessage",
+    "dispute-agent/a2a:*",
+    "@acme/agent/a2a:getTask",
+  ],
+});
+`
+	parsed, err := configfile.ParseGrantSource([]byte(source), "fused/grants/multi-surface-demo.ts")
+	// Valid surface-qualified allow entries with base-target serviceBuckets and versionPins must parse cleanly.
+	if err != nil {
+		t.Fatalf("ParseGrantSource(surface-qualified) failed: %v", err)
+	}
+	if len(parsed.Grant.Allow) != 10 || parsed.Grant.Allow[3] != "github-mcp/mcp:get_me" || parsed.Grant.Allow[7] != "dispute-agent/a2a:sendMessage" {
+		t.Fatalf("unexpected parsed surface-qualified allow list: %#v", parsed.Grant.Allow)
+	}
+
+	// Verify SplitOperationTarget and FormatOperationTarget directly across valid and invalid inputs.
+	base, surf, hasSurf, ok := configfile.SplitOperationTarget("@acme/billing/mcp")
+	if !ok || !hasSurf || base != "@acme/billing" || surf != configfile.OperationSurfaceMCP {
+		t.Fatalf("SplitOperationTarget(@acme/billing/mcp) = (%q, %q, %t, %t)", base, surf, hasSurf, ok)
+	}
+	if got := configfile.FormatOperationTarget(base, surf); got != "@acme/billing/mcp" {
+		t.Fatalf("FormatOperationTarget = %q, want @acme/billing/mcp", got)
+	}
+
+	// Reject malformed allow targets, unknown secondary surfaces, inline version pins, and surface-suffixed maps fail-closed.
+	badCases := []struct {
+		name   string
+		source string
+		want   string
+	}{
+		{name: "unknown surface on plain target", source: `export default grant("g", { allow: ["stripe/graphql:list"] });`, want: "invalid target"},
+		{name: "unknown surface on scoped target", source: `export default grant("g", { allow: ["@acme/stripe/rest:list"] });`, want: "invalid target"},
+		{name: "extra slash after mcp", source: `export default grant("g", { allow: ["stripe/mcp/tools:list"] });`, want: "invalid target"},
+		{name: "inline version pin rejected", source: `export default grant("g", { allow: ["stripe@1.0.0/mcp:list"] });`, want: "invalid target"},
+		{name: "missing colon delimiter", source: `export default grant("g", { allow: ["stripe/mcp"] });`, want: "must match <target>[/mcp|/a2a]:<operation>"},
+		{name: "empty activity after colon", source: `export default grant("g", { allow: ["stripe/mcp:"] });`, want: "must match <target>[/mcp|/a2a]:<operation>"},
+		{name: "surface suffix in versionPins rejected", source: `export default grant("g", { allow: ["stripe/mcp:*"], versionPins: { "stripe/mcp": "1.0.0" } });`, want: `without /mcp`},
+		{name: "surface suffix in serviceBuckets rejected", source: `export default grant("g", { allow: ["dispute-agent/a2a:*"], serviceBuckets: { "dispute-agent/a2a": "default" } });`, want: `without /a2a`},
+	}
+	for _, tc := range badCases {
+		// Each invalid surface declaration must fail closed before reaching Engine.
+		t.Run(tc.name, func(t *testing.T) {
+			_, parseErr := configfile.ParseGrantSource([]byte(tc.source), "fused/grants/bad-surface.ts")
+			if parseErr == nil || !strings.Contains(parseErr.Error(), tc.want) {
+				t.Fatalf("ParseGrantSource(%s) err = %v, want substring %q", tc.name, parseErr, tc.want)
+			}
+		})
+	}
+}

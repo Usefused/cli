@@ -54,8 +54,7 @@ also applies as a default across declared versions that omit per-version
 profiles. Do not specify both `version` and `versions` on the same service.
 
 Service modules have no bucket credential configuration. Bind an existing bucket
-on an Execution Grant (`fused-cli grant init --bucket <bucket>`, `fused-cli
-grant create --bucket <bucket>`, or `fused/grants/*.ts`; see the `fused-grant`
+on an Execution Grant (`fused-cli grant init --bucket <bucket>` and `fused/grants/*.ts`; see the `fused-grant`
 skill), and store credentials with the bucket commands in `fused-bucket`. Set
 `ownerTeam: "<team-slug>"` (or scaffold with `fused-cli service init --owner-team
 <team-slug>`) to require owning-team approval on Execution Grants that target
@@ -171,6 +170,40 @@ export default service("acme-billing", {
   Engine workspace services into `fused/services/<slug>.ts` (separate from
   `fused-cli grant sync` and `fused-cli app sync`, which generate Runtime SDK
   catalog types).
+- **Surface-qualified operation IDs**: Primary contracts (OpenAPI, GraphQL,
+  Postman, Google Discovery) remain `<service>:<operation>`. Attached or
+  standalone MCP operations always use `<service>/mcp:<operation>` (or
+  `@<provider>/<slug>/mcp:<operation>`) with zero cross-surface `mcp_`
+  prefixing even when OpenAPI shares the same operation name (`github:get_me`
+  vs `github/mcp:get_me`). A2A Agent operations always use
+  `<service>/a2a:<action>` (`sendMessage`, `getTask`, `cancelTask`).
+
+### 3-layer MCP & A2A onboarding and discovery
+
+1. **Layer 1 — Endpoint-only or authenticated discovery (`discovery`)**:
+   Register auth-gated or OAuth remote MCP servers and A2A agents in
+   `fused/services/*.ts` without supplying credentials at service-definition
+   time using `discovery: { skip: true }`, or reference a bucket discovery
+   credential with `discovery: { secret: "<secret-name>", bucket?: "<bucket>", header?: "<header>" }`:
+   ```ts
+   export default service("github", {
+     from: {
+       openapi: "../specs/github.yaml",
+       mcp: "https://api.githubcopilot.com/mcp/",
+     },
+     discovery: { skip: true },
+   });
+   ```
+2. **Layer 2 — Bucket-scoped MCP catalog sync**: Different teams or buckets
+   exposing different MCP tool sets sync per-bucket MCP catalogs in Engine
+   (using bucket secrets or an existing OAuth connection). `fused-cli find
+   --grant <name>` and `fused-cli grant|app sync` automatically resolve
+   bucket-synced `<service>/mcp:<tool>` operations.
+3. **Layer 3 — Runtime OAuth `tools/list` intersection & first-call `actionRequired`**:
+   End-user OAuth MCP calls intersect catalog visibility with the user's live
+   OAuth permissions. Calling an OAuth service with `selector: { endUserRef }`
+   before the user connects automatically returns an `ExecutionReceipt` with
+   `status: "action_required"` and `actionRequired.authorizeUrl`.
 
 ## Workspace removal and advisory deprecation
 

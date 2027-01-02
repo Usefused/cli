@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	cliapi "github.com/Usefused/cli/internal/api"
+	"github.com/Usefused/cli/internal/configfile"
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -24,22 +25,25 @@ const (
 	finderMultiServiceCap        = 5
 	finderMaxConcurrency         = 6
 	finderPreviewSnippetMaxLines = 8
-	finderInputPlaceholder       = `Type "stripe:" or fuzzy text, then press Enter to search...`
-	finderIdlePromptMessage      = `Type "stripe:" or fuzzy text, then press Enter to search.`
-	finderEmptyWorkspaceMessage  = "No services enabled in this workspace. Run 'fused-cli service add <slug>' first."
+	finderInputPlaceholder       = `Type "stripe:", "my-app:", or fuzzy text, then press Enter to search...`
+	finderIdlePromptMessage      = `Type "stripe:", "my-app:", or fuzzy text, then press Enter to search.`
+	finderEmptyWorkspaceMessage  = "No services or Fused Apps found in this workspace. Run 'fused-cli service add <slug>' or 'fused-cli app apply' first."
 )
 
-// operationFinderClient abstracts the existing api.Client discovery and operation-detail methods
-// used by `fused-cli service operation find` without duplicating GraphQL queries.
+// operationFinderClient abstracts the existing api.Client discovery, Fused App, and operation-detail methods
+// used by `fused-cli find` without duplicating GraphQL queries.
 type operationFinderClient interface {
 	ListWorkspaceServices(names ...string) ([]cliapi.WorkspaceService, error)
 	GetServiceInfo(serviceSlug string) (*cliapi.ServiceInfo, error)
 	ServiceVersionSummaries(serviceSlug string) ([]cliapi.ServiceVersionSummary, error)
 	SearchEndpointsPage(serviceID, version, q string, opts cliapi.PageOptions) ([]cliapi.Integration, error)
 	GetServiceOperation(serviceID, version, operationName string, options cliapi.ServiceOperationDetailOptions) (*cliapi.ServiceOperationDetail, error)
+	ListApplications(kind string, opts cliapi.PageOptions) (*cliapi.ApplicationPage, error)
+	ListAppVersions(kind, reference string, opts cliapi.PageOptions) (*cliapi.AppSummaryPage, error)
+	GetApp(appID string) (*cliapi.AppSummary, error)
 }
 
-// finderOptions holds validated flags and arguments for `fused-cli service operation find`.
+// finderOptions holds validated flags and arguments for `fused-cli find`.
 type finderOptions struct {
 	serviceSlug string
 	version     string
@@ -47,15 +51,19 @@ type finderOptions struct {
 	query       string
 	limit       int
 	syncTypes   bool
+	writeTarget finderWriteTarget
 }
 
-// finderServiceTarget identifies one searchable service/version pair loaded once at finder startup.
+// finderServiceTarget identifies one searchable workspace service/version or deployed Fused App/version loaded at startup.
 type finderServiceTarget struct {
-	ServiceID   string
-	ServiceSlug string
-	CallSlug    string
-	ServiceName string
-	Version     string
+	IsApp            bool
+	ServiceID        string
+	ServiceVersionID string
+	ServiceSlug      string
+	CallSlug         string
+	ServiceName      string
+	Version          string
+	AppEntries       []cliapi.AppEntrySummary
 }
 
 // callSlug returns the canonical flat-catalog target slug used in emitted `CallID` strings and snippets.
@@ -67,24 +75,36 @@ func (t finderServiceTarget) callSlug() string {
 	return strings.TrimSpace(t.ServiceSlug)
 }
 
-// finderQuery represents the parsed live search input with optional `<service>:` prefix scoping.
+// finderQuery represents the parsed live search input with optional `<service>[/mcp|/a2a]:` prefix scoping.
 type finderQuery struct {
 	Raw           string
 	HasService    bool
 	ServiceFilter string
+	SurfaceFilter string
 	OpQuery       string
 }
 
-// finderResultItem represents one matched operation row displayed in the interactive finder list.
+// finderResultItem represents one matched service operation or Fused App function row displayed in the interactive finder list.
 type finderResultItem struct {
-	Target      finderServiceTarget
-	Integration cliapi.Integration
-	CallID      string
-	serverRank  int
+	Target          finderServiceTarget
+	Integration     cliapi.Integration
+	AppEntry        *cliapi.AppEntrySummary
+	BucketMCPDetail *cliapi.ServiceOperationDetail
+	CallID          string
+	serverRank      int
 }
 
-// detailKey returns the deterministic in-memory cache key `serviceID@version:opName` for this operation.
+// detailKey returns the deterministic in-memory cache key for this operation or Fused App function.
 func (item finderResultItem) detailKey() string {
+	// Namespace Fused App entries separately from Registry service operation cache keys.
+	if item.AppEntry != nil {
+		return "app:" + item.Target.ServiceID + "@" + item.Target.Version + ":" + item.AppEntry.Name
+	}
+	surface := detectOperationSurface(item.Integration)
+	// Namespace secondary /mcp and /a2a operations separately so colliding names never overwrite primary REST details.
+	if surface != "" {
+		return item.Target.ServiceID + "@" + item.Target.Version + "/" + surface + ":" + item.Integration.Name
+	}
 	return item.Target.ServiceID + "@" + item.Target.Version + ":" + item.Integration.Name
 }
 
@@ -126,6 +146,15 @@ type finderDetailResultMsg struct {
 	err    error
 }
 
+// finderApplyResultMsg reports completion of an inline --app/--grant write-back while keeping the finder open.
+type finderApplyResultMsg struct {
+	selections []finderSelection
+	summary    string
+	synced     []cliapi.CatalogOperationDescriptor
+	typesOut   string
+	err        error
+}
+
 // finderSyncResultMsg reports completion of an in-TUI surgical type sync triggered by the `s` shortcut.
 type finderSyncResultMsg struct {
 	callID     string
@@ -135,8 +164,8 @@ type finderSyncResultMsg struct {
 }
 
 var (
-	// serviceOperationFindCmd is attached under `service operation` by configureServiceSurface.
-	serviceOperationFindCmd = newServiceOperationFindCommand()
+	// findCmd is attached directly under RootCmd by configureServiceSurface.
+	findCmd = newFindCommand()
 
 	// Injectable hooks allow unit tests to verify CLI guards, clipboard writes, and TUI execution deterministically.
 	finderInteractiveCheck = defaultFinderInteractiveCheck
@@ -145,34 +174,38 @@ var (
 	finderProgramRunner    = defaultFinderProgramRunner
 )
 
-// newServiceOperationFindCommand builds the canonical `fused-cli service operation find [service-slug]` command.
-func newServiceOperationFindCommand() *cobra.Command {
+// newFindCommand builds the canonical top-level `fused-cli find [target-slug]` command across services and Fused Apps.
+func newFindCommand() *cobra.Command {
 	command := &cobra.Command{
-		Use:   "find [service-slug]",
-		Short: "Interactively search workspace operations; use --registry with a service slug for catalog reads",
+		Use:   "find [target-slug]",
+		Short: "Interactively search workspace service operations and Fused App functions",
 		Long: `Launch an inline interactive operation finder across enabled workspace services
-(or one specific service when <service-slug> is supplied).
+and deployed Fused Apps (or one specific service or Fused App when <target-slug> is supplied).
 
-Type "<service>:" (for example "stripe:") to browse a service's operations,
-"<service>:<fuzzy>" (for example "stripe:refund") to filter one service, or bare fuzzy
-text (for example "refund invoice") to search across all enabled workspace services,
-then press Enter to search (at most 10 results by default).
+Type "<target>:" (for example "stripe:" or "billing-ops:") to browse one service or
+Fused App, "<target>:<fuzzy>" (for example "stripe:refund") to filter one target, or bare
+fuzzy text (for example "refund invoice") to search across all workspace services and
+deployed Fused Apps, then press Enter to search (at most 10 results by default).
 
-Press ↓ or Tab to enter the results list, ↑/↓ (or Ctrl+P/Ctrl+N) to move, Enter to
-select and print an await fused.call(...) snippet, c (or Ctrl+Y) to copy while staying
+Press ↓ or Tab to enter the results list, ↑/↓ (or Ctrl+P/Ctrl+N) to move, Space to
+stage multiple operations when writing to --app or --grant, Enter to confirm (printing
+a snippet or updating the target file directly), c (or Ctrl+Y) to copy while staying
 open, s (or Ctrl+S) to sync IDE types surgically into fused/generated/index.d.ts,
 / to search again, and Esc/Ctrl+C to quit.`,
 		Args: cobra.MaximumNArgs(1),
-		RunE: WithTelemetry("cli.service.operation.find", func(cmd *cobra.Command, args []string) error {
+		RunE: WithTelemetry("cli.find", func(cmd *cobra.Command, args []string) error {
 			defer resetLocalCommandFlags(cmd)
 			return runServiceOperationFind(cmd, args)
 		}),
 	}
-	command.Flags().String("version", "", "Optional exact service version (valid only when <service-slug> is supplied)")
-	command.Flags().Bool("registry", false, "Search the Registry catalog instead of enabled workspace services (requires <service-slug>)")
+	command.Flags().String("version", "", "Optional exact service or Fused App version (valid only when <target-slug> is supplied)")
+	command.Flags().Bool("registry", false, "Search the Registry catalog instead of workspace services and Fused Apps (requires <target-slug>)")
 	command.Flags().StringP("query", "q", "", "Optional initial search text to prefill the finder prompt")
 	command.Flags().Int("limit", finderDefaultLimit, "Maximum results shown per search (1-100)")
 	command.Flags().Bool("sync", false, "After selecting an operation with Enter, sync its TypeScript types into fused/generated/index.d.ts")
+	command.Flags().String("app", "", "Insert selected operation call(s) with parameters into a Fused App (fused/apps/<name>.ts or path)")
+	command.Flags().String("grant", "", "Add selected operation(s) to allow: [...] in an Execution Grant (fused/grants/<name>.ts or path)")
+	command.Flags().String("fn", "", "Target useFunction name inside --app when the app defines multiple functions")
 	return command
 }
 
@@ -243,8 +276,20 @@ func runServiceOperationFind(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// When operations were already written inline in --app/--grant mode, print a concise session summary on exit.
+	if len(finalModel.appliedCallIDs) > 0 {
+		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "config_file")
+		if finalModel.appliedTypesOut != "" {
+			recordAppliedChange(cmd.Context(), cmd.CommandPath(), "catalog_types")
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Added %d operation(s) to %s: %s\n", len(finalModel.appliedCallIDs), opts.writeTarget.path, strings.Join(finalModel.appliedCallIDs, ", "))
+		if finalModel.appliedTypesOut != "" {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Synced types -> %s\n", finalModel.appliedTypesOut)
+		}
+		return nil
+	}
 	// Esc / Ctrl+C exits cleanly with exit code 0 and prints nothing noisy.
-	if finalModel.cancelled || finalModel.selected == nil {
+	if finalModel.cancelled || (finalModel.selected == nil && len(finalModel.selections) == 0) {
 		return nil
 	}
 	return emitFinderSelectionResult(cmd, client, opts, finalModel)
@@ -271,9 +316,9 @@ func parseFinderOptions(cmd *cobra.Command, args []string) (finderOptions, error
 	if cmd.Flags().Changed("version") && version == "" {
 		return finderOptions{}, errors.New("--version cannot be empty")
 	}
-	// Require a service slug whenever --version is passed so version scope is unambiguous.
+	// Require a target slug whenever --version is passed so version scope is unambiguous.
 	if version != "" && serviceSlug == "" {
-		return finderOptions{}, errors.New("--version requires a <service-slug> argument")
+		return finderOptions{}, errors.New("--version requires a <target-slug> argument")
 	}
 	useRegistry, err := cmd.Flags().GetBool("registry")
 	// Propagate flag read errors fail-closed.
@@ -282,7 +327,7 @@ func parseFinderOptions(cmd *cobra.Command, args []string) (finderOptions, error
 	}
 	// Registry catalog search requires an explicit service slug to prevent unbounded catalog crawls.
 	if useRegistry && serviceSlug == "" {
-		return finderOptions{}, errors.New("--registry requires a <service-slug> argument")
+		return finderOptions{}, errors.New("--registry requires a <target-slug> argument")
 	}
 	query, err := cmd.Flags().GetString("query")
 	// Propagate flag read errors fail-closed.
@@ -303,6 +348,23 @@ func parseFinderOptions(cmd *cobra.Command, args []string) (finderOptions, error
 	if err != nil {
 		return finderOptions{}, err
 	}
+	appFlag, err := cmd.Flags().GetString("app")
+	if err != nil {
+		return finderOptions{}, err
+	}
+	grantFlag, err := cmd.Flags().GetString("grant")
+	if err != nil {
+		return finderOptions{}, err
+	}
+	fnFlag, err := cmd.Flags().GetString("fn")
+	if err != nil {
+		return finderOptions{}, err
+	}
+	writeTarget, err := resolveFinderWriteTarget(appFlag, grantFlag, fnFlag)
+	// Validate target file existence and TypeScript structure fail-closed before starting the TUI.
+	if err != nil {
+		return finderOptions{}, err
+	}
 	return finderOptions{
 		serviceSlug: serviceSlug,
 		version:     version,
@@ -310,13 +372,14 @@ func parseFinderOptions(cmd *cobra.Command, args []string) (finderOptions, error
 		query:       query,
 		limit:       limit,
 		syncTypes:   syncTypes,
+		writeTarget: writeTarget,
 	}, nil
 }
 
-// formatFinderNonInteractiveError builds an actionable non-TTY remediation error pointing to `service operation list`.
+// formatFinderNonInteractiveError builds an actionable non-TTY remediation error pointing to non-interactive JSON reads.
 func formatFinderNonInteractiveError(opts finderOptions) error {
 	slug := opts.serviceSlug
-	// Use a concrete placeholder when no positional service slug was provided.
+	// Use a concrete placeholder when no positional target slug was provided.
 	if slug == "" {
 		slug = "<service-slug>"
 	}
@@ -325,15 +388,15 @@ func formatFinderNonInteractiveError(opts finderOptions) error {
 	if query == "" {
 		query = "<query>"
 	}
-	scopeFlag := ""
-	// Preserve --registry in the remediation command when the caller requested catalog scope.
+	// Registry scope applies exclusively to Registry service operation listings.
 	if opts.registry {
-		scopeFlag = " --registry"
+		return fmt.Errorf("interactive terminal required for 'fused-cli find'; use: fused-cli service operation list --registry %s --search %q --json", slug, query)
 	}
-	return fmt.Errorf("interactive terminal required for 'fused-cli service operation find'; use: fused-cli service operation list%s %s --search %q --json", scopeFlag, slug, query)
+	return fmt.Errorf("interactive terminal required for 'fused-cli find'; use: fused-cli service operation list %s --search %q --json (or 'fused-cli app list --json' / 'fused-cli app show <app@version> --json' for Fused Apps)", slug, query)
 }
 
-// loadFinderServiceTargets resolves either one Registry service, one workspace service, or all enabled workspace services.
+// loadFinderServiceTargets resolves either one Registry service, one workspace service or Fused App,
+// or all enabled workspace services and deployed Fused Apps together.
 func loadFinderServiceTargets(client operationFinderClient, opts finderOptions) ([]finderServiceTarget, error) {
 	// Explicit --registry queries Registry metadata for one service rather than workspace membership.
 	if opts.registry {
@@ -344,7 +407,7 @@ func loadFinderServiceTargets(client operationFinderClient, opts finderOptions) 
 		}
 		return assignCanonicalFinderCallSlugs([]finderServiceTarget{target}), nil
 	}
-	// A positional service slug without --registry scopes strictly to that enabled workspace service.
+	// A positional target slug without --registry scopes strictly to that enabled workspace service or deployed Fused App.
 	if opts.serviceSlug != "" {
 		target, err := resolveSingleWorkspaceFinderTarget(client, opts.serviceSlug, opts.version)
 		// Membership or version failures abort before entering the TUI.
@@ -353,12 +416,13 @@ func loadFinderServiceTargets(client operationFinderClient, opts finderOptions) 
 		}
 		return []finderServiceTarget{target}, nil
 	}
-	services, err := client.ListWorkspaceServices()
-	// Propagate Engine listing failures fail-closed.
-	if err != nil {
-		return nil, err
+	services, svcErr := client.ListWorkspaceServices()
+	appTargets, appErr := loadWorkspaceAppFinderTargets(client)
+	// Fail closed before opening the TUI when workspace discovery fails and yields zero readable targets.
+	if svcErr != nil && (appErr != nil || len(appTargets) == 0) {
+		return nil, svcErr
 	}
-	targets := make([]finderServiceTarget, 0, len(services))
+	targets := make([]finderServiceTarget, 0, len(services)+len(appTargets))
 	for _, svc := range services {
 		ver := latestNonDeprecatedWorkspaceServiceVersion(svc)
 		// Skip workspace entries that have no active non-deprecated version available to query.
@@ -375,16 +439,122 @@ func loadFinderServiceTargets(client operationFinderClient, opts finderOptions) 
 			slug = svc.ServiceID
 		}
 		targets = append(targets, finderServiceTarget{
-			ServiceID:   svc.ServiceID,
-			ServiceSlug: slug,
-			ServiceName: strings.TrimSpace(svc.ServiceName),
-			Version:     ver,
+			ServiceID:        svc.ServiceID,
+			ServiceVersionID: workspaceServiceVersionID(svc, ver),
+			ServiceSlug:      slug,
+			ServiceName:      strings.TrimSpace(svc.ServiceName),
+			Version:          ver,
 		})
 	}
+	targets = append(targets, appTargets...)
 	sort.Slice(targets, func(i, j int) bool {
 		return strings.ToLower(targets[i].ServiceSlug) < strings.ToLower(targets[j].ServiceSlug)
 	})
 	return assignCanonicalFinderCallSlugs(targets), nil
+}
+
+// isRunnableFinderAppStatus reports whether a deployed Fused App version status can be invoked at runtime.
+func isRunnableFinderAppStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	// Engine admits active and deprecated capability versions; deactivated and building versions cannot execute.
+	case "active", "deprecated":
+		return true
+	default:
+		return false
+	}
+}
+
+// selectRunnableAppVersion picks an exact version when requestedVersion != "", or the newest active (then deprecated) version.
+func selectRunnableAppVersion(versions []cliapi.AppSummary, requestedVersion string) (cliapi.AppSummary, bool) {
+	wanted := strings.TrimSpace(requestedVersion)
+	// Match exact immutable version string when --version was specified.
+	if wanted != "" {
+		for _, ver := range versions {
+			// Require both exact version match and a runnable non-deactivated status.
+			if strings.TrimSpace(ver.Version) == wanted && isRunnableFinderAppStatus(ver.Status) {
+				return ver, true
+			}
+		}
+		return cliapi.AppSummary{}, false
+	}
+	var bestDeprecated *cliapi.AppSummary
+	for i := range versions {
+		ver := versions[i]
+		// Prefer the newest active version immediately (Engine returns versions newest-first).
+		if strings.EqualFold(strings.TrimSpace(ver.Status), "active") {
+			return ver, true
+		}
+		// Retain the newest deprecated version as fallback only if no active version exists.
+		if bestDeprecated == nil && strings.EqualFold(strings.TrimSpace(ver.Status), "deprecated") {
+			copied := ver
+			bestDeprecated = &copied
+		}
+	}
+	// Fall back to a runnable deprecated version when all newer versions were deactivated.
+	if bestDeprecated != nil {
+		return *bestDeprecated, true
+	}
+	return cliapi.AppSummary{}, false
+}
+
+// loadWorkspaceAppFinderTargets discovers all visible runnable Fused Apps and preloads their public function manifests.
+func loadWorkspaceAppFinderTargets(client operationFinderClient) ([]finderServiceTarget, error) {
+	page, err := client.ListApplications("unified_app", cliapi.PageOptions{Limit: 100, Offset: 0})
+	// Propagate transport or permission errors to the caller so partial/total failure policy stays centralized.
+	if err != nil {
+		return nil, err
+	}
+	// Return cleanly when zero Fused Apps exist in the workspace.
+	if page == nil || len(page.Items) == 0 {
+		return nil, nil
+	}
+	targets := make([]finderServiceTarget, 0, len(page.Items))
+	for _, family := range page.Items {
+		// Archived app families are never callable at runtime.
+		if strings.TrimSpace(family.ArchivedAt) != "" {
+			continue
+		}
+		versionID := strings.TrimSpace(family.LatestVersionID)
+		// When latest version is missing or deactivated, check family version history for an older runnable version.
+		if versionID == "" || (strings.TrimSpace(family.LatestStatus) != "" && !isRunnableFinderAppStatus(family.LatestStatus)) {
+			versionsPage, verErr := client.ListAppVersions("unified_app", family.Name, cliapi.PageOptions{Limit: 100, Offset: 0})
+			// Skip families with unreadable or zero runnable versions.
+			if verErr != nil || versionsPage == nil {
+				continue
+			}
+			chosen, ok := selectRunnableAppVersion(versionsPage.Items, "")
+			// Skip families whose versions have all been deactivated.
+			if !ok {
+				continue
+			}
+			versionID = chosen.AppID
+		}
+		appDetail, detailErr := client.GetApp(versionID)
+		// Skip versions that cannot be loaded or carry no runnable status.
+		if detailErr != nil || appDetail == nil || (strings.TrimSpace(appDetail.Status) != "" && !isRunnableFinderAppStatus(appDetail.Status)) {
+			continue
+		}
+		name := strings.TrimSpace(appDetail.Name)
+		// Fall back to family name defensively if AppSummary omitted Name.
+		if name == "" {
+			name = strings.TrimSpace(family.Name)
+		}
+		ver := strings.TrimSpace(appDetail.Version)
+		// Fall back to family latest_version defensively if AppSummary omitted Version.
+		if ver == "" {
+			ver = strings.TrimSpace(family.LatestVersion)
+		}
+		targets = append(targets, finderServiceTarget{
+			IsApp:       true,
+			ServiceID:   appDetail.AppID,
+			ServiceSlug: name,
+			CallSlug:    name,
+			ServiceName: name,
+			Version:     ver,
+			AppEntries:  append([]cliapi.AppEntrySummary(nil), appDetail.Entries...),
+		})
+	}
+	return targets, nil
 }
 
 // resolveRegistryFinderTarget resolves one Registry service and exact version (explicit or latest non-deprecated).
@@ -444,7 +614,48 @@ func latestNonDeprecatedRegistryVersion(versions []cliapi.ServiceVersionSummary)
 	return bestName
 }
 
-// resolveSingleWorkspaceFinderTarget verifies workspace membership and resolves the exact or latest active version.
+// resolveSingleWorkspaceAppFinderTarget resolves one deployed Fused App by slug (and optional exact --version) for `fused-cli find <app>`.
+func resolveSingleWorkspaceAppFinderTarget(client operationFinderClient, slug, requestedVersion string) (finderServiceTarget, bool, error) {
+	versionsPage, err := client.ListAppVersions("unified_app", slug, cliapi.PageOptions{Limit: 100, Offset: 0})
+	// Missing app family names are reported as not-found (`ok=false`) so caller can report unified target absence cleanly.
+	if err != nil || versionsPage == nil || len(versionsPage.Items) == 0 {
+		return finderServiceTarget{}, false, nil
+	}
+	chosen, ok := selectRunnableAppVersion(versionsPage.Items, requestedVersion)
+	// Report version mismatch explicitly when the Fused App family exists in the workspace but has no matching runnable version.
+	if !ok {
+		if strings.TrimSpace(requestedVersion) != "" {
+			return finderServiceTarget{}, true, fmt.Errorf("version %s for Fused App %s is not active in this workspace", requestedVersion, slug)
+		}
+		return finderServiceTarget{}, true, fmt.Errorf("Fused App %s has no active versions in this workspace", slug)
+	}
+	appDetail, err := client.GetApp(chosen.AppID)
+	// Propagate unexpected GraphQL read errors when fetching the resolved app version's manifest entries.
+	if err != nil {
+		return finderServiceTarget{}, true, err
+	}
+	name := strings.TrimSpace(appDetail.Name)
+	// Preserve caller slug defensively when AppSummary omits Name.
+	if name == "" {
+		name = slug
+	}
+	ver := strings.TrimSpace(appDetail.Version)
+	// Preserve chosen version string defensively when AppSummary omits Version.
+	if ver == "" {
+		ver = chosen.Version
+	}
+	return finderServiceTarget{
+		IsApp:       true,
+		ServiceID:   appDetail.AppID,
+		ServiceSlug: name,
+		CallSlug:    name,
+		ServiceName: name,
+		Version:     ver,
+		AppEntries:  append([]cliapi.AppEntrySummary(nil), appDetail.Entries...),
+	}, true, nil
+}
+
+// resolveSingleWorkspaceFinderTarget verifies workspace service or Fused App membership and resolves the exact or latest active version.
 func resolveSingleWorkspaceFinderTarget(client operationFinderClient, slug, requestedVersion string) (finderServiceTarget, error) {
 	services, err := client.ListWorkspaceServices()
 	// Propagate Engine listing errors fail-closed.
@@ -452,7 +663,15 @@ func resolveSingleWorkspaceFinderTarget(client operationFinderClient, slug, requ
 		return finderServiceTarget{}, err
 	}
 	svc, ok := findEnabledWorkspaceService(services, slug)
-	// Try exact ID lookup via GetServiceInfo only if direct slug matching did not find the service.
+	// When no enabled workspace service matches by slug, check deployed Fused Apps before consulting Registry service IDs.
+	if !ok && !strings.HasPrefix(slug, "@") {
+		appTarget, matchedApp, appErr := resolveSingleWorkspaceAppFinderTarget(client, slug, requestedVersion)
+		// Return immediately when slug identifies a deployed Fused App (either resolved or failing a version pin check).
+		if matchedApp {
+			return appTarget, appErr
+		}
+	}
+	// Try exact ID lookup via GetServiceInfo only if direct slug matching did not find the service or a Fused App.
 	if !ok {
 		info, infoErr := client.GetServiceInfo(slug)
 		// Preserve transport errors rather than recasting them as disabled services.
@@ -471,9 +690,9 @@ func resolveSingleWorkspaceFinderTarget(client operationFinderClient, slug, requ
 			}
 		}
 	}
-	// Refuse services that are not enabled in the current workspace.
+	// Refuse targets that are neither an enabled workspace service nor a deployed Fused App.
 	if !ok {
-		return finderServiceTarget{}, fmt.Errorf("service %s is not enabled in this workspace", slug)
+		return finderServiceTarget{}, fmt.Errorf("target %s is not an enabled workspace service or deployed Fused App", slug)
 	}
 	version := strings.TrimSpace(requestedVersion)
 	// Enforce exact version membership when --version is supplied, or pick latest non-deprecated version otherwise.
@@ -496,11 +715,12 @@ func resolveSingleWorkspaceFinderTarget(client operationFinderClient, slug, requ
 	}
 	callSlug := resolveCanonicalWorkspaceCallSlug(services, displaySlug)
 	return finderServiceTarget{
-		ServiceID:   svc.ServiceID,
-		ServiceSlug: displaySlug,
-		CallSlug:    callSlug,
-		ServiceName: strings.TrimSpace(svc.ServiceName),
-		Version:     version,
+		ServiceID:        svc.ServiceID,
+		ServiceVersionID: workspaceServiceVersionID(svc, version),
+		ServiceSlug:      displaySlug,
+		CallSlug:         callSlug,
+		ServiceName:      strings.TrimSpace(svc.ServiceName),
+		Version:          version,
 	}, nil
 }
 
@@ -571,19 +791,21 @@ func resolveCanonicalWorkspaceCallSlug(services []cliapi.WorkspaceService, displ
 	return trimmed
 }
 
-// parseFinderQuery splits `<service>:<query>` on the first colon while keeping bare text as cross-service fuzzy input.
+// parseFinderQuery splits `<service>[/mcp|/a2a]:<query>` on the first colon while keeping bare text as cross-service fuzzy input.
 func parseFinderQuery(raw string) finderQuery {
 	trimmed := strings.TrimSpace(raw)
-	// Split on the first colon so `"stripe:"`, `"stripe:refund"`, and `"@acme/billing:create invoice"` scope by service.
+	// Split on the first colon so `"stripe:"`, `"stripe/mcp:get"`, and `"@acme/billing/a2a:send"` scope by service and optional surface.
 	if left, right, hasColon := strings.Cut(trimmed, ":"); hasColon {
 		serviceFilter := strings.TrimSpace(left)
 		opQuery := strings.TrimSpace(right)
 		// Activate service scoping only when a non-empty service prefix precedes the colon.
 		if serviceFilter != "" {
+			baseFilter, surfaceFilter, _ := configfile.StripOperationSurfaceSuffix(serviceFilter)
 			return finderQuery{
 				Raw:           trimmed,
 				HasService:    true,
-				ServiceFilter: serviceFilter,
+				ServiceFilter: baseFilter,
+				SurfaceFilter: surfaceFilter,
 				OpQuery:       opQuery,
 			}
 		}
@@ -668,30 +890,64 @@ func bareServiceSlug(slug string) string {
 	return slug
 }
 
-// executeFinderSearch runs bounded concurrent SearchEndpointsPage queries across matched service targets
-// and merges/ranks results up to limit without introducing any parallel GraphQL path.
-func executeFinderSearch(client operationFinderClient, allTargets []finderServiceTarget, rawQuery string, limit int) ([]finderResultItem, string, error) {
-	// Return cleanly when no workspace services are enabled so the TUI shows onboarding guidance.
+// searchAppTargetEntries filters and ranks preloaded Fused App functions locally against opQuery up to limit.
+func searchAppTargetEntries(appTarget finderServiceTarget, opQuery string, limit int) []finderResultItem {
+	matched := make([]finderResultItem, 0, len(appTarget.AppEntries))
+	for idx, entry := range appTarget.AppEntries {
+		entryCopy := entry
+		callID := appTarget.callSlug() + ":" + entry.Name
+		// Skip functions that share no lexical or subsequence overlap with opQuery.
+		if !matchesFinderQuery(callID+" "+entry.Description+" "+appTarget.ServiceName, entry.Name, opQuery) {
+			continue
+		}
+		matched = append(matched, finderResultItem{
+			Target: appTarget,
+			Integration: cliapi.Integration{
+				ID:               appTarget.ServiceID + ":" + entry.Name,
+				Name:             entry.Name,
+				Description:      entry.Description,
+				ProviderProtocol: "APP",
+				OperationKind:    entry.Idempotency,
+			},
+			AppEntry:   &entryCopy,
+			CallID:     callID,
+			serverRank: idx,
+		})
+	}
+	ranked := rankFinderItems(matched, opQuery)
+	// Enforce per-target result cap after local relevance ranking so top App matches are never truncated early.
+	if limit > 0 && len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	return ranked
+}
+
+// executeFinderSearch runs bounded concurrent SearchEndpointsPage queries across matched service targets,
+// overlays bucket-synced MCP catalogs resolved via grantCfg when available, filters preloaded Fused App functions locally, and ranks results up to limit.
+func executeFinderSearch(client operationFinderClient, allTargets []finderServiceTarget, rawQuery string, limit int, grantCfg *configfile.GrantConfig) ([]finderResultItem, string, error) {
+	// Return cleanly when no workspace services or Fused Apps exist so the TUI shows onboarding guidance.
 	if len(allTargets) == 0 {
 		return nil, "", nil
 	}
 	disambiguatedTargets := assignCanonicalFinderCallSlugs(allTargets)
 	parsed := parseFinderQuery(rawQuery)
 	activeTargets := disambiguatedTargets
-	// Restrict searched services strictly to those matching `<service>:` when a prefix was typed.
+	// Restrict searched targets strictly to those matching `<target>:` when a prefix was typed.
 	if parsed.HasService {
 		activeTargets = matchFinderServiceTargets(disambiguatedTargets, parsed.ServiceFilter)
-		// Non-matching service prefixes yield zero hits without error so the user can keep typing.
+		// Non-matching prefixes yield zero hits without error so the user can keep typing.
 		if len(activeTargets) == 0 {
 			return nil, "", nil
 		}
 	}
 
 	perServiceLimit := limit
-	// Cap per-service fetch size across multi-service searches so fan-out stays fast and bounded.
+	// Cap per-target fetch size across multi-target searches so fan-out stays fast and bounded.
 	if len(activeTargets) > 1 && perServiceLimit > finderMultiServiceCap {
 		perServiceLimit = finderMultiServiceCap
 	}
+
+	mcpClient, hasBucketMCPClient := client.(finderBucketMCPCatalogClient)
 
 	type serviceBatch struct {
 		items []finderResultItem
@@ -701,6 +957,15 @@ func executeFinderSearch(client operationFinderClient, allTargets []finderServic
 	sem := make(chan struct{}, finderMaxConcurrency)
 	var wg sync.WaitGroup
 	for idx, target := range activeTargets {
+		// Filter preloaded Fused App functions in memory with zero extra RPC round-trips.
+		if target.IsApp {
+			// Secondary /mcp and /a2a surfaces apply strictly to workspace services, never Capability Apps.
+			if parsed.SurfaceFilter != "" {
+				continue
+			}
+			batches[idx].items = searchAppTargetEntries(target, parsed.OpQuery, perServiceLimit)
+			continue
+		}
 		wg.Add(1)
 		go func(i int, svcTarget finderServiceTarget) {
 			defer wg.Done()
@@ -708,20 +973,48 @@ func executeFinderSearch(client operationFinderClient, allTargets []finderServic
 			defer func() { <-sem }()
 			// Reuse the exact same SearchEndpointsPage query used by `service operation list --search`.
 			ops, err := client.SearchEndpointsPage(svcTarget.ServiceID, svcTarget.Version, parsed.OpQuery, cliapi.PageOptions{Limit: perServiceLimit})
-			// Preserve per-service search errors so partial fan-out can warn instead of discarding other services.
+			// Preserve per-service search errors so partial fan-out can warn instead of discarding other targets.
 			if err != nil {
 				batches[i].err = err
 				return
 			}
 			ops = visibleServiceOperations(ops)
-			items := make([]finderResultItem, 0, len(ops))
+
+			var bucketMCPItems []finderResultItem
+			hasBucketMCPOverride := false
+			// Fetch any bucket-synced MCP catalog for enabled workspace services so deferred/custom bucket MCP tools are discoverable.
+			if hasBucketMCPClient && strings.TrimSpace(svcTarget.ServiceVersionID) != "" {
+				bucket := resolveFinderBucketForService(grantCfg, svcTarget)
+				if mcpResp, mcpErr := mcpClient.GetBucketMCPCatalog(svcTarget.ServiceID, svcTarget.ServiceVersionID, bucket); mcpErr == nil && mcpResp != nil && strings.EqualFold(strings.TrimSpace(mcpResp.Source), "bucket") && mcpResp.Catalog != nil {
+					// Treat non-deferred bucket snapshots as authoritative over Registry baseline MCP operations.
+					if !strings.EqualFold(strings.TrimSpace(mcpResp.Catalog.Catalog.ProtocolVersion), "deferred") {
+						hasBucketMCPOverride = true
+						bucketMCPItems = synthesizeFinderBucketMCPItems(svcTarget, mcpResp.Catalog, parsed.OpQuery)
+					}
+				}
+			}
+
+			items := make([]finderResultItem, 0, len(ops)+len(bucketMCPItems))
 			for rank, op := range ops {
+				surface := detectOperationSurface(op)
+				// Replace Registry baseline MCP entries when this bucket carries its own synced MCP catalog.
+				if hasBucketMCPOverride && surface == configfile.OperationSurfaceMCP {
+					continue
+				}
+				// Apply explicit `/mcp:` or `/a2a:` surface filtering when requested by the caller.
+				if parsed.SurfaceFilter != "" && surface != parsed.SurfaceFilter {
+					continue
+				}
 				items = append(items, finderResultItem{
 					Target:      svcTarget,
 					Integration: op,
-					CallID:      svcTarget.callSlug() + ":" + op.Name,
+					CallID:      formatFinderOperationCallID(svcTarget.callSlug(), op),
 					serverRank:  rank,
 				})
+			}
+			// Append bucket-synced MCP items unless the user explicitly filtered to a non-MCP surface (e.g. `/a2a:`).
+			if len(bucketMCPItems) > 0 && (parsed.SurfaceFilter == "" || parsed.SurfaceFilter == configfile.OperationSurfaceMCP) {
+				items = append(items, bucketMCPItems...)
 			}
 			batches[i].items = items
 		}(idx, target)
@@ -864,8 +1157,10 @@ type operationFinderModel struct {
 	targets       []finderServiceTarget
 	limit         int
 	syncOnEnter   bool
+	writeTarget   finderWriteTarget
 	copyClipboard func(string) error
 	syncHandler   func(item finderResultItem, detail *cliapi.ServiceOperationDetail, existing map[string]cliapi.CatalogOperationDescriptor) (string, cliapi.CatalogOperationDescriptor, error)
+	applyHandler  func(target finderWriteTarget, selections []finderSelection) (string, error)
 
 	input             textinput.Model
 	focus             finderFocusMode
@@ -880,7 +1175,13 @@ type operationFinderModel struct {
 	detailErr         string
 	statusMsg         string
 	errMsg            string
+	stagedOrder       []string
+	stagedItems       map[string]finderResultItem
+	appliedKeys       map[string]bool
+	appliedCallIDs    []string
+	appliedTypesOut   string
 	selected          *finderSelection
+	selections        []finderSelection
 	cancelled         bool
 	width             int
 	height            int
@@ -903,20 +1204,35 @@ func newOperationFinderModel(client operationFinderClient, targets []finderServi
 		limit = finderDefaultLimit
 	}
 	initialSearch := len(targets) > 0 && strings.TrimSpace(opts.query) != ""
+	syncFn := defaultFinderSyncHandler
+	// Bind shared $ref schema-definition lookup into interactive sync whenever the backing API client supports it.
+	if syncClient, ok := client.(surgicalSyncClient); ok {
+		syncFn = func(
+			item finderResultItem,
+			detail *cliapi.ServiceOperationDetail,
+			existing map[string]cliapi.CatalogOperationDescriptor,
+		) (string, cliapi.CatalogOperationDescriptor, error) {
+			return finderSyncHandlerWithClient(syncClient, item, detail, existing)
+		}
+	}
 
 	return operationFinderModel{
 		client:            client,
 		targets:           targets,
 		limit:             limit,
 		syncOnEnter:       opts.syncTypes,
+		writeTarget:       opts.writeTarget,
 		copyClipboard:     finderClipboardWrite,
-		syncHandler:       defaultFinderSyncHandler,
+		syncHandler:       syncFn,
+		applyHandler:      applyFinderSelectionsToFile,
 		input:             ti,
 		focus:             finderFocusInput,
 		searching:         initialSearch,
 		lastQuery:         opts.query,
 		detailCache:       make(map[string]*cliapi.ServiceOperationDetail),
 		detailInFlight:    make(map[string]bool),
+		stagedItems:       make(map[string]finderResultItem),
+		appliedKeys:       make(map[string]bool),
 		syncedDescriptors: make(map[string]cliapi.CatalogOperationDescriptor),
 		width:             100,
 		height:            30,
@@ -930,7 +1246,50 @@ func defaultFinderSyncHandler(
 	detail *cliapi.ServiceOperationDetail,
 	existing map[string]cliapi.CatalogOperationDescriptor,
 ) (string, cliapi.CatalogOperationDescriptor, error) {
-	desc := catalogDescriptorFromOperationDetail(item.Target.callSlug(), detail)
+	return finderSyncHandlerWithClient(nil, item, detail, existing)
+}
+
+// catalogDescriptorFromAppEntry converts a deployed Fused App function summary into a flat CatalogOperationDescriptor.
+func catalogDescriptorFromAppEntry(appSlug, version string, entry *cliapi.AppEntrySummary) cliapi.CatalogOperationDescriptor {
+	return cliapi.CatalogOperationDescriptor{
+		Operation:     appSlug + ":" + entry.Name,
+		Kind:          "app",
+		Target:        appSlug,
+		Version:       version,
+		Description:   entry.Description,
+		Idempotency:   entry.Idempotency,
+		InputSchema:   entry.InputSchema,
+		OutputSchema:  entry.OutputSchema,
+		InputOptional: entry.InputOptional,
+	}
+}
+
+// finderSyncHandlerWithClient resolves any shared $ref definitions via syncClient before merging the descriptor into fused/generated/index.d.ts.
+func finderSyncHandlerWithClient(
+	syncClient surgicalSyncClient,
+	item finderResultItem,
+	detail *cliapi.ServiceOperationDetail,
+	existing map[string]cliapi.CatalogOperationDescriptor,
+) (string, cliapi.CatalogOperationDescriptor, error) {
+	var desc cliapi.CatalogOperationDescriptor
+	// Build app descriptors directly from preloaded Fused App manifest schemas without querying Registry service definitions.
+	if item.AppEntry != nil {
+		desc = catalogDescriptorFromAppEntry(item.Target.callSlug(), item.Target.Version, item.AppEntry)
+	} else {
+		var defs map[string]cliapi.ServiceRuntimeSchemaContract
+		// Load shared definitions only when a live sync client is wired and the selected operation references external #/$defs/.
+		if syncClient != nil {
+			if unresolved := collectOperationUnresolvedDefRefs(detail); len(unresolved) > 0 {
+				defs = loadServiceVersionSchemaDefinitions(syncClient, item.Target.ServiceID, item.Target.Version, unresolved)
+			}
+		}
+		surface := detectOperationSurface(item.Integration)
+		// Fall back to fetched detail metadata when summary integration fields did not specify the surface.
+		if surface == "" && detail != nil {
+			surface = detectOperationSurface(detail.Integration)
+		}
+		desc = catalogDescriptorFromOperationDetail(item.Target.callSlug(), surface, detail, defs)
+	}
 	combined := make([]cliapi.CatalogOperationDescriptor, 0, len(existing)+1)
 	for key, prev := range existing {
 		// Replace any earlier descriptor for the same operation rather than duplicating it.
@@ -975,6 +1334,8 @@ func (m operationFinderModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleDetailResultMsg(typed)
 	case finderSyncResultMsg:
 		return m.handleSyncResultMsg(typed)
+	case finderApplyResultMsg:
+		return m.handleApplyResultMsg(typed)
 	case tea.KeyMsg:
 		return m.handleKeyMsg(typed)
 	default:
@@ -1114,13 +1475,31 @@ func (m operationFinderModel) handleListKeyMsg(msg tea.KeyMsg) (tea.Model, tea.C
 	// Dispatch list-mode confirmation, navigation, copy/sync shortcuts, and quick return to search input.
 	switch msg.String() {
 	case "enter":
-		// Confirm highlighted operation and exit cleanly when results exist; stay open on zero matches.
-		if item, ok := m.highlightedItem(); ok {
-			m.selected = &finderSelection{
-				Item:   item,
-				Detail: m.detailCache[item.detailKey()],
+		// In --app/--grant write-back mode, apply the staged batch (or highlighted item) inline and keep the finder open so the user can add multiple operations.
+		if m.writeTarget.kind != finderWriteNone {
+			batch := m.collectEnterSelections()
+			// Ignore Enter cleanly when no results are available to add.
+			if len(batch) == 0 {
+				return m, nil
 			}
+			m.statusMsg = fmt.Sprintf("Adding %d operation(s) to %s...", len(batch), sanitizeTerminalText(m.writeTarget.path))
+			return m, m.applySelectionsCmd(batch)
+		}
+		// Plain finder mode confirms the highlighted operation and exits cleanly to print/copy the snippet.
+		if item, ok := m.highlightedItem(); ok {
+			sel := finderSelection{
+				Item:   item,
+				Detail: m.resolvedItemDetail(item),
+			}
+			m.selected = &sel
+			m.selections = []finderSelection{sel}
 			return m, tea.Quit
+		}
+		return m, nil
+	case " ":
+		// Allow staging multiple operations across searches when writing into --app or --grant.
+		if m.writeTarget.kind != finderWriteNone {
+			return m.toggleStagedHighlighted()
 		}
 		return m, nil
 	case "down", "ctrl+n":
@@ -1162,8 +1541,9 @@ func (m operationFinderModel) runSearchCmd(seq int, query string) tea.Cmd {
 	client := m.client
 	targets := m.targets
 	limit := m.limit
+	grantCfg := m.writeTarget.grantConfig
 	return func() tea.Msg {
-		items, warning, err := executeFinderSearch(client, targets, query, limit)
+		items, warning, err := executeFinderSearch(client, targets, query, limit, grantCfg)
 		return finderSearchResultMsg{
 			seq:     seq,
 			query:   query,
@@ -1174,11 +1554,20 @@ func (m operationFinderModel) runSearchCmd(seq int, query string) tea.Cmd {
 	}
 }
 
-// ensureSelectedDetailCmd lazily schedules GetServiceOperation for the highlighted row when not cached or in flight.
+// resolvedItemDetail returns a preloaded bucket-MCP detail when available, otherwise any cached Registry detail.
+func (m operationFinderModel) resolvedItemDetail(item finderResultItem) *cliapi.ServiceOperationDetail {
+	// Prefer preloaded bucket-synced MCP tool schemas because Registry does not hold bucket-local MCP snapshots.
+	if item.BucketMCPDetail != nil {
+		return item.BucketMCPDetail
+	}
+	return m.detailCache[item.detailKey()]
+}
+
+// ensureSelectedDetailCmd lazily schedules GetServiceOperation for the highlighted service row when not cached or in flight.
 func (m *operationFinderModel) ensureSelectedDetailCmd() tea.Cmd {
 	item, ok := m.highlightedItem()
-	// Nothing to fetch when no result is highlighted.
-	if !ok {
+	// Nothing to fetch when no result is highlighted, or when schemas are preloaded on Fused App / bucket-MCP rows.
+	if !ok || item.AppEntry != nil || item.BucketMCPDetail != nil {
 		return nil
 	}
 	key := item.detailKey()
@@ -1197,6 +1586,164 @@ func (m *operationFinderModel) ensureSelectedDetailCmd() tea.Cmd {
 	}
 }
 
+// collectEnterSelections gathers all Space-staged items in order, or falls back to the currently highlighted row.
+func (m operationFinderModel) collectEnterSelections() []finderSelection {
+	// Prefer explicit multi-select staging when the user queued items with Space.
+	if len(m.stagedOrder) > 0 {
+		out := make([]finderSelection, 0, len(m.stagedOrder))
+		for _, key := range m.stagedOrder {
+			item, ok := m.stagedItems[key]
+			// Guard against stale keys if staging state was pruned.
+			if !ok {
+				continue
+			}
+			out = append(out, finderSelection{
+				Item:   item,
+				Detail: m.resolvedItemDetail(item),
+			})
+		}
+		return out
+	}
+	// Fall back to the highlighted operation when nothing is staged.
+	if item, ok := m.highlightedItem(); ok {
+		return []finderSelection{{
+			Item:   item,
+			Detail: m.resolvedItemDetail(item),
+		}}
+	}
+	return nil
+}
+
+// applySelectionsCmd writes selected operations into the --app/--grant target file and syncs IDE types without closing the TUI.
+func (m operationFinderModel) applySelectionsCmd(batch []finderSelection) tea.Cmd {
+	client := m.client
+	writeTarget := m.writeTarget
+	applyFn := m.applyHandler
+	// Default to the standard file writer when tests construct models directly.
+	if applyFn == nil {
+		applyFn = applyFinderSelectionsToFile
+	}
+	syncFn := m.syncHandler
+	// Snapshot already-synced descriptors so concurrent TUI state is never mutated off the main loop.
+	syncedCopy := make(map[string]cliapi.CatalogOperationDescriptor, len(m.syncedDescriptors))
+	for k, v := range m.syncedDescriptors {
+		syncedCopy[k] = v
+	}
+	return func() tea.Msg {
+		resolved := make([]finderSelection, len(batch))
+		copy(resolved, batch)
+		for i := range resolved {
+			sel := &resolved[i]
+			// Use preloaded bucket-MCP schemas directly without dialing Registry.
+			if sel.Detail == nil && sel.Item.BucketMCPDetail != nil {
+				sel.Detail = sel.Item.BucketMCPDetail
+			}
+			// Skip network fetch for Fused App entries or already-cached service operations.
+			if sel.Item.AppEntry != nil || sel.Detail != nil || client == nil {
+				continue
+			}
+			if fetched, err := client.GetServiceOperation(sel.Item.Target.ServiceID, sel.Item.Target.Version, sel.Item.Integration.Name, cliapi.ServiceOperationDetailOptions{
+				IncludeRequest:   true,
+				IncludeResponses: true,
+			}); err == nil {
+				sel.Detail = fetched
+			}
+		}
+		summary, err := applyFn(writeTarget, resolved)
+		// Surface file write errors inline so the user can fix or pick a different operation without losing context.
+		if err != nil {
+			return finderApplyResultMsg{selections: resolved, err: err}
+		}
+		var synced []cliapi.CatalogOperationDescriptor
+		typesOut := ""
+		// Best-effort surgical type sync keeps IDE autocomplete up to date after every inline addition.
+		if syncFn != nil {
+			for _, sel := range resolved {
+				if sel.Item.AppEntry == nil && sel.Detail == nil {
+					continue
+				}
+				if outPath, desc, syncErr := syncFn(sel.Item, sel.Detail, syncedCopy); syncErr == nil {
+					syncedCopy[desc.Operation] = desc
+					synced = append(synced, desc)
+					typesOut = outPath
+				}
+			}
+		}
+		return finderApplyResultMsg{
+			selections: resolved,
+			summary:    summary,
+			synced:     synced,
+			typesOut:   typesOut,
+		}
+	}
+}
+
+// handleApplyResultMsg records inline --app/--grant additions, marks rows applied, clears staging, and keeps the finder open.
+func (m operationFinderModel) handleApplyResultMsg(msg finderApplyResultMsg) (tea.Model, tea.Cmd) {
+	// Report write failures inline without terminating the finder session.
+	if msg.err != nil {
+		m.statusMsg = fmt.Sprintf("Failed to add to %s: %s", sanitizeTerminalText(m.writeTarget.path), sanitizeTerminalText(msg.err.Error()))
+		return m, nil
+	}
+	if m.appliedKeys == nil {
+		m.appliedKeys = make(map[string]bool)
+	}
+	for _, sel := range msg.selections {
+		key := sel.Item.detailKey()
+		// Cache any newly fetched detail so revisiting the row does not re-fetch it.
+		if sel.Detail != nil {
+			m.detailCache[key] = sel.Detail
+		}
+		if !m.appliedKeys[key] {
+			m.appliedKeys[key] = true
+			m.appliedCallIDs = append(m.appliedCallIDs, sel.Item.CallID)
+		}
+	}
+	for _, desc := range msg.synced {
+		m.syncedDescriptors[desc.Operation] = desc
+	}
+	// Preserve the last synced types path for the exit summary.
+	if msg.typesOut != "" {
+		m.appliedTypesOut = msg.typesOut
+	}
+	// Clear staged checkboxes after they have been written to disk.
+	m.stagedOrder = nil
+	m.stagedItems = make(map[string]finderResultItem)
+
+	status := sanitizeTerminalText(msg.summary)
+	// Fall back to a concise count banner if a custom apply handler returned an empty summary.
+	if status == "" {
+		status = fmt.Sprintf("Added %d operation(s) to %s", len(msg.selections), sanitizeTerminalText(m.writeTarget.path))
+	}
+	m.statusMsg = fmt.Sprintf("%s (%d total) — pick more, / search, or Esc when done", status, len(m.appliedCallIDs))
+	return m, nil
+}
+
+// toggleStagedHighlighted adds or removes the highlighted operation in the multi-select staging tray.
+func (m operationFinderModel) toggleStagedHighlighted() (tea.Model, tea.Cmd) {
+	item, ok := m.highlightedItem()
+	if !ok {
+		return m, nil
+	}
+	key := item.detailKey()
+	if _, exists := m.stagedItems[key]; exists {
+		delete(m.stagedItems, key)
+		filtered := m.stagedOrder[:0]
+		for _, k := range m.stagedOrder {
+			if k != key {
+				filtered = append(filtered, k)
+			}
+		}
+		m.stagedOrder = filtered
+		m.statusMsg = fmt.Sprintf("Removed %s (%d selected)", sanitizeTerminalText(item.CallID), len(m.stagedOrder))
+		return m, nil
+	}
+	m.stagedItems[key] = item
+	m.stagedOrder = append(m.stagedOrder, key)
+	m.statusMsg = fmt.Sprintf("Selected %s (%d selected — press Enter to write to %s)", sanitizeTerminalText(item.CallID), len(m.stagedOrder), m.writeTarget.path)
+	return m, m.ensureSelectedDetailCmd()
+}
+
 // copyHighlightedSnippet writes the highlighted `await fused.call(...)` snippet to clipboard while keeping the finder open.
 func (m operationFinderModel) copyHighlightedSnippet() (tea.Model, tea.Cmd) {
 	item, ok := m.highlightedItem()
@@ -1204,7 +1751,7 @@ func (m operationFinderModel) copyHighlightedSnippet() (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	snippet := renderFusedCallSnippet(item.CallID, m.detailCache[item.detailKey()])
+	snippet := renderFusedCallSnippetForItem(item, m.resolvedItemDetail(item))
 	// Surface clipboard errors inline non-fatally so headless/SSH sessions stay interactive.
 	if err := m.copyClipboard(snippet); err != nil {
 		m.statusMsg = fmt.Sprintf("Clipboard unavailable: %s", sanitizeTerminalText(err.Error()))
@@ -1221,7 +1768,7 @@ func (m operationFinderModel) triggerSyncHighlighted() (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	cached := m.detailCache[item.detailKey()]
+	cached := m.resolvedItemDetail(item)
 	client := m.client
 	handler := m.syncHandler
 	// Snapshot already-synced descriptors so the background goroutine never races with UI state.
@@ -1232,8 +1779,8 @@ func (m operationFinderModel) triggerSyncHighlighted() (tea.Model, tea.Cmd) {
 	m.statusMsg = fmt.Sprintf("Syncing %s...", sanitizeTerminalText(item.CallID))
 	return m, func() tea.Msg {
 		detail := cached
-		// Fetch full request/response schema on demand when the user pressed `s` before lazy detail finished.
-		if detail == nil {
+		// Fetch full request/response schema on demand only for service operations when pressed before lazy detail finished.
+		if item.AppEntry == nil && detail == nil {
 			fetched, err := client.GetServiceOperation(item.Target.ServiceID, item.Target.Version, item.Integration.Name, cliapi.ServiceOperationDetailOptions{
 				IncludeRequest:   true,
 				IncludeResponses: true,
@@ -1312,17 +1859,59 @@ func (m operationFinderModel) renderHeaderView() string {
 		Render(m.input.View())
 
 	header := titleStyle.Render("Fused Operation Finder")
-	// Show the count of loaded searchable workspace services alongside the title.
+	// Show the count of loaded searchable workspace services and Fused Apps alongside the title.
 	if len(m.targets) == 1 {
 		header += " " + hintStyle.Render(fmt.Sprintf("(%s@%s)", sanitizeTerminalText(m.targets[0].ServiceSlug), sanitizeTerminalText(m.targets[0].Version)))
 	} else if len(m.targets) > 1 {
-		header += " " + hintStyle.Render(fmt.Sprintf("(%d workspace services)", len(m.targets)))
+		header += " " + hintStyle.Render("("+formatFinderTargetsSummary(m.targets)+")")
+	}
+	// Show the target file, staged count, and added count when writing directly to --app or --grant.
+	if m.writeTarget.kind != finderWriteNone {
+		targetStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("10"))
+		header += " " + targetStyle.Render("→ "+sanitizeTerminalText(m.writeTarget.path))
+		if len(m.appliedCallIDs) > 0 {
+			header += " " + targetStyle.Render(fmt.Sprintf("[%d added]", len(m.appliedCallIDs)))
+		}
+		if len(m.stagedOrder) > 0 {
+			header += " " + targetStyle.Render(fmt.Sprintf("[%d staged]", len(m.stagedOrder)))
+		}
 	}
 	// Display subtle spinner text while an Enter-triggered search is in flight.
 	if m.searching {
 		header += " " + hintStyle.Render("searching...")
 	}
 	return header + "\n" + inputBox
+}
+
+// formatFinderTargetsSummary formats a concise header count across loaded workspace services and Fused Apps.
+func formatFinderTargetsSummary(targets []finderServiceTarget) string {
+	svcCount, appCount := 0, 0
+	for _, t := range targets {
+		// Partition loaded targets into Fused Apps vs workspace services.
+		if t.IsApp {
+			appCount++
+		} else {
+			svcCount++
+		}
+	}
+	// Keep single-category summaries concise when only services or only Fused Apps are loaded.
+	if appCount == 0 {
+		return fmt.Sprintf("%d workspace services", svcCount)
+	}
+	appLabel := "Fused Apps"
+	// Use singular grammar when exactly one Fused App is deployed.
+	if appCount == 1 {
+		appLabel = "Fused App"
+	}
+	if svcCount == 0 {
+		return fmt.Sprintf("%d %s", appCount, appLabel)
+	}
+	svcLabel := "workspace services"
+	// Use singular grammar when exactly one service is enabled alongside Fused Apps.
+	if svcCount == 1 {
+		svcLabel = "workspace service"
+	}
+	return fmt.Sprintf("%d %s, %d %s", svcCount, svcLabel, appCount, appLabel)
 }
 
 // renderResultsView renders the concise single-line operation list or inline idle/empty/error guidance without exiting.
@@ -1363,12 +1952,19 @@ func (m operationFinderModel) renderResultsView() string {
 	}
 
 	rowWidth := m.effectiveWidth()
+	showCheckboxes := m.writeTarget.kind != finderWriteNone
 	lines := make([]string, 0, len(m.items))
 	for i, item := range m.items {
+		key := item.detailKey()
+		_, staged := m.stagedItems[key]
+		applied := m.appliedKeys[key]
 		lines = append(lines, formatFinderResultRow(
 			item,
-			m.detailCache[item.detailKey()],
+			m.detailCache[key],
 			i == m.cursor,
+			showCheckboxes,
+			staged,
+			applied,
 			rowWidth,
 			selectedStyle,
 			methodStyle,
@@ -1383,6 +1979,9 @@ func formatFinderResultRow(
 	item finderResultItem,
 	detail *cliapi.ServiceOperationDetail,
 	selected bool,
+	showCheckboxes bool,
+	staged bool,
+	applied bool,
 	maxWidth int,
 	selectedStyle, methodStyle, dimStyle lipgloss.Style,
 ) string {
@@ -1394,6 +1993,17 @@ func formatFinderResultRow(
 	// Highlight the active row clearly with a leading pointer glyph.
 	if selected {
 		cursorGlyph = "▸ "
+	}
+	// Show applied/staged checkboxes when writing operations into --app or --grant.
+	if showCheckboxes {
+		switch {
+		case applied:
+			cursorGlyph += "[✓] "
+		case staged:
+			cursorGlyph += "[x] "
+		default:
+			cursorGlyph += "[ ] "
+		}
 	}
 	avail := maxWidth - lipgloss.Width(cursorGlyph)
 	// Guarantee at least one visible cell even on pathologically narrow terminals.
@@ -1444,7 +2054,7 @@ func (m operationFinderModel) renderDetailPaneView() string {
 		innerWidth = 36
 	}
 
-	detail := m.detailCache[item.detailKey()]
+	detail := m.resolvedItemDetail(item)
 	var lines []string
 	callID := truncateDisplayText(sanitizeTerminalText(item.CallID), innerWidth)
 	titleLine := labelStyle.Render(callID)
@@ -1467,18 +2077,18 @@ func (m operationFinderModel) renderDetailPaneView() string {
 
 	// Render loading status, detail error, or concise single-line required/optional parameter summaries.
 	switch {
-	case m.detailErr != "":
+	case m.detailErr != "" && item.AppEntry == nil:
 		lines = append(lines, errStyle.Render("Schema detail unavailable: "+truncateDisplayText(m.detailErr, innerWidth-26)))
-	case detail == nil:
+	case detail == nil && item.AppEntry == nil:
 		lines = append(lines, dimStyle.Render("Loading parameters & schema..."))
 	default:
-		reqParams, optParams := extractOperationParams(detail)
+		reqParams, optParams := extractFinderItemParams(item, detail)
 		lines = append(lines, formatParamSummaryLine("Required", reqParams, innerWidth, dimStyle))
 		lines = append(lines, formatParamSummaryLine("Optional", optParams, innerWidth, dimStyle))
 	}
 
 	// Clamp the inline preview snippet to at most 8 lines so large endpoints stay compact; Enter and c emit the full snippet.
-	snippet := clampSnippetPreview(renderFusedCallSnippet(item.CallID, detail), finderPreviewSnippetMaxLines)
+	snippet := clampSnippetPreview(renderFusedCallSnippetForItem(item, detail), finderPreviewSnippetMaxLines)
 	lines = append(lines, "")
 	lines = append(lines, codeStyle.Render(snippet))
 
@@ -1575,7 +2185,11 @@ func (m operationFinderModel) renderFooterView() string {
 	var help string
 	// Surface the active focus pane's exact Enter and navigation controls clearly.
 	if m.focus == finderFocusList {
-		help = "↑/↓ move · Enter pick & print · c copy · s sync · / search again · Esc quit"
+		if m.writeTarget.kind != finderWriteNone {
+			help = fmt.Sprintf("↑/↓ move · Enter add to %s · Space stage · / search · Esc done", sanitizeTerminalText(m.writeTarget.path))
+		} else {
+			help = "↑/↓ move · Enter pick & print · c copy · s sync · / search again · Esc quit"
+		}
 	} else {
 		help = "Enter search · ↓/Tab select result · Ctrl+C/Esc quit"
 	}
@@ -1586,8 +2200,34 @@ func (m operationFinderModel) renderFooterView() string {
 	return helpStyle.Render(help)
 }
 
-// formatFinderOperationBadge builds a concise method+path or protocol+kind label for an operation row.
+// formatFinderOperationBadge builds a concise method+path, Fused App, or protocol+kind label for an operation row.
 func formatFinderOperationBadge(item finderResultItem, detail *cliapi.ServiceOperationDetail) string {
+	// Label Fused App functions clearly with their non-default idempotency requirement when configured.
+	if item.AppEntry != nil {
+		if mode := strings.TrimSpace(item.AppEntry.Idempotency); mode != "" && mode != "off" {
+			return sanitizeTerminalText("APP · idempotency: " + mode)
+		}
+		return "APP"
+	}
+	// Surface-qualified MCP and A2A operations display crisp protocol badges ahead of internal synthetic HTTP paths.
+	surface := detectOperationSurface(item.Integration)
+	// Prefer fetched detail metadata when summary integration fields did not specify the surface.
+	if surface == "" && detail != nil {
+		surface = detectOperationSurface(detail.Integration)
+	}
+	if surface == configfile.OperationSurfaceMCP || surface == configfile.OperationSurfaceA2A {
+		kind := strings.TrimSpace(item.Integration.OperationKind)
+		// Prefer loaded detail operation kind when summary search omitted it.
+		if kind == "" && detail != nil {
+			kind = strings.TrimSpace(detail.OperationKind)
+		}
+		label := strings.ToUpper(surface)
+		// Include the MCP/A2A capability kind (tool, prompt, resource, action) when declared.
+		if kind != "" {
+			return sanitizeTerminalText(label + " · " + kind)
+		}
+		return label
+	}
 	method := strings.TrimSpace(item.Integration.Method)
 	path := strings.TrimSpace(item.Integration.Path)
 	// Prefer HTTP method + path when present.
@@ -1595,20 +2235,27 @@ func formatFinderOperationBadge(item finderResultItem, detail *cliapi.ServiceOpe
 		return sanitizeTerminalText(method + " " + path)
 	}
 	// Fall back to protocol/operation kind metadata for non-REST surfaces (GraphQL, MCP, A2A).
+	proto := strings.ToUpper(strings.TrimSpace(item.Integration.ProviderProtocol))
+	kind := strings.TrimSpace(item.Integration.OperationKind)
+	// Prefer fetched detail protocol metadata when loaded over summary search fields.
 	if detail != nil {
-		proto := strings.ToUpper(strings.TrimSpace(detail.ProviderProtocol))
-		kind := strings.TrimSpace(detail.OperationKind)
-		// Join protocol and kind cleanly when both exist.
-		if proto != "" && kind != "" {
-			return sanitizeTerminalText(proto + " " + kind)
+		if detailProto := strings.ToUpper(strings.TrimSpace(detail.ProviderProtocol)); detailProto != "" {
+			proto = detailProto
 		}
-		// Return whichever protocol descriptor is populated.
-		if proto != "" {
-			return sanitizeTerminalText(proto)
+		if detailKind := strings.TrimSpace(detail.OperationKind); detailKind != "" {
+			kind = detailKind
 		}
-		if kind != "" {
-			return sanitizeTerminalText(kind)
-		}
+	}
+	// Join protocol and kind cleanly when both exist.
+	if proto != "" && kind != "" {
+		return sanitizeTerminalText(proto + " " + kind)
+	}
+	// Return whichever protocol descriptor is populated.
+	if proto != "" {
+		return sanitizeTerminalText(proto)
+	}
+	if kind != "" {
+		return sanitizeTerminalText(kind)
 	}
 	// Preserve standalone method or path when only one is available.
 	if method != "" {
@@ -1672,18 +2319,25 @@ func mergeRequestParamsForFinder(content *cliapi.ServiceRuntimeRequestContent, b
 		return
 	}
 	// Object-shaped bodies map their top-level properties directly into flat operation input.
-	if props, ok := bodySchema["properties"].(map[string]any); ok && len(props) > 0 {
+	if isObjectJSONSchema(bodySchema) && strings.TrimSpace(content.PayloadParameter) == "" {
+		props, _ := bodySchema["properties"].(map[string]any)
+		// Empty 0-property object schemas (such as 0-arg MCP tools) add zero input fields unless open additionalProperties is set.
+		if len(props) == 0 {
+			if addl, exists := bodySchema["additionalProperties"]; exists && !isExplicitFalseBool(addl) {
+				byName["body"] = finderParamInfo{
+					Name:     "body",
+					In:       "body",
+					Type:     "object",
+					Required: content.Required,
+				}
+			}
+			return
+		}
 		reqSet := make(map[string]bool)
 		// Promote body required keys when the request body itself is required.
 		if content.Required {
-			// Populate lookup set for required body properties.
-			if rawReq, hasReq := bodySchema["required"].([]any); hasReq {
-				for _, entry := range rawReq {
-					// Record valid required property names.
-					if key, isStr := entry.(string); isStr {
-						reqSet[key] = true
-					}
-				}
+			for _, key := range extractSchemaRequiredNames(bodySchema["required"]) {
+				reqSet[key] = true
 			}
 		}
 		for propName, rawProp := range props {
@@ -1724,6 +2378,94 @@ func firstNonEmptyString(primary, fallback string) string {
 		return primary
 	}
 	return fallback
+}
+
+// extractFinderItemParams extracts required and optional parameters from either a preloaded Fused App entry or a service detail.
+func extractFinderItemParams(item finderResultItem, detail *cliapi.ServiceOperationDetail) ([]finderParamInfo, []finderParamInfo) {
+	// Extract top-level JSON Schema properties directly for Fused App functions.
+	if item.AppEntry != nil {
+		return extractAppEntryParams(item.AppEntry)
+	}
+	return extractOperationParams(detail)
+}
+
+// extractAppEntryParams extracts sorted required and optional input fields from a Fused App entry's JSON Schema.
+func extractAppEntryParams(entry *cliapi.AppEntrySummary) ([]finderParamInfo, []finderParamInfo) {
+	// Return empty parameter lists when the function takes no input schema.
+	if entry == nil || len(entry.InputSchema) == 0 {
+		return nil, nil
+	}
+	// Object input schemas project their top-level properties directly into flat fused.call(...) input arguments.
+	if isObjectJSONSchema(entry.InputSchema) {
+		props, _ := entry.InputSchema["properties"].(map[string]any)
+		// Zero-property object schemas (such as z.object({})) take no named parameters.
+		if len(props) == 0 {
+			return nil, nil
+		}
+		reqSet := make(map[string]bool)
+		for _, key := range extractSchemaRequiredNames(entry.InputSchema["required"]) {
+			reqSet[key] = true
+		}
+		var required, optional []finderParamInfo
+		for propName, rawProp := range props {
+			name := strings.TrimSpace(propName)
+			// Skip empty property names defensively.
+			if name == "" {
+				continue
+			}
+			propType := ""
+			// Extract JSON Schema primitive/container type label when declared on the property.
+			if propMap, isMap := rawProp.(map[string]any); isMap {
+				propType, _ = propMap["type"].(string)
+			}
+			info := finderParamInfo{
+				Name:     name,
+				In:       "input",
+				Type:     strings.TrimSpace(propType),
+				Required: reqSet[name],
+			}
+			// Partition fields into required vs optional lists for preview and snippet generation.
+			if info.Required {
+				required = append(required, info)
+			} else {
+				optional = append(optional, info)
+			}
+		}
+		sort.Slice(required, func(i, j int) bool { return required[i].Name < required[j].Name })
+		sort.Slice(optional, func(i, j int) bool { return optional[i].Name < optional[j].Name })
+		return required, optional
+	}
+	return nil, nil
+}
+
+// renderFusedCallSnippetForItem builds a ready-to-paste `const result = await fused.call("<target>:<op>", ...);` snippet
+// for either a Fused App function or a native workspace service operation.
+func renderFusedCallSnippetForItem(item finderResultItem, detail *cliapi.ServiceOperationDetail) string {
+	// Format Fused App function calls directly from their preloaded input JSON Schema.
+	if item.AppEntry != nil {
+		quotedCallID, err := jsStringLiteral(item.CallID)
+		// Fall back to Go quoting only if JSON string encoding fails unexpectedly.
+		if err != nil {
+			quotedCallID = fmt.Sprintf("%q", item.CallID)
+		}
+		reqParams, optParams := extractAppEntryParams(item.AppEntry)
+		// Prefill required input fields as typed placeholder properties.
+		if len(reqParams) > 0 {
+			var b strings.Builder
+			fmt.Fprintf(&b, "const result = await fused.call(%s, {\n", quotedCallID)
+			for _, param := range reqParams {
+				fmt.Fprintf(&b, "  %s: %s,\n", formatFinderTSKey(param.Name), snippetPlaceholderForType(param.Type))
+			}
+			b.WriteString("});")
+			return b.String()
+		}
+		// Omit empty `{}` argument only when InputOptional explicitly permits omitting input and zero optional properties exist.
+		if len(optParams) == 0 && item.AppEntry.InputOptional != nil && *item.AppEntry.InputOptional {
+			return fmt.Sprintf("const result = await fused.call(%s);", quotedCallID)
+		}
+		return fmt.Sprintf("const result = await fused.call(%s, {});", quotedCallID)
+	}
+	return renderFusedCallSnippet(item.CallID, detail)
 }
 
 // renderFusedCallSnippet builds a ready-to-paste `const result = await fused.call("<service>:<operation>", ...);` snippet
@@ -1805,41 +2547,78 @@ func isValidFinderTSIdentifier(name string) bool {
 	return true
 }
 
-// emitFinderSelectionResult prints the confirmed call ID + ready-to-paste snippet to stdout,
-// copies the snippet best-effort to clipboard, and optionally runs surgical type sync when --sync is set.
+// emitFinderSelectionResult handles confirmed selection(s): either writing them into --app/--grant
+// or printing + copying the snippet, plus optional surgical type sync when --sync is set.
 func emitFinderSelectionResult(cmd *cobra.Command, client operationFinderClient, opts finderOptions, finalModel operationFinderModel) error {
-	sel := finalModel.selected
-	detail := sel.Detail
-	// Fetch full operation detail synchronously if the user hit Enter before lazy loading completed.
-	if detail == nil {
+	selections := finalModel.selections
+	// Backwards-compatible fallback for tests constructing finalModel with only `selected` set.
+	if len(selections) == 0 && finalModel.selected != nil {
+		selections = []finderSelection{*finalModel.selected}
+	}
+	if len(selections) == 0 {
+		return nil
+	}
+
+	// Auto-sync input & response TypeScript types into fused/generated/index.d.ts whenever --app, --grant, or --sync is used.
+	shouldSyncTypes := opts.syncTypes || opts.writeTarget.kind != finderWriteNone
+	for i := range selections {
+		sel := &selections[i]
+		// Reuse preloaded bucket-MCP schemas directly instead of querying Registry.
+		if sel.Detail == nil && sel.Item.BucketMCPDetail != nil {
+			sel.Detail = sel.Item.BucketMCPDetail
+		}
+		if sel.Item.AppEntry != nil || sel.Detail != nil {
+			continue
+		}
 		fetched, err := client.GetServiceOperation(sel.Item.Target.ServiceID, sel.Item.Target.Version, sel.Item.Integration.Name, cliapi.ServiceOperationDetailOptions{
 			IncludeRequest:   true,
 			IncludeResponses: true,
 		})
-		// Detail fetch failures are fatal only when --sync needs schemas; otherwise emit the base snippet cleanly.
+		// Detail fetch failures are fatal only when --sync was explicitly requested; otherwise continue cleanly.
 		if err != nil && opts.syncTypes {
 			return fmt.Errorf("fetch operation %s for --sync: %w", sel.Item.CallID, err)
 		}
-		detail = fetched
+		sel.Detail = fetched
 	}
 
-	snippet := renderFusedCallSnippet(sel.Item.CallID, detail)
-	fmt.Fprintf(cmd.OutOrStdout(), "%s\n\n%s\n", sel.Item.CallID, snippet)
-
-	// Best-effort clipboard copy must never fail the command on headless/Wayland/SSH environments.
-	if err := finderClipboardWrite(snippet); err == nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Copied snippet for %s to clipboard.\n", sel.Item.CallID)
-	}
-
-	// Run surgical TypeScript sync into fused/generated/index.d.ts when --sync was requested.
-	if opts.syncTypes {
-		typesOut, _, err := finalModel.syncHandler(sel.Item, detail, finalModel.syncedDescriptors)
-		// Surface atomic type write failures directly to the caller.
+	// Direct file write-back mode (`--app` or `--grant`) updates the target TypeScript file atomically.
+	if opts.writeTarget.kind != finderWriteNone {
+		summary, err := applyFinderSelectionsToFile(opts.writeTarget, selections)
 		if err != nil {
 			return err
 		}
-		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "catalog_types")
-		fmt.Fprintf(cmd.ErrOrStderr(), "Synced %s to %s.\n", sel.Item.CallID, typesOut)
+		recordAppliedChange(cmd.Context(), cmd.CommandPath(), "config_file")
+		fmt.Fprintln(cmd.OutOrStdout(), summary)
+	} else {
+		sel := selections[0]
+		snippet := renderFusedCallSnippetForItem(sel.Item, sel.Detail)
+		fmt.Fprintf(cmd.OutOrStdout(), "%s\n\n%s\n", sel.Item.CallID, snippet)
+		// Best-effort clipboard copy must never fail the command on headless/Wayland/SSH environments.
+		if err := finderClipboardWrite(snippet); err == nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Copied snippet for %s to clipboard.\n", sel.Item.CallID)
+		}
+	}
+
+	// Sync input + response TypeScript declarations into fused/generated/index.d.ts so IDEs auto-load autocomplete.
+	if shouldSyncTypes {
+		synced := finalModel.syncedDescriptors
+		if synced == nil {
+			synced = make(map[string]cliapi.CatalogOperationDescriptor)
+		}
+		for _, sel := range selections {
+			// Skip operations whose schema detail failed to fetch during implicit best-effort sync.
+			if sel.Item.AppEntry == nil && sel.Detail == nil {
+				continue
+			}
+			typesOut, desc, err := finalModel.syncHandler(sel.Item, sel.Detail, synced)
+			// Surface atomic type write failures directly to the caller.
+			if err != nil {
+				return err
+			}
+			synced[desc.Operation] = desc
+			recordAppliedChange(cmd.Context(), cmd.CommandPath(), "catalog_types")
+			fmt.Fprintf(cmd.ErrOrStderr(), "Synced %s types -> %s\n", sel.Item.CallID, typesOut)
+		}
 	}
 	return nil
 }

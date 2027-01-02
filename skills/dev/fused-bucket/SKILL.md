@@ -42,15 +42,32 @@ bind the bucket in an Execution Grant, but does not let workspace members
 read values, change secrets, or manage connections. Use `workspace access
 bucket revoke <bucket-name>` to remove only that global use binding.
 
-A bucket is bound on an Execution Grant (`fused-cli grant create --bucket <bucket>`
-or `fused/grants/*.ts`, with optional `--service-bucket` and `--webhook-bucket`
-per-service overrides; see the `fused-grant` skill); it is not configured inside
+A bucket is bound on an Execution Grant (`fused-cli grant init --bucket <bucket>`
+and `fused/grants/*.ts`, with optional `serviceBuckets` and `webhookBuckets`
+per-service overrides keyed strictly on the base `<service>` slug, never `/mcp`
+or `/a2a`; see the `fused-grant` skill); it is not configured inside
 `fused/services/*.ts` or inside Fused Apps. Inbound webhook
 registrations are also bucket-owned (`bucket.webhooks.subscribe` authorizes a
 Grant to subscribe to a bucket's webhook events). A service's OAuth/OIDC
 application credential pair is likewise never a workspace field. Use
 `fused-cli connect <slug> --bucket <bucket> --type oauth|oidc` directly to store
 provider credentials.
+
+## Bucket-scoped MCP catalog sync & first-call OAuth
+
+When an MCP service is registered with `discovery: { skip: true }` (or exposes
+different MCP tools per environment, team, or bucket), Engine stores synced MCP
+catalogs **per bucket** using that bucket's credentials or an existing end-user
+OAuth connection:
+
+- `fused-cli find --grant <name>` and `fused-cli grant|app sync` automatically
+  resolve bucket-synced MCP tools as `<service>/mcp:<tool>` (zero cross-surface
+  `mcp_` prefixing).
+- At runtime, end-user OAuth MCP calls intersect catalog visibility with the
+  user's live OAuth permissions. Calling an OAuth service with
+  `selector: { endUserRef }` before the user connects automatically returns an
+  `ExecutionReceipt` with `status: "action_required"` and
+  `actionRequired.authorizeUrl`.
 
 Every command list below may be behind the CLI's actual flags/subcommands --
 run `fused-cli <command> --help` (e.g. `fused-cli bucket --help`, `fused-cli bucket show --help`, `fused-cli workspace connection resources --help`) to confirm before

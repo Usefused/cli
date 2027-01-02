@@ -758,9 +758,10 @@ var productPermissionActions = map[string]string{
 	"app.webhook.manage":    "manage",
 	"connection.read":       "view connections in",
 	"connection.manage":     "manage connections in",
-	"access.read":           "view access activity for",
-	"audit.read":            "view access activity for",
-	"access.manage":         "manage team access for",
+	"access.read":            "view access activity for",
+	"audit.read":             "view access activity for",
+	"execution.payload.read": "view full execution payloads for",
+	"access.manage":          "manage team access for",
 }
 
 func permissionAction(permission string) string {
@@ -1040,13 +1041,18 @@ type ConnectionProfileRevision struct {
 	Provenance       string `json:"provenance"`
 }
 
+// Integration summarizes one service operation returned by Registry and workspace operation listings.
 type Integration struct {
 	ID                   string                  `json:"id"`
+	StableKey            string                  `json:"stable_key,omitempty"`
 	Name                 string                  `json:"name"`
 	Path                 string                  `json:"path"`
 	Method               string                  `json:"method"`
 	Description          string                  `json:"description"`
 	ServiceID            string                  `json:"service_id"`
+	ResourceName         string                  `json:"resource_name,omitempty"`
+	ProviderProtocol     string                  `json:"provider_protocol,omitempty"`
+	OperationKind        string                  `json:"operation_kind,omitempty"`
 	SecurityRequirements SecurityRequirements    `json:"security_requirements"`
 	Documentation        *OperationDocumentation `json:"documentation,omitempty"`
 }
@@ -1888,17 +1894,22 @@ func (c *Client) SearchEndpoints(serviceID, version, q string) ([]Integration, e
 	return c.SearchEndpointsPage(serviceID, version, q, PageOptions{})
 }
 
+// SearchEndpointsPage searches operations for one service version with server-side pagination and protocol metadata.
 func (c *Client) SearchEndpointsPage(serviceID, version, q string, opts PageOptions) ([]Integration, error) {
 	query := `
 		query SearchEndpoints($serviceId: String!, $version: String, $q: String!, $limit: Int, $offset: Int) {
 			searchEndpoints(serviceId: $serviceId, version: $version, q: $q, limit: $limit, offset: $offset) {
 				id
+				stable_key
 				name
 				path
 				method
 				description
 				documentation
 				service_id
+				resource_name
+				provider_protocol
+				operation_kind
 				` + securityRequirementsGraphQLFields + `
 			}
 		}
@@ -1910,17 +1921,22 @@ func (c *Client) SearchEndpointsPage(serviceID, version, q string, opts PageOpti
 	return resp.SearchEndpoints, err
 }
 
+// ServiceOperations lists all operations for one service version including protocol and operation kind metadata.
 func (c *Client) ServiceOperations(serviceID, version string) ([]Integration, error) {
 	query := `
 		query ServiceOperations($serviceId: String!, $version: String) {
 			serviceOperations(serviceId: $serviceId, version: $version) {
 				id
+				stable_key
 				name
 				path
 				method
 				description
 				documentation
 				service_id
+				resource_name
+				provider_protocol
+				operation_kind
 				` + securityRequirementsGraphQLFields + `
 			}
 		}
@@ -2370,16 +2386,27 @@ func (c *Client) UpdateWorkspacePlanAction(planID string, actions []map[string]a
 // /integrations/* path straight through to the Registry unchanged
 // (RESTProxyMountPaths), so the CLI needs no separate Registry URL concept.
 
+// SpecImportDiscoveryAuth references an encrypted Engine bucket secret used for authenticated remote URL discovery during spec import.
+type SpecImportDiscoveryAuth struct {
+	Bucket string `json:"bucket,omitempty"`
+	Secret string `json:"secret"`
+	Header string `json:"header,omitempty"`
+}
+
 type SpecImportPlanRequest struct {
-	RepairMode         string  `json:"repair_mode,omitempty"`
-	Name               string  `json:"name"`
-	Slug               string  `json:"slug"`
-	Version            string  `json:"version,omitempty"`
-	DestinationVersion string  `json:"destination_version,omitempty"`
-	SourceFormat       string  `json:"source_format,omitempty"`
-	SourceURL          string  `json:"source_url,omitempty"`
-	SourceContent      string  `json:"source_content,omitempty"`
-	OverlayContent     *string `json:"overlay_content,omitempty"`
+	RepairMode         string                   `json:"repair_mode,omitempty"`
+	Name               string                   `json:"name"`
+	Slug               string                   `json:"slug"`
+	Version            string                   `json:"version,omitempty"`
+	DestinationVersion string                   `json:"destination_version,omitempty"`
+	SourceFormat       string                   `json:"source_format,omitempty"`
+	SourceURL          string                   `json:"source_url,omitempty"`
+	SourceContent      string                   `json:"source_content,omitempty"`
+	OverlayContent     *string                  `json:"overlay_content,omitempty"`
+	SkipDiscovery      bool                     `json:"skip_discovery,omitempty"`
+	DiscoveryAuth      *SpecImportDiscoveryAuth `json:"discovery_auth,omitempty"`
+	ClearMCP           bool                     `json:"clear_mcp,omitempty"`
+	ClearAgent         bool                     `json:"clear_agent,omitempty"`
 	// IsPublic is omitted from the request entirely when --public was not
 	// passed, so the Registry can default it differently depending on
 	// whether this targets a new service or a new version of an existing
@@ -2398,6 +2425,9 @@ type SpecImportDiff struct {
 	ChangedNames    []string `json:"changed_names"`
 	RemovedNames    []string `json:"removed_names"`
 }
+
+// SpecImportDiffSummary aliases SpecImportDiff so callers referencing either diff summary type name remain interchangeable.
+type SpecImportDiffSummary = SpecImportDiff
 
 type SpecImportSDKUsage struct {
 	ID                  string `json:"id"`

@@ -56,11 +56,16 @@ func TestGrantInitCreatesStarterTSGrant(t *testing.T) {
 		parsed.Grant.CanDelegate != nil {
 		t.Fatalf("unexpected default GrantConfig: %#v", parsed.Grant)
 	}
-	// Generated template must import { grant } and provide commented trust import + trust.github/trust.k8s examples.
+	// Generated template must document allowDeveloperMint and provide commented starter fields + OIDC trust examples.
 	for _, want := range []string{
 		`import { grant } from "@fused/runtime";`,
 		`// import { grant, trust } from "@fused/runtime";`,
+		`// ownerTeam: "team-platform",`,
 		`// TODO: replace with real service:operation or app:function names.`,
+		`// Set to false on production-only Grants so only OIDC workloads matching ` + "`trust`" + ` below can mint tokens.`,
+		`// allowStaticTokens: true,`,
+		`// canDelegate: true,`,
+		`// rateLimitRpm: 120,`,
 		`//   trust.github({`,
 		`//   trust.k8s({`,
 	} {
@@ -105,7 +110,24 @@ func TestGrantInitCreatesStarterTSGrant(t *testing.T) {
 	}
 }
 
-// TestGrantInitCommentedTrustExampleUncommentsCleanly proves uncommenting the trust snippet yields a valid Grant config.
+// isGrantScaffoldProseComment reports whether an indented `  // ` line is an explanatory note rather than commented-out code.
+func isGrantScaffoldProseComment(line string) bool {
+	for _, prefix := range []string{
+		"  // Uncomment",
+		"  // Lets ",
+		"  // Set ",
+		"  // Allows ",
+		"  // TODO:",
+	} {
+		// Keep human guidance comments commented when testing uncommented starter properties.
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestGrantInitCommentedTrustExampleUncommentsCleanly proves uncommenting all starter options and trust bindings yields a valid Grant config.
 func TestGrantInitCommentedTrustExampleUncommentsCleanly(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ci-worker.ts")
 	executeGrantInitForTest(t, path, "ci-worker", "--allow", "acme-billing:getInvoice")
@@ -126,8 +148,8 @@ func TestGrantInitCommentedTrustExampleUncommentsCleanly(t *testing.T) {
 			uncommented = append(uncommented, `import { grant, trust } from "@fused/runtime";`)
 			continue
 		}
-		// Strip the leading `  // ` prefix on commented trust block lines while keeping prose comments commented.
-		if strings.HasPrefix(line, "  // ") && !strings.HasPrefix(line, "  // Uncomment") {
+		// Strip the leading `  // ` prefix on commented config/trust lines while keeping prose comments commented.
+		if strings.HasPrefix(line, "  // ") && !isGrantScaffoldProseComment(line) {
 			uncommented = append(uncommented, "  "+strings.TrimPrefix(line, "  // "))
 			continue
 		}
@@ -135,14 +157,19 @@ func TestGrantInitCommentedTrustExampleUncommentsCleanly(t *testing.T) {
 	}
 	candidate := []byte(strings.Join(uncommented, "\n"))
 	parsed, err := configfile.ParseGrantSource(candidate, path)
-	// Uncommenting the starter trust block must parse into both GitHub and Kubernetes OIDC bindings.
+	// Uncommenting all starter options and the trust block must parse cleanly with zero duplicate or unknown keys.
 	if err != nil {
-		t.Fatalf("uncommented trust example failed to parse: %v\n%s", err, candidate)
+		t.Fatalf("uncommented starter grant failed to parse: %v\n%s", err, candidate)
 	}
-	if len(parsed.Grant.OIDCBindings) != 2 ||
+	if parsed.Grant.OwnerTeam != "team-platform" ||
+		parsed.Grant.AllowStaticTokens == nil || !*parsed.Grant.AllowStaticTokens ||
+		parsed.Grant.CanDelegate == nil || !*parsed.Grant.CanDelegate ||
+		parsed.Grant.RateLimitRPM == nil || *parsed.Grant.RateLimitRPM != 120 ||
+		parsed.Grant.ConcurrencyLimit == nil || *parsed.Grant.ConcurrencyLimit != 10 ||
+		len(parsed.Grant.OIDCBindings) != 2 ||
 		parsed.Grant.OIDCBindings[0].Name != "ci-deploy" ||
 		parsed.Grant.OIDCBindings[1].Name != "workload-pod" {
-		t.Fatalf("unexpected uncommented OIDC bindings: %#v", parsed.Grant.OIDCBindings)
+		t.Fatalf("unexpected uncommented GrantConfig: %#v", parsed.Grant)
 	}
 }
 

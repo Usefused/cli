@@ -1,5 +1,10 @@
 package api
 
+import (
+	"encoding/json"
+	"strings"
+)
+
 type ResolvedResourceReference struct {
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
@@ -33,19 +38,57 @@ type AppSelection struct {
 	Injections       []InjectionConfig       `json:"injections"`
 }
 
-// MCPTransportURLs keeps the upgrade-safe family routes distinct from exact
-// immutable-version routes and transitional SSE compatibility.
-type MCPTransportURLs struct {
-	StreamableHTTP          string `json:"streamable_http"`
-	SSE                     string `json:"sse"`
-	VersionedStreamableHTTP string `json:"versioned_streamable_http"`
-	VersionedSSE            string `json:"versioned_sse"`
+// AppEntrySummary describes one public callable function (`<app>:<name>`) exported by a Fused App version.
+type AppEntrySummary struct {
+	Name          string         `json:"name"`
+	Description   string         `json:"description,omitempty"`
+	Idempotency   string         `json:"idempotency,omitempty"`
+	InputOptional *bool          `json:"input_optional,omitempty"`
+	InputSchema   map[string]any `json:"input_schema,omitempty"`
+	OutputSchema  map[string]any `json:"output_schema,omitempty"`
 }
 
-type AppRequiredAuth struct {
-	AuthType          string `json:"auth_type"`
-	AuthName          string `json:"auth_name"`
-	BasicPasswordMode string `json:"basic_password_mode"`
+// UnmarshalJSON decodes AppEntrySummary from Engine GraphQL (`input_schema_json` / `output_schema_json`) or structured JSON objects.
+func (e *AppEntrySummary) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Name             string         `json:"name"`
+		Description      string         `json:"description"`
+		Idempotency      string         `json:"idempotency"`
+		InputOptional    *bool          `json:"input_optional"`
+		InputSchemaJSON  string         `json:"input_schema_json"`
+		OutputSchemaJSON string         `json:"output_schema_json"`
+		InputSchema      map[string]any `json:"input_schema"`
+		OutputSchema     map[string]any `json:"output_schema"`
+	}
+	// Reject malformed wire JSON fail-closed.
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	e.Name = wire.Name
+	e.Description = wire.Description
+	e.Idempotency = wire.Idempotency
+	e.InputOptional = wire.InputOptional
+	e.InputSchema = wire.InputSchema
+	e.OutputSchema = wire.OutputSchema
+	// Hydrate InputSchema from Engine GraphQL's serialized input_schema_json when direct input_schema is absent.
+	if len(e.InputSchema) == 0 && strings.TrimSpace(wire.InputSchemaJSON) != "" {
+		var parsed map[string]any
+		// Fail closed if Engine ever emits invalid JSON Schema bytes.
+		if err := json.Unmarshal([]byte(wire.InputSchemaJSON), &parsed); err != nil {
+			return err
+		}
+		e.InputSchema = parsed
+	}
+	// Hydrate OutputSchema from Engine GraphQL's serialized output_schema_json when direct output_schema is absent.
+	if len(e.OutputSchema) == 0 && strings.TrimSpace(wire.OutputSchemaJSON) != "" {
+		var parsed map[string]any
+		// Fail closed if Engine ever emits invalid JSON Schema bytes.
+		if err := json.Unmarshal([]byte(wire.OutputSchemaJSON), &parsed); err != nil {
+			return err
+		}
+		e.OutputSchema = parsed
+	}
+	return nil
 }
 
 type AppSummary struct {
@@ -57,17 +100,10 @@ type AppSummary struct {
 	Kind                  string            `json:"kind"`
 	Status                string            `json:"status"`
 	CreatedAt             string            `json:"created_at"`
-	TargetLanguage        string            `json:"target_language"`
-	GeneratorVersion      string            `json:"generator_version"`
-	GenerationStatus      string            `json:"generation_status,omitempty"`
-	GenerationJobID       string            `json:"generation_job_id,omitempty"`
-	Readme                string            `json:"readme"`
+	TargetLanguage        string            `json:"target_language,omitempty"`
 	Selections            []AppSelection    `json:"selections"`
-	PlannedDeactivationAt string            `json:"planned_deactivation_at"`
-	DefaultTransport      string            `json:"default_transport,omitempty"`
-	TransportURLs         *MCPTransportURLs `json:"transport_urls,omitempty"`
-	Stable                bool              `json:"stable"`
-	StableVersionID       string            `json:"stable_version_id,omitempty"`
+	Entries               []AppEntrySummary `json:"entries,omitempty"`
+	PlannedDeactivationAt string            `json:"planned_deactivation_at,omitempty"`
 }
 
 type AppSummaryPage struct {
@@ -85,11 +121,15 @@ type AppServiceSummary struct {
 	WebhookCount  int    `json:"webhook_count"`
 }
 
+type AppRequiredAuth struct {
+	AuthType          string `json:"auth_type"`
+	AuthName          string `json:"auth_name"`
+	BasicPasswordMode string `json:"basic_password_mode"`
+}
+
 const appSummaryFields = `
 	app_family_id app_id name description version kind status created_at
-	target_language generator_version readme planned_deactivation_at
-	default_transport stable stable_version_id
-	transport_urls { streamable_http sse versioned_streamable_http versioned_sse }
+	target_language planned_deactivation_at
 	selections {
 		service_id service_version_id schema_version
 		endpoint_ids operation_names webhook_ids webhook_names
@@ -97,6 +137,11 @@ const appSummaryFields = `
 		select_all webhook_select_all auth_type auth_name auth_ref connect_scopes
 		required_auth { auth_type auth_name basic_password_mode }
 		injections { location name value mode }
+	}`
+
+const appDetailFields = appSummaryFields + `
+	entries {
+		name description idempotency input_optional input_schema_json output_schema_json
 	}`
 
 func (c *Client) ListApps(kind string, opts PageOptions) (*AppSummaryPage, error) {
@@ -115,9 +160,10 @@ func (c *Client) ListApps(kind string, opts PageOptions) (*AppSummaryPage, error
 	return &response.Page, err
 }
 
+// GetApp reads one immutable Fused App version including its public exported `entries` functions.
 func (c *Client) GetApp(appID string) (*AppSummary, error) {
 	query := `query App($appId: String!) {
-		app(app_id: $appId) { ` + appSummaryFields + ` }
+		app(app_id: $appId) { ` + appDetailFields + ` }
 	}`
 	var response struct {
 		App AppSummary `json:"app"`

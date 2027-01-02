@@ -454,3 +454,79 @@ func TestRenderTypeScriptValidationAndEmptyCatalog(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderTypeScriptSurfaceQualifiedOperations verifies colliding primary, `/mcp`, `/a2a`, and scoped `@provider/slug/mcp`
+// operations render valid, distinct TypeScript declarations and survive MergeRenderedTypeScript round-trips.
+func TestRenderTypeScriptSurfaceQualifiedOperations(t *testing.T) {
+	catalog := &api.CatalogResponse{
+		Operations: []api.CatalogOperationDescriptor{
+			{
+				Operation:   "github-mcp:get_me",
+				Kind:        "service",
+				Target:      "github-mcp",
+				InputSchema: map[string]any{"type": "object", "additionalProperties": false},
+			},
+			{
+				Operation: "github-mcp/mcp:get_me",
+				Kind:      "service",
+				Target:    "github-mcp",
+				InputSchema: map[string]any{
+					"type":       "object",
+					"required":   []any{"include_orgs"},
+					"properties": map[string]any{"include_orgs": map[string]any{"type": "boolean"}},
+				},
+			},
+			{
+				Operation: "@acme/billing/mcp:search_invoices",
+				Kind:      "service",
+				Target:    "@acme/billing",
+				InputSchema: map[string]any{
+					"type":       "object",
+					"required":   []any{"query"},
+					"properties": map[string]any{"query": map[string]any{"type": "string"}},
+				},
+			},
+			{
+				Operation: "dispute-agent/a2a:sendMessage",
+				Kind:      "service",
+				Target:    "dispute-agent",
+				InputSchema: map[string]any{
+					"type":       "object",
+					"required":   []any{"message"},
+					"properties": map[string]any{"message": map[string]any{"type": "object"}},
+				},
+			},
+		},
+	}
+
+	rendered, err := RenderTypeScript(catalog)
+	// Surface-qualified MCP and A2A entries must render and pass validation cleanly.
+	if err != nil {
+		t.Fatalf("RenderTypeScript surface-qualified: %v", err)
+	}
+	if err := ValidateTypeScript(rendered); err != nil {
+		t.Fatalf("ValidateTypeScript surface-qualified: %v", err)
+	}
+	text := string(rendered)
+	for _, want := range []string{
+		`readonly "@acme/billing/mcp:search_invoices":`,
+		`readonly "dispute-agent/a2a:sendMessage":`,
+		`readonly "github-mcp/mcp:get_me":`,
+		`readonly "github-mcp:get_me":`,
+	} {
+		// Every surface-qualified operation must appear verbatim as a quoted FusedCatalog key.
+		if !strings.Contains(text, want) {
+			t.Fatalf("rendered TypeScript missing %q:\n%s", want, text)
+		}
+	}
+
+	// Incremental MergeRenderedTypeScript must preserve existing surface-qualified entries alongside new ones.
+	merged, err := MergeRenderedTypeScript(rendered, &api.CatalogResponse{
+		Operations: []api.CatalogOperationDescriptor{
+			{Operation: "dispute-agent/a2a:getTask", Kind: "service", Target: "dispute-agent"},
+		},
+	})
+	if err != nil || !strings.Contains(string(merged), `"github-mcp/mcp:get_me"`) || !strings.Contains(string(merged), `"dispute-agent/a2a:getTask"`) {
+		t.Fatalf("MergeRenderedTypeScript failed to preserve surface-qualified keys: err=%v\n%s", err, string(merged))
+	}
+}

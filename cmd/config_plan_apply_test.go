@@ -140,7 +140,7 @@ export default app("github-agent", { version: "1.0.0" }, () => ({}));
 		"App ID: family-1",
 		"Version ID: runtime-1",
 		"Execution URL: " + server.URL + "/v1/execute",
-		"fused-cli grant create",
+		"fused-cli grant init",
 	} {
 		// Human apply output must advertise immutable IDs, /v1/execute, and grant creation guidance.
 		if !strings.Contains(applyOutput, expected) {

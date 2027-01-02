@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -551,6 +552,104 @@ func writeCreatedExecutionTokenHuman(out io.Writer, grantRef string, tok *api.Ex
 	}
 	_, err := fmt.Fprintf(out, "Reuse command: %s\n", formatIssuedStaticMintCommand(grantRef, *tok))
 	return err
+}
+
+// shellQuotePOSIX wraps value in POSIX single quotes, escaping embedded single quotes safely so shell injection is impossible.
+func shellQuotePOSIX(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+// formatDurationSeconds formats a positive whole-second count as a concise Go/Fused duration string (for example 1h, 10m, 90s).
+func formatDurationSeconds(seconds int) string {
+	// Prefer exact hour multiples when cleanly divisible.
+	if seconds > 0 && seconds%3600 == 0 {
+		return fmt.Sprintf("%dh", seconds/3600)
+	}
+	// Prefer exact minute multiples when cleanly divisible.
+	if seconds > 0 && seconds%60 == 0 {
+		return fmt.Sprintf("%dm", seconds/60)
+	}
+	return fmt.Sprintf("%ds", seconds)
+}
+
+// formatGrantStaticMintCommand renders the exact shell-safely quoted `fused-cli grant mint --static` command for a listed static token.
+func formatGrantStaticMintCommand(grantRef string, tok api.ExecutionTokenSummary) string {
+	effectiveGrantRef := resolveTokenGrantRef(grantRef, tok)
+	parts := []string{
+		"fused-cli grant mint",
+		shellQuotePOSIX(effectiveGrantRef),
+		"--static",
+	}
+	// Preserve the token's audit label when present.
+	if name := strings.TrimSpace(tok.Name); name != "" {
+		parts = append(parts, "--name", shellQuotePOSIX(name))
+	}
+	// Emit deterministic per-operation --allow flags in sorted order.
+	for _, op := range sortedNonEmptyStrings(tok.Allow) {
+		parts = append(parts, "--allow", shellQuotePOSIX(op))
+	}
+	// Emit deterministic per-event --event flags in sorted order.
+	for _, ev := range sortedNonEmptyStrings(tok.Events) {
+		parts = append(parts, "--event", shellQuotePOSIX(ev))
+	}
+	// Emit deterministic comma-joined --transport selector when transports are recorded.
+	if transports := sortedNonEmptyStrings(tok.Transports); len(transports) > 0 {
+		parts = append(parts, "--transport", shellQuotePOSIX(strings.Join(transports, ",")))
+	}
+	// Derive original relative TTL when both created_at and expires_at are available and ordered.
+	if tok.ExpiresAt != nil && !tok.CreatedAt.IsZero() && tok.ExpiresAt.After(tok.CreatedAt) {
+		ttlSecs := int(tok.ExpiresAt.Sub(tok.CreatedAt).Round(time.Second) / time.Second)
+		// Emit positive whole-second lifetimes only so rounded sub-second windows never yield 0s.
+		if ttlSecs > 0 {
+			parts = append(parts, "--expires-in", shellQuotePOSIX(formatDurationSeconds(ttlSecs)))
+		}
+	}
+	// Emit positive rate limit ceiling when saved on the token.
+	if tok.RateLimitRPM != nil && *tok.RateLimitRPM > 0 {
+		parts = append(parts, "--rate-limit-rpm", strconv.Itoa(*tok.RateLimitRPM))
+	}
+	// Emit positive concurrency ceiling when saved on the token.
+	if tok.ConcurrencyLimit != nil && *tok.ConcurrencyLimit > 0 {
+		parts = append(parts, "--concurrency-limit", strconv.Itoa(*tok.ConcurrencyLimit))
+	}
+	// Include --can-delegate only when delegation was explicitly enabled.
+	if tok.CanDelegate {
+		parts = append(parts, "--can-delegate")
+	}
+	return strings.Join(parts, " ")
+}
+
+// formatIssuedStaticMintCommand renders the exact reproducible `fused-cli grant mint --static` command for a freshly issued static token.
+func formatIssuedStaticMintCommand(grantRef string, tok api.ExecutionTokenResponse) string {
+	return formatGrantStaticMintCommand(grantRef, tok)
+}
+
+// resolveTokenGrantRef picks the best available Grant name or UUID reference for formatting a reusable mint command.
+func resolveTokenGrantRef(explicitRef string, tok api.ExecutionTokenResponse) string {
+	// Prefer the caller-supplied Grant name or UUID whenever provided.
+	if trimmed := strings.TrimSpace(explicitRef); trimmed != "" {
+		return trimmed
+	}
+	// Fall back to the token's recorded Grant UUID when available.
+	if tok.GrantID != nil && *tok.GrantID != uuid.Nil {
+		return tok.GrantID.String()
+	}
+	return "<grant-name-or-id>"
+}
+
+// sortedNonEmptyStrings returns a deterministic sorted copy of non-empty trimmed strings.
+func sortedNonEmptyStrings(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		trimmed := strings.TrimSpace(raw)
+		// Skip empty entries defensively so formatted flags never carry blank arguments.
+		if trimmed == "" {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // writeExecutionTokenTable renders a compact metadata-only tabwriter table and per-token reusable mint commands for `grant tokens`.

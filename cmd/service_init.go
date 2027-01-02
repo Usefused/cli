@@ -239,6 +239,10 @@ func scaffoldServiceModule(cmd *cobra.Command, rawName string, opts *serviceInit
 		if err != nil {
 			return err
 		}
+		// GraphQL SDL and introspection responses carry no in-spec version field, so default to "1.0.0" unless --version was set.
+		if version == "" && serviceInitHasSurfaceKind(surfaces, "graphql") {
+			version = "1.0.0"
+		}
 	}
 	servicesDir := filepath.Join(root, "fused", "services")
 	modulePath := filepath.Join(servicesDir, fileName+".ts")
@@ -479,6 +483,17 @@ func serviceInitLocation(projectRoot, cwd, raw string) (string, string, error) {
 	return filepath.ToSlash(rel), warning, nil
 }
 
+// serviceInitHasSurfaceKind reports whether any resolved surface matches targetKind.
+func serviceInitHasSurfaceKind(surfaces []serviceInitSurface, targetKind string) bool {
+	for _, surface := range surfaces {
+		// Match canonical surface kind identifiers so protocol-specific defaults stay exact.
+		if surface.kind == targetKind {
+			return true
+		}
+	}
+	return false
+}
+
 // renderServiceModule emits a single-declaration TypeScript service module (`export default service("<name>", { ... })`).
 func renderServiceModule(name, version, ownerTeam, auth string, surfaces []serviceInitSurface) string {
 	schemePrefix := strings.ReplaceAll(safeConfigFileName(name), "-", "_")
@@ -503,7 +518,7 @@ func renderServiceModule(name, version, ownerTeam, auth string, surfaces []servi
 		}
 	}
 	fmt.Fprintf(&b, "export default service(%s, {\n", strconv.Quote(name))
-	// Emit explicit version pin only when the caller passed --version.
+	// Emit version pin when --version was passed or defaulted for versionless contracts such as GraphQL SDL.
 	if version != "" {
 		fmt.Fprintf(&b, "  version: %s,\n", strconv.Quote(version))
 	}

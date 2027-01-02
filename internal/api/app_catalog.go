@@ -2,23 +2,17 @@ package api
 
 // ApplicationSummary contains family-level discovery plus deterministic latest-version presentation metadata.
 type ApplicationSummary struct {
-	AppFamilyID      string           `json:"app_family_id"`
-	Kind             string           `json:"kind"`
-	DeliveryMode     string           `json:"delivery_mode"`
-	Name             string           `json:"name"`
-	VersionCount     int              `json:"version_count"`
-	LatestVersion    string           `json:"latest_version,omitempty"`
-	LatestVersionID  string           `json:"latest_version_id,omitempty"`
-	StableVersion    string           `json:"stable_version,omitempty"`
-	StableVersionID  string           `json:"stable_version_id,omitempty"`
-	DefaultTransport string           `json:"default_transport,omitempty"`
-	TransportURLs    *ApplicationURLs `json:"transport_urls,omitempty"`
-}
-
-// ApplicationURLs exposes only upgrade-safe routes on application listings.
-type ApplicationURLs struct {
-	StreamableHTTP string `json:"streamable_http"`
-	SSE            string `json:"sse"`
+	AppFamilyID     string `json:"app_family_id"`
+	Kind            string `json:"kind"`
+	Name            string `json:"name"`
+	TargetLanguage  string `json:"target_language,omitempty"`
+	VersionCount    int    `json:"version_count"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	LatestVersionID string `json:"latest_version_id,omitempty"`
+	LatestStatus    string `json:"latest_status,omitempty"`
+	LatestCreatedAt string `json:"latest_created_at,omitempty"`
+	UpdatedAt       string `json:"updated_at,omitempty"`
+	ArchivedAt      string `json:"archived_at,omitempty"`
 }
 
 type ApplicationPage struct {
@@ -30,9 +24,7 @@ type ApplicationPage struct {
 func (c *Client) ListApplications(kind string, opts PageOptions) (*ApplicationPage, error) {
 	query := `query ApplicationFamilies($kind: String!, $limit: Int!, $offset: Int!) {
   appFamilies(kind: $kind, limit: $limit, offset: $offset) {
-   total items { app_family_id name kind delivery_mode version_count latest_version latest_version_id stable_version stable_version_id default_transport
-    transport_urls { streamable_http sse }
-   }
+   total items { app_family_id name kind target_language version_count latest_version latest_version_id latest_status latest_created_at updated_at archived_at }
   }
  }`
 	var response struct {

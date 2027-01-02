@@ -189,9 +189,9 @@ func TestGrantProviderCLIWorkflowAndPresets(t *testing.T) {
 	if !strings.Contains(listTable, "NETWORK_POLICY") || !strings.Contains(listTable, "k8s-prod") {
 		t.Fatalf("grant provider list table = %q", listTable)
 	}
-	getHuman := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "provider", "get", "k8s-prod"})
-	if !strings.Contains(getHuman, "issuer:") || !strings.Contains(getHuman, "RS256,EdDSA") {
-		t.Fatalf("grant provider get human = %q", getHuman)
+	showHuman := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "provider", "show", "k8s-prod"})
+	if !strings.Contains(showHuman, "issuer:") || !strings.Contains(showHuman, "RS256,EdDSA") {
+		t.Fatalf("grant provider show human = %q", showHuman)
 	}
 	testJSON := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "provider", "test", "k8s-prod", "--json"})
 	if !strings.Contains(testJSON, `"ok":true`) || !strings.Contains(testJSON, `"key_count":2`) {
@@ -246,7 +246,7 @@ func TestGrantProviderCLILocalValidationFailsClosed(t *testing.T) {
 		{name: "pinned ca missing bundle", args: []string{"grant", "provider", "add", "k8s", "--issuer", "https://k8s.local", "--network-policy", "pinned_ca_private"}, want: "--ca-bundle-file is required"},
 		{name: "static jwks missing file", args: []string{"grant", "provider", "add", "air", "--issuer", "https://k8s.local", "--network-policy", "static_jwks"}, want: "--static-jwks-file is required"},
 		{name: "static jwks non-object", args: []string{"grant", "provider", "add", "air", "--issuer", "https://k8s.local", "--network-policy", "static_jwks", "--static-jwks-file", badJWKSPath}, want: "valid JSON object"},
-		{name: "get path traversal", args: []string{"grant", "provider", "get", "../grants"}, want: "valid name or non-nil UUID"},
+		{name: "show path traversal", args: []string{"grant", "provider", "show", "../grants"}, want: "valid name or non-nil UUID"},
 		{name: "delete nil uuid", args: []string{"grant", "provider", "delete", uuid.Nil.String()}, want: "cannot be the nil UUID"},
 		{name: "test blank ref", args: []string{"grant", "provider", "test", "  "}, want: "provider-name-or-id is required"},
 	}
@@ -262,8 +262,8 @@ func TestGrantProviderCLILocalValidationFailsClosed(t *testing.T) {
 	}
 }
 
-// TestGrantCLIWorkflowAndUnifiedApprovals exercises grant lifecycle, bind-oidc 201 & 202,
-// per-service AND unified (--app/--team/omitted) approvals, and verifies flag resets and OTEL secrecy.
+// TestGrantCLIWorkflowAndUnifiedApprovals exercises grant list/show, show --approvals,
+// per-service AND unified (--app/--team/omitted) approvals, revoke --approval, revoke, delete, and OTEL secrecy.
 func TestGrantCLIWorkflowAndUnifiedApprovals(t *testing.T) {
 	grantID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
 	principalID := uuid.MustParse("22222222-2222-4222-8222-222222222222")
@@ -273,12 +273,8 @@ func TestGrantCLIWorkflowAndUnifiedApprovals(t *testing.T) {
 	appFamilyID := uuid.MustParse("88888888-8888-4888-8888-888888888888")
 	teamID := uuid.MustParse("66666666-6666-4666-8666-666666666666")
 	changeReqID := uuid.MustParse("77777777-7777-4777-8777-777777777777")
-	const secretClaimVal = "org-secret-998877=abc"
 	const secretReason = "ticket-INC-9001-confidential"
 
-	bindMode := "created"
-	var lastCreate map[string]any
-	var lastBind map[string]any
 	var lastApprovePath string
 	var lastApprove map[string]any
 	var lastRevokeApproval map[string]any
@@ -311,27 +307,6 @@ func TestGrantCLIWorkflowAndUnifiedApprovals(t *testing.T) {
 			default:
 				t.Fatalf("unexpected grant graphql query: %s", gqlReq.Query)
 			}
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/grants":
-			lastCreate = nil
-			if err := json.NewDecoder(r.Body).Decode(&lastCreate); err != nil {
-				t.Fatalf("decode create grant: %v", err)
-			}
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"grant":` + grantFixture("1", "pending_approval") + `}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/grants/checkout-backend/oidc-bindings":
-			lastBind = nil
-			if err := json.NewDecoder(r.Body).Decode(&lastBind); err != nil {
-				t.Fatalf("decode bind-oidc: %v", err)
-			}
-			if bindMode == "pending" {
-				w.WriteHeader(http.StatusAccepted)
-				_, _ = w.Write([]byte(`{"status":"pending_approval","staged":true,"change_request":{"id":"` + changeReqID.String() + `","grant_id":"` + grantID.String() + `","base_grant_rev":1,"status":"pending","approvals":[]},"grant":` + grantFixture("1", "approved") + `}`))
-				return
-			}
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"binding":{"id":"` + bindingID.String() + `","grant_id":"` + grantID.String() + `","oidc_provider_id":"` + providerID.String() + `","provider_name":"k8s-oidc","name":"k8s-prod","claim_rules":[{"claim":"kubernetes.io/serviceaccount/namespace","op":"eq","value":"payments"}],"actor_end_user_ref_claim":"sub","enabled":true,"created_at":"2026-12-29T00:00:00Z","updated_at":"2026-12-29T00:00:00Z"},"grant":` + grantFixture("2", "approved") + `}`))
-		case r.Method == http.MethodDelete && r.URL.Path == "/v1/grants/checkout-backend/oidc-bindings/"+bindingID.String():
-			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && (r.URL.Path == "/v1/grants/checkout-backend/approvals/acme-billing/approve" || r.URL.Path == "/v1/grants/checkout-backend/approvals/approve"):
 			lastApprovePath = r.URL.Path
 			lastApprove = nil
@@ -344,7 +319,7 @@ func TestGrantCLIWorkflowAndUnifiedApprovals(t *testing.T) {
 		case r.Method == http.MethodPost && (r.URL.Path == "/v1/grants/checkout-backend/approvals/acme-billing/revoke" || r.URL.Path == "/v1/grants/checkout-backend/approvals/revoke"):
 			lastRevokeApproval = nil
 			if err := json.NewDecoder(r.Body).Decode(&lastRevokeApproval); err != nil {
-				t.Fatalf("decode revoke-approval: %v", err)
+				t.Fatalf("decode revoke --approval: %v", err)
 			}
 			_, _ = w.Write([]byte(`{"grant":` + grantFixture("3", "revoked") + `}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/grants/checkout-backend/revoke":
@@ -360,61 +335,18 @@ func TestGrantCLIWorkflowAndUnifiedApprovals(t *testing.T) {
 	exporter := installTestSpanExporter(t)
 	workDir := t.TempDir()
 
-	// 1. `grant create` with full flags including --allow-static-tokens.
-	createJSON := runCommandInDirOutput(t, workDir, server.URL, []string{
-		"grant", "create", "checkout-backend",
-		"--allow", "acme-billing:getInvoice",
-		"--bucket", "prod-billing",
-		"--service-bucket", "acme-billing=prod-billing",
-		"--event", "github:push",
-		"--transport", "runtime,mcp",
-		"--actor-mode", "required",
-		"--max-ttl", "15m",
-		"--default-ttl", "10m",
-		"--rate-limit-rpm", "120",
-		"--concurrency-limit", "8",
-		"--owner-team", "team-billing",
-		"--allow-static-tokens",
-		"--allow-developer-mint",
-		"--can-delegate",
-		"--json",
-	})
-	var created api.ExecutionGrant
-	if err := json.Unmarshal([]byte(createJSON), &created); err != nil || created.ID != grantID {
-		t.Fatalf("grant create JSON = %q, err = %v", createJSON, err)
-	}
-	if lastCreate["allow_static_tokens"] != true || lastCreate["allow_developer_mint"] != true || lastCreate["default_bucket"] != "prod-billing" {
-		t.Fatalf("unexpected create payload: %#v", lastCreate)
-	}
-
-	// 2. `grant list`, `grant get`, `grant bind-oidc` (201 & 202), `grant unbind-oidc`.
+	// 1. `grant list` and `grant show`.
 	if out := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "list"}); !strings.Contains(out, "checkout-backend") {
 		t.Fatalf("grant list = %q", out)
 	}
-	if out := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "get", "checkout-backend", "--json"}); !strings.Contains(out, principalID.String()) {
-		t.Fatalf("grant get = %q", out)
+	if out := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "show", "checkout-backend", "--json"}); !strings.Contains(out, principalID.String()) {
+		t.Fatalf("grant show = %q", out)
 	}
-	_ = runCommandInDirOutput(t, workDir, server.URL, []string{
-		"grant", "bind-oidc", "checkout-backend",
-		"--name", "k8s-prod", "--provider", "k8s-oidc",
-		"--claim", "org_token=" + secretClaimVal,
-		"--json",
-	})
-	bindMode = "pending"
-	bind202Human := runCommandInDirOutput(t, workDir, server.URL, []string{
-		"grant", "bind-oidc", "checkout-backend",
-		"--name", "gh-staging", "--provider", "github-actions",
-		"--claim", "repository_owner_id=12345",
-	})
-	if !strings.Contains(bind202Human, changeReqID.String()) {
-		t.Fatalf("bind 202 human = %q", bind202Human)
-	}
-	_ = runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "unbind-oidc", "checkout-backend", bindingID.String()})
 
-	// 3. `grant approvals`, per-service `approve`, scoped `@provider/slug` unified approve, and `--app`/`--team`/omitted approve.
-	approvalsOut := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "approvals", "checkout-backend"})
+	// 2. `grant show --approvals`, per-service `approve`, scoped `@provider/slug` unified approve, and `--app`/`--team`/omitted approve.
+	approvalsOut := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "show", "checkout-backend", "--approvals"})
 	if !strings.Contains(approvalsOut, "Billing Team (team-billing)") || !strings.Contains(approvalsOut, "app billing-ops ("+appFamilyID.String()+")") || strings.Contains(approvalsOut, uuid.Nil.String()) {
-		t.Fatalf("grant approvals = %q", approvalsOut)
+		t.Fatalf("grant show --approvals = %q", approvalsOut)
 	}
 	_ = runCommandInDirOutput(t, workDir, server.URL, []string{
 		"grant", "approve", "checkout-backend",
@@ -448,19 +380,17 @@ func TestGrantCLIWorkflowAndUnifiedApprovals(t *testing.T) {
 		t.Fatalf("unfiltered approve path/body = %s / %#v", lastApprovePath, lastApprove)
 	}
 	_ = runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "reject", "checkout-backend", "--team", "team-billing", "--reason", "too broad"})
-	_ = runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "revoke-approval", "checkout-backend", "--service", "acme-billing", "--reason", secretReason})
+	_ = runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "revoke", "checkout-backend", "--approval", "--service", "acme-billing", "--reason", secretReason})
 	if lastRevokeApproval["reason"] != secretReason {
-		t.Fatalf("revoke-approval body = %#v", lastRevokeApproval)
+		t.Fatalf("revoke --approval body = %#v", lastRevokeApproval)
 	}
 	_ = runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "revoke", "checkout-backend"})
 	_ = runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "delete", "checkout-backend", "--json"})
 
-	// OTEL spans must never capture allowlist operations, claim values, or justification reasons.
+	// OTEL spans must never capture justification reasons.
 	telemetry := spanTextWithAttributes(exporter.GetSpans())
-	for _, sensitive := range []string{"acme-billing:getInvoice", secretClaimVal, secretReason} {
-		if strings.Contains(telemetry, sensitive) {
-			t.Fatalf("OTEL spans leaked %q: %q", sensitive, telemetry)
-		}
+	if strings.Contains(telemetry, secretReason) {
+		t.Fatalf("OTEL spans leaked %q: %q", secretReason, telemetry)
 	}
 }
 
@@ -470,7 +400,7 @@ func TestGrantMintAndStaticTokensWorkflow(t *testing.T) {
 	tokenID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
 	grantID := uuid.MustParse("22222222-2222-4222-8222-222222222222")
 	principalID := uuid.MustParse("33333333-3333-4333-8333-333333333333")
-	const mintedJWT = "eyJhbGciOiJFZERTQSIsInR5cCI6ImZ1c2VkLWV4ZWMrand0In0.eyJzdWIiOiJkZXYiLCJnaWQiOiIyMjIyIn0.c2lnbmF0dXJlX3NlY3JldF85ODc2"
+	const mintedToken = "fused-tok-short-lived-secret-12345"
 	const staticSecret = "fused-tok-static-secret-98765"
 
 	var lastMintBody map[string]any
@@ -486,7 +416,7 @@ func TestGrantMintAndStaticTokensWorkflow(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&lastMintBody); err != nil {
 				t.Fatalf("decode mint body: %v", err)
 			}
-			_, _ = w.Write([]byte(`{"access_token":"` + mintedJWT + `","issued_token_type":"urn:fused:params:oauth:token-type:execution_token","token_type":"Bearer","expires_in":300,"expires_at":"2026-12-29T05:05:00Z","scope":"acme-billing:getInvoice","token_id":"` + tokenID.String() + `","grant_id":"` + grantID.String() + `","grant_rev":3,"principal_id":"` + principalID.String() + `","can_delegate":false}`))
+			_, _ = w.Write([]byte(`{"access_token":"` + mintedToken + `","issued_token_type":"urn:fused:params:oauth:token-type:execution_token","token_type":"Bearer","expires_in":300,"expires_at":"2026-12-29T05:05:00Z","scope":"acme-billing:getInvoice","token_id":"` + tokenID.String() + `","grant_id":"` + grantID.String() + `","grant_rev":3,"principal_id":"` + principalID.String() + `","can_delegate":false}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/grants/checkout-dev/tokens":
 			lastStaticBody = nil
 			if err := json.NewDecoder(r.Body).Decode(&lastStaticBody); err != nil {
@@ -518,7 +448,7 @@ func TestGrantMintAndStaticTokensWorkflow(t *testing.T) {
 	exporter := installTestSpanExporter(t)
 	workDir := t.TempDir()
 
-	// 1. Default `grant mint <grant> --json` mints ephemeral JWT compatible with cliDevAuth().
+	// 1. Default `grant mint <grant> --json` mints an opaque short-lived token compatible with cliDevAuth().
 	jsonOut := runCommandInDirOutput(t, workDir, server.URL, []string{
 		"grant", "mint", "checkout-dev",
 		"--name", "dev-session",
@@ -529,17 +459,17 @@ func TestGrantMintAndStaticTokensWorkflow(t *testing.T) {
 		"--json",
 	})
 	var minted api.MintedTokenResponse
-	if err := json.Unmarshal([]byte(jsonOut), &minted); err != nil || minted.AccessToken != mintedJWT || minted.ExpiresIn != 300 || minted.GrantID != grantID {
+	if err := json.Unmarshal([]byte(jsonOut), &minted); err != nil || minted.AccessToken != mintedToken || minted.ExpiresIn != 300 || minted.GrantID != grantID {
 		t.Fatalf("grant mint --json = %q, err = %v", jsonOut, err)
 	}
 	if lastMintBody["expires_in"] != float64(300) || lastMintBody["name"] != "dev-session" {
 		t.Fatalf("unexpected mint body: %#v", lastMintBody)
 	}
 
-	// 2. Non-JSON `grant mint <grant>` prints ONLY raw JWT to stdout and writes zero files to disk.
+	// 2. Non-JSON `grant mint <grant>` prints ONLY raw opaque token to stdout and writes zero files to disk.
 	rawOut := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "mint", "checkout-dev", "--expires-in", "5m"})
-	if strings.TrimSpace(rawOut) != mintedJWT {
-		t.Fatalf("grant mint raw stdout = %q, want %q", rawOut, mintedJWT)
+	if strings.TrimSpace(rawOut) != mintedToken {
+		t.Fatalf("grant mint raw stdout = %q, want %q", rawOut, mintedToken)
 	}
 	entries, err := os.ReadDir(workDir)
 	if err != nil || len(entries) != 0 {
@@ -561,19 +491,19 @@ func TestGrantMintAndStaticTokensWorkflow(t *testing.T) {
 		t.Fatalf("grant mint --static --json = %q", staticJSON)
 	}
 
-	// 4. `grant tokens <grant>` lists static tokens via Engine GraphQL without exposing secrets.
-	tokensOut := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "tokens", "checkout-dev"})
+	// 4. `grant show <grant> --tokens` lists static tokens via Engine GraphQL without exposing secrets.
+	tokensOut := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "show", "checkout-dev", "--tokens"})
 	if !strings.Contains(tokensOut, "ci-break-glass") || strings.Contains(tokensOut, staticSecret) {
-		t.Fatalf("grant tokens out = %q", tokensOut)
+		t.Fatalf("grant show --tokens out = %q", tokensOut)
 	}
 
-	// 5. `grant revoke-token <token-id>` revokes the static token via DELETE /v1/tokens/{id}.
-	revokeTokOut := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "revoke-token", tokenID.String()})
+	// 5. `grant revoke --token <token-id>` revokes the static token via DELETE /v1/tokens/{id}.
+	revokeTokOut := runCommandInDirOutput(t, workDir, server.URL, []string{"grant", "revoke", "--token", tokenID.String()})
 	if !revoked || !strings.Contains(revokeTokOut, tokenID.String()) {
-		t.Fatalf("grant revoke-token out = %q, revoked = %v", revokeTokOut, revoked)
+		t.Fatalf("grant revoke --token out = %q, revoked = %v", revokeTokOut, revoked)
 	}
 
-	// 6. Local fail-closed checks (including --can-delegate rejected without --static).
+	// 6. Local fail-closed checks (including --can-delegate rejected without --static and mutually-exclusive show/revoke selectors).
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -582,7 +512,11 @@ func TestGrantMintAndStaticTokensWorkflow(t *testing.T) {
 		{args: []string{"grant", "mint", "checkout-dev", "--static"}, want: "--name is required with --static"},
 		{args: []string{"grant", "mint", "checkout-dev", "--expires-in", "0"}, want: "positive number of seconds"},
 		{args: []string{"grant", "mint", "checkout-dev", "--transport", "grpc"}, want: "unsupported --transport"},
-		{args: []string{"grant", "revoke-token", "not-a-uuid"}, want: "valid non-nil UUID"},
+		{args: []string{"grant", "revoke", "--token", "not-a-uuid"}, want: "valid non-nil UUID"},
+		{args: []string{"grant", "revoke", "checkout-dev", "--token", tokenID.String()}, want: "grant name must be omitted"},
+		{args: []string{"grant", "revoke", "--token", tokenID.String(), "--approval"}, want: "--token and --approval cannot be combined"},
+		{args: []string{"grant", "revoke", "checkout-dev", "--service", "acme-billing"}, want: "require --approval"},
+		{args: []string{"grant", "show", "checkout-dev", "--tokens", "--approvals"}, want: "pass at most one of --tokens or --approvals"},
 	} {
 		msg := runCommandInDirExpectError(t, workDir, server.URL, tc.args)
 		if !strings.Contains(msg, tc.want) {
@@ -590,9 +524,9 @@ func TestGrantMintAndStaticTokensWorkflow(t *testing.T) {
 		}
 	}
 
-	// 7. OTEL spans must never contain any JWT, static secret, or allowlist value.
+	// 7. OTEL spans must never contain any opaque token secret or allowlist value.
 	telemetry := spanTextWithAttributes(exporter.GetSpans())
-	for _, secret := range []string{mintedJWT, staticSecret, "acme-billing:getInvoice"} {
+	for _, secret := range []string{mintedToken, staticSecret, "acme-billing:getInvoice"} {
 		if strings.Contains(telemetry, secret) {
 			t.Fatalf("OTEL spans leaked %q: %q", secret, telemetry)
 		}

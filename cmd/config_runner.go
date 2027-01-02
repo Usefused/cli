@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,17 +20,18 @@ import (
 
 // plannedServiceImport binds one non-mutating Registry spec import plan to a workspace plan receipt.
 type plannedServiceImport struct {
-	Name           string `json:"name"`
-	Slug           string `json:"slug"`
-	SourceFile     string `json:"source_file"`
-	PlanID         string `json:"plan_id"`
-	ReviewHash     string `json:"review_hash"`
-	SpecSourceHash string `json:"spec_source_hash,omitempty"`
-	Action         string `json:"action"`
-	IsNewService   bool   `json:"is_new_service,omitempty"`
-	TargetVersion  string `json:"target_version,omitempty"`
-	ShouldApply    bool   `json:"should_apply,omitempty"`
-	HasAttachments bool   `json:"has_attachments,omitempty"`
+	Name           string                       `json:"name"`
+	Slug           string                       `json:"slug"`
+	SourceFile     string                       `json:"source_file"`
+	PlanID         string                       `json:"plan_id"`
+	ReviewHash     string                       `json:"review_hash"`
+	SpecSourceHash string                       `json:"spec_source_hash,omitempty"`
+	Action         string                       `json:"action"`
+	IsNewService   bool                         `json:"is_new_service,omitempty"`
+	TargetVersion  string                       `json:"target_version,omitempty"`
+	ShouldApply    bool                         `json:"should_apply,omitempty"`
+	HasAttachments bool                         `json:"has_attachments,omitempty"`
+	DiscoveryAuth  *api.SpecImportDiscoveryAuth `json:"discovery_auth,omitempty"`
 }
 
 // planReceipt binds one Engine-computed plan to the exact local config bytes, spec import hashes, and target Engine URL.
@@ -88,19 +90,20 @@ const (
 	filterGrant     configKindFilter = "grant"
 )
 
-// planOptions controls target scope, filtering, receipt output, and rendering for plan runs.
+// planOptions controls target scope, filtering, receipt output, discovery overrides, and rendering for plan runs.
 type planOptions struct {
 	scope       configTargetScope
 	targetFile  string
 	filter      configKindFilter
 	jsonOut     bool
 	receiptOut  string
+	discovery   discoveryCLIOptions
 	output      io.Writer
 	auditCtx    context.Context
 	auditAction string
 }
 
-// applyOptions controls target scope, filtering, receipt selection, and rendering for apply runs.
+// applyOptions controls target scope, filtering, receipt selection, discovery overrides, and rendering for apply runs.
 type applyOptions struct {
 	scope       configTargetScope
 	targetFile  string
@@ -108,6 +111,7 @@ type applyOptions struct {
 	jsonOut     bool
 	planID      string
 	receiptPath string
+	discovery   discoveryCLIOptions
 	output      io.Writer
 	auditCtx    context.Context
 	auditAction string
@@ -151,7 +155,7 @@ func runConfigPlan(opts planOptions) error {
 	engineURL, _ := GetEngineURL()
 	var planned []plannedConfig
 	for _, cfg := range configs {
-		result, err := planOneConfig(opts.auditCtx, client, cfg, engineURL)
+		result, err := planOneConfigWithOptions(opts.auditCtx, client, cfg, engineURL, opts.discovery)
 		// Abort planning on the first Engine rejection to preserve exact error context.
 		if err != nil {
 			return err
@@ -167,10 +171,15 @@ func runConfigPlan(opts planOptions) error {
 
 // planOneConfig sends one validated v1 config (workspace, unified_app, or grant) to its Engine plan endpoint.
 func planOneConfig(ctx context.Context, client *api.Client, cfg *configfile.ParsedConfig, engineURL string) (plannedConfig, error) {
+	return planOneConfigWithOptions(ctx, client, cfg, engineURL, discoveryCLIOptions{})
+}
+
+// planOneConfigWithOptions sends one validated v1 config to its Engine plan endpoint while forwarding workspace discovery overrides.
+func planOneConfigWithOptions(ctx context.Context, client *api.Client, cfg *configfile.ParsedConfig, engineURL string, discovery discoveryCLIOptions) (plannedConfig, error) {
 	// Dispatch strictly to the three supported v1 declarative config kinds.
 	switch cfg.Kind {
 	case configfile.KindWorkspace:
-		return planWorkspaceConfig(client, cfg, engineURL)
+		return planWorkspaceConfigWithDiscovery(client, cfg, engineURL, discovery)
 	case configfile.KindUnifiedApp:
 		raw, _ := json.Marshal(cfg.UnifiedApp)
 		resp, err := client.PlanUnifiedAppConfig(desiredConfigPlanIntent(cfg, raw))
@@ -208,11 +217,17 @@ func planOneConfig(ctx context.Context, client *api.Client, cfg *configfile.Pars
 // planWorkspaceConfig plans any spec-backed service imports read-only and either defers workspace planning
 // for brand-new Registry services or explicitly pinned uncreated versions, or plans workspace policy alongside existing Registry services.
 func planWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, engineURL string) (plannedConfig, error) {
+	return planWorkspaceConfigWithDiscovery(client, cfg, engineURL, discoveryCLIOptions{})
+}
+
+// planWorkspaceConfigWithDiscovery plans spec-backed service imports (with optional authenticated URL discovery overrides)
+// and workspace service policy without mutating Registry or Engine state.
+func planWorkspaceConfigWithDiscovery(client *api.Client, cfg *configfile.ParsedConfig, engineURL string, discovery discoveryCLIOptions) (plannedConfig, error) {
 	var imports []plannedServiceImport
 	deferWorkspacePlan := false
 	// Plan spec-backed service modules read-only before planning workspace services so authors review both together.
 	if len(cfg.ServiceSources) > 0 {
-		prepared, hashes, err := prepareWorkspaceServiceSourceImports(cfg.ServiceSources)
+		prepared, hashes, err := prepareWorkspaceServiceSourceImportsWithDiscovery(cfg.ServiceSources, discovery)
 		// Local spec path, symlink, or overlay failures abort planning before contacting Registry or Engine.
 		if err != nil {
 			return plannedConfig{}, fmt.Errorf("failed to prepare service spec imports for %s: %w", cfg.ConfigKey, err)
@@ -241,6 +256,21 @@ func planWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, engin
 				TargetVersion:  strings.TrimSpace(importResp.TargetVersion),
 				ShouldApply:    shouldApplySpecImportPlan(importResp),
 				HasAttachments: len(item.attach) > 0,
+				DiscoveryAuth:  cloneSpecImportDiscoveryAuth(item.discoveryAuth),
+			}
+			// Pre-plan A2A Agent Card attachments against Registry when the target service and destination version already exist,
+			// catching schema errors during plan without failing brand-new service/version plans whose primary version is not committed yet.
+			if len(item.attach) > 0 && serviceDestinationVersionExistsInRegistry(planned) {
+				for _, attachReq := range item.attach {
+					// Only plan A2A ("agent") attachments remotely during read-only plan; MCP URLs are validated locally to avoid live network discovery probes.
+					if attachReq.TargetType != "agent" {
+						continue
+					}
+					attachReq.DestinationVersion = planned.TargetVersion
+					if _, attachErr := client.PlanSpecImport(attachReq); attachErr != nil {
+						return plannedConfig{}, fmt.Errorf("failed to plan service %s %s attachment: %w", item.name, attachReq.TargetType, attachErr)
+					}
+				}
 			}
 			// Brand-new services and explicitly pinned uncreated versions do not exist in Registry yet,
 			// so workspace config planning must wait until apply commits them.
@@ -292,6 +322,17 @@ func planWorkspaceConfig(client *api.Client, cfg *configfile.ParsedConfig, engin
 		notifications:       resp.Notifications,
 		requiredPermissions: resp.RequiredPermissions,
 	}, nil
+}
+
+// serviceDestinationVersionExistsInRegistry reports whether a planned primary import targets a service version already persisted in Registry.
+func serviceDestinationVersionExistsInRegistry(planned plannedServiceImport) bool {
+	// Brand-new services or missing target version labels cannot yet anchor an additive attachment plan in Registry.
+	if planned.IsNewService || strings.TrimSpace(planned.TargetVersion) == "" {
+		return false
+	}
+	action := strings.TrimSpace(planned.Action)
+	// create_service and create_version only create the destination version at apply time; update_version and no_change target an existing version.
+	return action != "create_service" && action != "create_version"
 }
 
 // targetsUncreatedPinnedVersion reports whether a workspace config explicitly pins the not-yet-created version
@@ -456,7 +497,13 @@ func sortedWorkspaceServiceSlugs(ws *configfile.WorkspaceConfig) []string {
 
 // verifyPlannedServiceImports re-prepares local spec sources and proves they still match the reviewed plan receipt fail-closed.
 func verifyPlannedServiceImports(sources []configfile.ServiceSourceDecl, planned []plannedServiceImport) ([]preparedServiceSourceImport, error) {
-	prepared, hashes, err := prepareWorkspaceServiceSourceImports(sources)
+	return verifyPlannedServiceImportsWithDiscovery(sources, planned, discoveryCLIOptions{})
+}
+
+// verifyPlannedServiceImportsWithDiscovery re-prepares local spec sources with any CLI discovery overrides,
+// verifies hashes against the reviewed plan receipt, and preserves receipt DiscoveryAuth for remote attachments when omitted on apply.
+func verifyPlannedServiceImportsWithDiscovery(sources []configfile.ServiceSourceDecl, planned []plannedServiceImport, discovery discoveryCLIOptions) ([]preparedServiceSourceImport, error) {
+	prepared, hashes, err := prepareWorkspaceServiceSourceImportsWithDiscovery(sources, discovery)
 	// Reject missing, escaping, symlinked, or invalid local spec files before any apply mutation starts.
 	if err != nil {
 		return nil, fmt.Errorf("failed to verify planned service spec imports: %w", err)
@@ -477,6 +524,16 @@ func verifyPlannedServiceImports(sources []configfile.ServiceSourceDecl, planned
 		// Fail closed if attachment presence diverged from the planned receipt.
 		if (len(prepared[i].attach) > 0) != imp.HasAttachments {
 			return nil, fmt.Errorf("service attachments for %q changed since plan was created; run plan again", prepared[i].name)
+		}
+		// Replay receipt DiscoveryAuth onto remote attachments when apply omitted --discovery-* flags so plan-time CLI overrides persist to apply.
+		applyHasCLIDiscovery := discovery.secretChanged || discovery.bucketChanged || discovery.headerChanged
+		if !applyHasCLIDiscovery && imp.DiscoveryAuth != nil {
+			for j := range prepared[i].attach {
+				// Only remote URL attachment requests receive discovery_auth; local file attachments never fetch remote URLs.
+				if prepared[i].attach[j].SourceURL != "" && prepared[i].attach[j].SourceContent == "" {
+					prepared[i].attach[j].DiscoveryAuth = cloneSpecImportDiscoveryAuth(imp.DiscoveryAuth)
+				}
+			}
 		}
 	}
 	return prepared, nil
@@ -658,13 +715,17 @@ func printPlanSummary(out io.Writer, summary map[string]interface{}) error {
 		}
 		return nil
 	}
-	data, err := json.MarshalIndent(summary, "  ", "  ")
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	// Disable HTML escaping so human-readable plan diffs print "->" cleanly instead of "-\u003e".
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("  ", "  ")
 	// Unsupported local values must fail before a misleading partial summary can authorize apply.
-	if err != nil {
+	if err := enc.Encode(summary); err != nil {
 		return fmt.Errorf("failed to render plan summary: %w", err)
 	}
 	// Render Engine's full structured summary so new action details are never silently hidden.
-	if _, err := fmt.Fprintf(out, "Plan summary:\n  %s\n", data); err != nil {
+	if _, err := fmt.Fprintf(out, "Plan summary:\n  %s", buf.String()); err != nil {
 		return fmt.Errorf("failed to render plan summary: %w", err)
 	}
 	return nil
@@ -930,7 +991,7 @@ func prepareConfigApply(cfg *configfile.ParsedConfig, opts applyOptions, engineU
 	}
 	// Re-hash local spec files against the receipt before any apply mutation starts so spec drift fails closed locally.
 	if len(receipt.ServiceImports) > 0 {
-		preparedImports, importErr := verifyPlannedServiceImports(cfg.ServiceSources, receipt.ServiceImports)
+		preparedImports, importErr := verifyPlannedServiceImportsWithDiscovery(cfg.ServiceSources, receipt.ServiceImports, opts.discovery)
 		// Abort apply preflight on any local spec edit or service source mismatch.
 		if importErr != nil {
 			return preparedConfigApply{}, importErr
@@ -1150,7 +1211,7 @@ func applyPreparedGrant(ctx context.Context, client *api.Client, cfg *configfile
 			fmt.Fprintf(out, "  Change request ID: %s\n", result.ChangeRequest.ID)
 			fmt.Fprintf(out, "  Approve with 'fused-cli grant approve %s --change-request %s'.\n", cfg.Grant.Name, result.ChangeRequest.ID)
 		} else {
-			fmt.Fprintf(out, "  Inspect pending gates with 'fused-cli grant approvals %s'.\n", cfg.Grant.Name)
+			fmt.Fprintf(out, "  Inspect pending gates with 'fused-cli grant show %s --approvals'.\n", cfg.Grant.Name)
 		}
 		return nil
 	}

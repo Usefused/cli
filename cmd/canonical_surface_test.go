@@ -95,9 +95,21 @@ func TestPublicCommandTreeRejectsCompatibilityAliases(t *testing.T) {
 			t.Errorf("removed bucket subcommand %q is still registered", sub)
 		}
 	}
-	// Sub-agent narrowing belongs strictly in SDK orchestrator code, not `grant substitute`.
-	if command, rest, err := RootCmd.Find([]string{"grant", "substitute"}); err == nil && len(rest) == 0 && command != grantCmd {
-		t.Errorf("removed subcommand grant substitute is still registered")
+	// Verify removed grant imperative/split subcommands stay unregistered without aliases or forwarders.
+	for _, sub := range []string{"substitute", "create", "get", "tokens", "approvals", "bind-oidc", "unbind-oidc", "export", "revoke-token", "revoke-approval"} {
+		if command, rest, err := RootCmd.Find([]string{"grant", sub}); err == nil && len(rest) == 0 && command != grantCmd {
+			t.Errorf("removed grant subcommand %q is still registered", sub)
+		}
+	}
+	if command, rest, err := RootCmd.Find([]string{"grant", "provider", "get"}); err == nil && len(rest) == 0 && command != grantProviderCmd {
+		t.Errorf("removed grant provider get subcommand is still registered")
+	}
+	// Interactive finder lives at top-level `fused-cli find` across both services and Fused Apps; `service operation find` stays unregistered.
+	if command, rest, err := RootCmd.Find([]string{"service", "operation", "find"}); err == nil && len(rest) == 0 && command != serviceOperationCmd {
+		t.Errorf("removed subcommand service operation find is still registered")
+	}
+	if command, rest, err := RootCmd.Find([]string{"find"}); err != nil || len(rest) != 0 || command == RootCmd || command.Name() != "find" {
+		t.Errorf("canonical top-level find command is missing: target=%v rest=%v err=%v", command, rest, err)
 	}
 	// Engine is the sole authoritative Fused App compiler, so external `app bundle` upload stays unregistered.
 	if command, rest, err := RootCmd.Find([]string{"app", "bundle"}); err == nil && len(rest) == 0 && command != appCmd {
@@ -107,7 +119,7 @@ func TestPublicCommandTreeRejectsCompatibilityAliases(t *testing.T) {
 
 // TestActiveDocsUseCanonicalCommandNames catches wrapped command examples as well as ordinary one-line snippets.
 func TestActiveDocsUseCanonicalCommandNames(t *testing.T) {
-	obsolete := regexp.MustCompile("(?:fused-cli\\s+(?:plan|apply|validate|sync|import|oauth)\\b|(?:fused-cli\\s+|`)(?:(?:sdk|mcp|api|unified-app|webhook)\\s+(?:init|plan|apply|validate|list|versions|token|download|openapi|show|sync|invoke|activity|schedule|promote)\\b|app\\s+(?:token|download|openapi|invoke|activity|schedule|promote|service|operation|bucket|webhook|admin-client|bundle)\\b|grant\\s+substitute\\b|oauth\\s+register\\b|import\\s+(?:plan|discover|apply|status)\\b|(?:describe|extend)\\b|init\\b|apply\\b[^\\n`]*--download\\b|sync\\b[^\\n`]*--language\\s+(?:ts|py)\\b|secret\\s+(?:set|delete|list|--help)\\b|value\\s+(?:set|delete|list)\\b|(?:team|user)\\s+(?:list|show|create|update|access|credential|member|archive|eligible-owners)\\b|workspace\\s+(?:plan|apply|services?\\s+(?:list|show|add|delete|connect|versions|operations|webhooks)|has)\\b|services\\s+refresh-missing-contracts\\b|service\\s+(?:app|search|versions|operations|webhooks|delete)\\b|bucket\\s+(?:create|services|connections|sdks|secrets|values|env|cert|credential|value)\\b|bucket\\s+secret\\s+(?:set|get|remove|list)\\b))")
+	obsolete := regexp.MustCompile("(?:fused-cli\\s+(?:plan|apply|validate|sync|import|oauth)\\b|(?:fused-cli\\s+|`)(?:(?:sdk|mcp|api|unified-app|webhook)\\s+(?:init|plan|apply|validate|list|versions|token|download|openapi|show|sync|invoke|activity|schedule|promote)\\b|app\\s+(?:token|download|openapi|invoke|activity|schedule|promote|service|operation|bucket|webhook|admin-client|bundle)\\b|grant\\s+(?:substitute|create|get|tokens|approvals|bind-oidc|unbind-oidc|export|revoke-token|revoke-approval)\\b|grant\\s+provider\\s+get\\b|service\\s+operation\\s+find\\b|oauth\\s+register\\b|import\\s+(?:plan|discover|apply|status)\\b|(?:describe|extend)\\b|init\\b|apply\\b[^\\n`]*--download\\b|sync\\b[^\\n`]*--language\\s+(?:ts|py)\\b|secret\\s+(?:set|delete|list|--help)\\b|value\\s+(?:set|delete|list)\\b|(?:team|user)\\s+(?:list|show|create|update|access|credential|member|archive|eligible-owners)\\b|workspace\\s+(?:plan|apply|services?\\s+(?:list|show|add|delete|connect|versions|operations|webhooks)|has)\\b|services\\s+refresh-missing-contracts\\b|service\\s+(?:app|search|versions|operations|webhooks|delete)\\b|bucket\\s+(?:create|services|connections|sdks|secrets|values|env|cert|credential|value)\\b|bucket\\s+secret\\s+(?:set|get|remove|list)\\b))")
 	for _, root := range []string{"../README.md", "../docs", "../skills/dev"} {
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {

@@ -109,10 +109,9 @@ and Execution Grants (`fused/grants/*.ts`) belong to the authenticated person by
 default. Declare team ownership directly in source using `ownerTeam: "<team-slug>"`
 (scaffolded via `fused-cli service init <name> --owner-team <team-slug>`,
 `fused-cli app init <name> --owner-team <team-slug>`, or `fused-cli grant init
-<name> --owner-team <team-slug>`, or passed to `fused-cli grant create
---owner-team <team-slug>`). Any Execution Grant referencing a team-owned service or
+<name> --owner-team <team-slug>`). Any Execution Grant referencing a team-owned service or
 Fused App requires approval from an active member of each owning team before
-tokens can be minted (`fused-cli grant approvals|approve|reject|revoke-approval`).
+tokens can be minted (`fused-cli grant show <grant> --approvals`, `fused-cli grant approve|reject`, and `fused-cli grant revoke <grant> --approval`).
 Workspace-wide use is separate from ownership and does not grant secret,
 configuration, or Execution Grant management.
 

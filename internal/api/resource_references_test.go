@@ -106,14 +106,14 @@ func TestListAppsUsesEngineGraphQL(t *testing.T) {
 		if !strings.Contains(request.Query, "apps(kind: $kind") || request.Variables["kind"] != "unified_app" {
 			t.Fatalf("unexpected app request: %#v", request)
 		}
-		_, _ = w.Write([]byte(`{"data":{"apps":{"total":1,"items":[{"app_family_id":"family-1","app_id":"app-1","name":"billing-ops","version":"1.0.0","kind":"unified_app","status":"active","created_at":"now","stable":true,"stable_version_id":"app-1","selections":[]}]}}}`))
+		_, _ = w.Write([]byte(`{"data":{"apps":{"total":1,"items":[{"app_family_id":"family-1","app_id":"app-1","name":"billing-ops","version":"1.0.0","kind":"unified_app","status":"active","created_at":"now","selections":[]}]}}}`))
 	}))
 	defer server.Close()
 
 	client := NewClient(server.URL, "test-key")
 	page, err := client.ListApps("unified_app", PageOptions{Limit: 10, Offset: 2})
 	// Verify decoded app version metadata matches the fixture.
-	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Kind != "unified_app" || !page.Items[0].Stable {
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Kind != "unified_app" || page.Items[0].Status != "active" {
 		t.Fatalf("ListApps = %#v, %v", page, err)
 	}
 }
@@ -133,18 +133,31 @@ func TestGetAppUsesExactAppID(t *testing.T) {
 		if request.Variables["appId"] != "app-1" {
 			t.Fatalf("unexpected app ID: %#v", request.Variables)
 		}
-		// The query must ask Engine for the canonical authored reference without reviving a legacy schema field.
-		if !strings.Contains(request.Query, "schema_version") || !strings.Contains(request.Query, "auth_ref") || strings.Contains(request.Query, "definition_schema_version") {
-			t.Fatalf("app query does not use the exact selection schema field: %s", request.Query)
+		// The query must ask Engine for canonical selection fields and public app entries without reviving deleted legacy fields.
+		if !strings.Contains(request.Query, "schema_version") ||
+			!strings.Contains(request.Query, "auth_ref") ||
+			!strings.Contains(request.Query, "entries") ||
+			strings.Contains(request.Query, "definition_schema_version") ||
+			strings.Contains(request.Query, "generator_version") {
+			t.Fatalf("app query does not use the exact v1 AppSummary fields: %s", request.Query)
 		}
-		_, _ = w.Write([]byte(`{"data":{"app":{"app_family_id":"family-1","app_id":"app-1","name":"support","version":"2.0.0","kind":"unified_app","status":"active","created_at":"now","selections":[{"service_id":"service-1","service_version_id":"version-1","schema_version":3,"auth_type":"oauth","auth_name":"targetOAuth","auth_ref":"${bucket.auth.source.sourceOAuth}"}]}}}`))
+		_, _ = w.Write([]byte(`{"data":{"app":{"app_family_id":"family-1","app_id":"app-1","name":"support","version":"2.0.0","kind":"unified_app","status":"active","created_at":"now","entries":[{"name":"refundInvoice","description":"Refund an invoice","idempotency":"required","input_optional":false,"input_schema_json":"{\"type\":\"object\",\"required\":[\"invoiceId\"],\"properties\":{\"invoiceId\":{\"type\":\"string\"}}}"}],"selections":[{"service_id":"service-1","service_version_id":"version-1","schema_version":3,"auth_type":"oauth","auth_name":"targetOAuth","auth_ref":"${bucket.auth.source.sourceOAuth}"}]}}}`))
 	}))
 	defer server.Close()
 
 	client := NewClient(server.URL, "test-key")
 	app, err := client.GetApp("app-1")
-	// Decoding must preserve the exact reference Engine persisted at plan time.
-	if err != nil || app.AppID != "app-1" || app.Kind != "unified_app" || len(app.Selections) != 1 || app.Selections[0].SchemaVersion != AppSelectionSchemaVersion || app.Selections[0].AuthRef != "${bucket.auth.source.sourceOAuth}" {
+	// Decoding must preserve exact selection references and hydrate exported function input schemas cleanly.
+	if err != nil ||
+		app.AppID != "app-1" ||
+		app.Kind != "unified_app" ||
+		len(app.Entries) != 1 ||
+		app.Entries[0].Name != "refundInvoice" ||
+		app.Entries[0].Idempotency != "required" ||
+		app.Entries[0].InputSchema["type"] != "object" ||
+		len(app.Selections) != 1 ||
+		app.Selections[0].SchemaVersion != AppSelectionSchemaVersion ||
+		app.Selections[0].AuthRef != "${bucket.auth.source.sourceOAuth}" {
 		t.Fatalf("GetApp = %#v, %v", app, err)
 	}
 }

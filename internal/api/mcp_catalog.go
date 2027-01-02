@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/google/uuid"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/google/uuid"
 )
 
 // MCPCatalog retains original definition schemas while never accepting provider credentials from the CLI.
@@ -45,17 +48,40 @@ type MCPDiscoveryInput struct {
 	SecretName string `json:"secret_name,omitempty"`
 }
 
+// MCPCatalogResponse holds Engine's bucket-aware MCP catalog snapshot alongside its provenance ("bucket", "registry", or "none").
+type MCPCatalogResponse struct {
+	Catalog *MCPCatalogSnapshot `json:"catalog"`
+	Source  string              `json:"source,omitempty"`
+}
+
 // GetMCPCatalog reads the actor's approved snapshot without contacting the provider.
 func (c *Client) GetMCPCatalog(serviceID, versionID string) (*MCPCatalogSnapshot, error) {
-	var result struct {
-		Catalog *MCPCatalogSnapshot `json:"catalog"`
+	resp, err := c.GetBucketMCPCatalog(serviceID, versionID, "")
+	// Return nil cleanly when the Engine lookup failed or returned no envelope.
+	if err != nil || resp == nil {
+		return nil, err
 	}
-	err := c.mcpCatalogRequest(serviceID, versionID, "", http.MethodGet, nil, &result)
+	return resp.Catalog, nil
+}
+
+// GetBucketMCPCatalog reads the approved MCP catalog snapshot scoped to bucket (or baseline when bucket is empty).
+func (c *Client) GetBucketMCPCatalog(serviceID, versionID, bucket string) (*MCPCatalogResponse, error) {
+	action := ""
+	// Forward the explicit bucket query selector only when inspecting a named or UUID credential bucket.
+	if trimmedBucket := strings.TrimSpace(bucket); trimmedBucket != "" {
+		action = "?bucket=" + url.QueryEscape(trimmedBucket)
+	}
+	var result MCPCatalogResponse
+	err := c.mcpCatalogRequest(serviceID, versionID, action, http.MethodGet, nil, &result)
 	// Empty catalogs are legitimate; malformed nonempty snapshots must never look approved.
 	if err == nil && result.Catalog != nil {
 		err = validateMCPCatalogIdentity(result.Catalog.ID)
 	}
-	return result.Catalog, err
+	// Avoid returning partial data when transport or snapshot-identity validation failed.
+	if err != nil {
+		return nil, err
+	}
+	return &result, nil
 }
 
 // DiscoverMCPCatalog asks Engine to store a reviewable preview; only Engine resolves credentials and performs egress.
@@ -104,17 +130,25 @@ func (c *Client) mcpCatalogRequest(serviceID, versionID, action, method string, 
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(input)
-	// Encoding failure cannot be represented as an empty mutation.
-	if err != nil {
-		return err
+	var bodyReader io.Reader
+	// Attach a JSON request body only when an explicit mutation payload was provided.
+	if input != nil {
+		body, err := json.Marshal(input)
+		// Encoding failure cannot be represented as an empty mutation.
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(body)
 	}
-	request, err := http.NewRequest(method, endpoint, bytes.NewReader(body))
+	request, err := http.NewRequest(method, endpoint, bodyReader)
 	// Configuration errors are local failures, not evidence of a successful import.
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Content-Type", "application/json")
+	// Declare JSON content type only when a request body is transmitted.
+	if input != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	request.Header.Set("x-api-key", c.APIKey)
 	response, err := c.doRequest(request)
 	// The shared client sanitizes transport errors and never auto-retries this mutation.

@@ -58,7 +58,8 @@ third-party APIs.
 Get started:
   fused-cli --engine-url <your-engine-url> login
   fused-cli service list --registry --search <service-name>
-  fused-cli grant create <grant-name> --bucket default --allow <service>:<operation>
+  fused-cli grant init <grant-name> --bucket default --allow <service>:<operation>
+  fused-cli grant plan && fused-cli grant apply
   fused-cli grant mint <grant-name>
   fused-cli grant sync <grant-name>
 

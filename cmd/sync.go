@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -53,10 +54,11 @@ type runtimeSyncOptions struct {
 	checkOnly  bool
 }
 
-// surgicalOperationRef represents one validated `<service>:<operation>` target for surgical sync.
+// surgicalOperationRef represents one validated `<service>[/mcp|/a2a]:<operation>` target for surgical sync.
 type surgicalOperationRef struct {
 	CallID      string
 	ServiceSlug string
+	Surface     string
 	Operation   string
 }
 
@@ -65,6 +67,8 @@ type surgicalSyncClient interface {
 	ListWorkspaceServices(names ...string) ([]api.WorkspaceService, error)
 	ServiceOperations(serviceID, version string) ([]api.Integration, error)
 	GetServiceOperation(serviceID, version, operationName string, options api.ServiceOperationDetailOptions) (*api.ServiceOperationDetail, error)
+	GetServiceSchemaDefinitions(serviceID, version string) (map[string]api.ServiceRuntimeSchemaContract, error)
+	GetServiceComponentSchema(serviceID, version, name string) (json.RawMessage, error)
 }
 
 // runtimeSyncResult is the structured JSON receipt returned by `grant|app sync --json`.
@@ -578,33 +582,39 @@ func parseSurgicalOperationsFlag(cmd *cobra.Command) ([]string, error) {
 	return ops, nil
 }
 
-// parseSurgicalOperationRef validates one concrete `<service>:<operation>` identifier fail-closed.
+// parseSurgicalOperationRef validates one concrete `<service>[/mcp|/a2a]:<operation>` identifier fail-closed.
 func parseSurgicalOperationRef(raw string) (surgicalOperationRef, error) {
 	trimmed := strings.TrimSpace(raw)
 	// Reject empty strings, wildcards, and control/whitespace characters before splitting.
 	if trimmed == "" || hasWhitespaceOrControl(trimmed) {
-		return surgicalOperationRef{}, fmt.Errorf("invalid operation %q: expected <service>:<operation>", raw)
+		return surgicalOperationRef{}, fmt.Errorf("invalid operation %q: expected <service>:<operation> (or <service>/mcp:<op>, <service>/a2a:<action>)", raw)
 	}
 	// Surgical sync fetches exact operations and never expands wildcards into full service specs.
 	if strings.Contains(trimmed, "*") {
 		return surgicalOperationRef{}, fmt.Errorf("invalid operation %q: wildcards are not allowed in surgical sync", raw)
 	}
-	serviceSlug, opName, hasColon := strings.Cut(trimmed, ":")
-	// Require exactly one `<service>:<operation>` delimiter with non-empty service and operation segments.
-	if !hasColon || serviceSlug == "" || opName == "" || strings.Contains(opName, ":") {
-		return surgicalOperationRef{}, fmt.Errorf("invalid operation %q: expected <service>:<operation>", raw)
+	rawTarget, opName, hasColon := strings.Cut(trimmed, ":")
+	// Require exactly one `<target>:<operation>` delimiter with non-empty target and operation segments.
+	if !hasColon || rawTarget == "" || opName == "" || strings.Contains(opName, ":") {
+		return surgicalOperationRef{}, fmt.Errorf("invalid operation %q: expected <service>:<operation> (or <service>/mcp:<op>, <service>/a2a:<action>)", raw)
 	}
-	// Validate service slug against Fused's canonical plain or `@provider/slug` grammar.
-	if !configfile.ValidServiceSlug(serviceSlug) {
-		return surgicalOperationRef{}, fmt.Errorf("invalid service slug %q in operation %q", serviceSlug, raw)
+	// Reject non-canonical uppercase target spellings locally before dispatching Engine queries.
+	if rawTarget != strings.ToLower(rawTarget) {
+		return surgicalOperationRef{}, fmt.Errorf("invalid service slug %q in operation %q", rawTarget, raw)
+	}
+	baseSlug, surface, _, ok := configfile.SplitOperationTarget(rawTarget)
+	// Validate base service slug and optional closed-set /mcp or /a2a surface fail-closed.
+	if !ok {
+		return surgicalOperationRef{}, fmt.Errorf("invalid service slug %q in operation %q", rawTarget, raw)
 	}
 	// Bound operation name length to match Fused catalog limits.
 	if len(opName) > 128 {
 		return surgicalOperationRef{}, fmt.Errorf("operation name %q exceeds maximum length", opName)
 	}
 	return surgicalOperationRef{
-		CallID:      serviceSlug + ":" + opName,
-		ServiceSlug: serviceSlug,
+		CallID:      configfile.FormatOperationTarget(baseSlug, surface) + ":" + opName,
+		ServiceSlug: baseSlug,
+		Surface:     surface,
 		Operation:   opName,
 	}, nil
 }
@@ -753,10 +763,11 @@ func findEnabledWorkspaceService(services []api.WorkspaceService, serviceSlug st
 	return svc, found
 }
 
-// resolvedSurgicalService caches the resolved immutable service ID and active version for one workspace slug.
+// resolvedSurgicalService caches the resolved immutable service ID, version ID, and active version for one workspace slug.
 type resolvedSurgicalService struct {
-	serviceID string
-	version   string
+	serviceID        string
+	serviceVersionID string
+	version          string
 }
 
 // fetchSurgicalSyncCatalog resolves referenced workspace services and fetches ONLY the requested operation details.
@@ -797,7 +808,9 @@ func fetchSurgicalDescriptors(
 		}, nil
 	}
 
-	descriptors := make([]api.CatalogOperationDescriptor, len(refs))
+	mcpClient, hasBucketMCPClient := client.(finderBucketMCPCatalogClient)
+
+	details := make([]*api.ServiceOperationDetail, len(refs))
 	fetchErrs := make([]error, len(refs))
 	sem := make(chan struct{}, maxSurgicalSyncConcurrency)
 	var wg sync.WaitGroup
@@ -808,6 +821,22 @@ func fetchSurgicalDescriptors(
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			target := resolvedBySlug[opRef.ServiceSlug]
+			// For surface-qualified MCP operations, consult the bucket-synced MCP snapshot first when available
+			// so bucket-local or colliding MCP tool schemas override Registry's primary endpoint lookup cleanly.
+			if opRef.Surface == configfile.OperationSurfaceMCP && hasBucketMCPClient && target.serviceVersionID != "" {
+				if mcpResp, mcpErr := mcpClient.GetBucketMCPCatalog(target.serviceID, target.serviceVersionID, "default"); mcpErr == nil && mcpResp != nil && strings.EqualFold(strings.TrimSpace(mcpResp.Source), "bucket") && mcpResp.Catalog != nil {
+					if bucketDetail := findBucketMCPDetailByName(finderServiceTarget{
+						ServiceID:        target.serviceID,
+						ServiceVersionID: target.serviceVersionID,
+						ServiceSlug:      opRef.ServiceSlug,
+						CallSlug:         opRef.ServiceSlug,
+						Version:          target.version,
+					}, mcpResp.Catalog, opRef.Operation); bucketDetail != nil {
+						details[i] = bucketDetail
+						return
+					}
+				}
+			}
 			detail, detailErr := client.GetServiceOperation(target.serviceID, target.version, opRef.Operation, api.ServiceOperationDetailOptions{
 				IncludeRequest:   true,
 				IncludeResponses: true,
@@ -822,7 +851,7 @@ func fetchSurgicalDescriptors(
 				fetchErrs[i] = fmt.Errorf("operation %s is unavailable", opRef.CallID)
 				return
 			}
-			descriptors[i] = catalogDescriptorFromOperationDetail(opRef.ServiceSlug, detail)
+			details[i] = detail
 		}(idx, ref)
 	}
 	wg.Wait()
@@ -832,11 +861,149 @@ func fetchSurgicalDescriptors(
 			return nil, fetchErr
 		}
 	}
+
+	defsByTarget := resolveSurgicalSchemaDefinitions(client, resolvedBySlug, refs, details)
+	descriptors := make([]api.CatalogOperationDescriptor, len(refs))
+	for i, ref := range refs {
+		target := resolvedBySlug[ref.ServiceSlug]
+		descriptors[i] = catalogDescriptorFromOperationDetail(ref.ServiceSlug, ref.Surface, details[i], defsByTarget[target])
+	}
 	return &api.CatalogResponse{
 		SchemaVersion: "1",
 		Operations:    descriptors,
 		Events:        []api.CatalogEventDescriptor{},
 	}, nil
+}
+
+// resolveSurgicalSchemaDefinitions fetches reusable schema_definitions once per (serviceID, version)
+// strictly for service versions whose fetched operations reference external `#/$defs/<Name>` definitions.
+func resolveSurgicalSchemaDefinitions(
+	client surgicalSyncClient,
+	resolvedBySlug map[string]resolvedSurgicalService,
+	refs []surgicalOperationRef,
+	details []*api.ServiceOperationDetail,
+) map[resolvedSurgicalService]map[string]api.ServiceRuntimeSchemaContract {
+	neededByTarget := make(map[resolvedSurgicalService][]string)
+	var orderedTargets []resolvedSurgicalService
+	for i, ref := range refs {
+		opRefs := collectOperationUnresolvedDefRefs(details[i])
+		// Skip service versions whose operations contain only inline schemas so zero extra GraphQL queries run.
+		if len(opRefs) == 0 {
+			continue
+		}
+		target := resolvedBySlug[ref.ServiceSlug]
+		// Record each distinct (serviceID, version) once in deterministic ref order.
+		if _, seen := neededByTarget[target]; !seen {
+			orderedTargets = append(orderedTargets, target)
+		}
+		neededByTarget[target] = append(neededByTarget[target], opRefs...)
+	}
+	// Return immediately when no fetched operation references shared component definitions.
+	if len(orderedTargets) == 0 {
+		return nil
+	}
+
+	defsByTarget := make(map[resolvedSurgicalService]map[string]api.ServiceRuntimeSchemaContract, len(orderedTargets))
+	for _, target := range orderedTargets {
+		defs := loadServiceVersionSchemaDefinitions(client, target.serviceID, target.version, neededByTarget[target])
+		// Store non-empty definition dictionaries for descriptor construction.
+		if len(defs) > 0 {
+			defsByTarget[target] = defs
+		}
+	}
+	return defsByTarget
+}
+
+// loadServiceVersionSchemaDefinitions loads shared definitions for one (serviceID, version) via serviceRuntimeContracts,
+// falling back to getServiceComponent for any direct or transitive definition absent from the runtime snapshot.
+func loadServiceVersionSchemaDefinitions(
+	client surgicalSyncClient,
+	serviceID string,
+	version string,
+	initialNames []string,
+) map[string]api.ServiceRuntimeSchemaContract {
+	defs, err := client.GetServiceSchemaDefinitions(serviceID, version)
+	// Initialize an empty map when runtime contract lookup is unavailable so per-component fallback can still populate refs.
+	if err != nil || defs == nil {
+		defs = make(map[string]api.ServiceRuntimeSchemaContract)
+	}
+	queue := append([]string(nil), initialNames...)
+	visited := make(map[string]bool, len(queue))
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		// Visit each referenced component name at most once so cyclic schemas terminate deterministically.
+		if name == "" || visited[name] {
+			continue
+		}
+		visited[name] = true
+		// Traverse already-fetched shared definitions to discover any transitive component references that also need fallback resolution.
+		if existing, ok := defs[name]; ok {
+			if decoded := decodeSharedSchemaDefinition(&existing); decoded != nil {
+				queue = append(queue, collectSharedDefRefs(decoded)...)
+			}
+			continue
+		}
+		rawSchema, compErr := client.GetServiceComponentSchema(serviceID, version, name)
+		// Unresolvable component names are left omitted so cataloggen degrades them safely to unknown.
+		if compErr != nil || len(rawSchema) == 0 {
+			continue
+		}
+		contract := api.ServiceRuntimeSchemaContract{Raw: rawSchema}
+		defs[name] = contract
+		// Enqueue any transitive component references inside the fallback component schema.
+		if decoded := decodeSharedSchemaDefinition(&contract); decoded != nil {
+			queue = append(queue, collectSharedDefRefs(decoded)...)
+		}
+	}
+	return defs
+}
+
+// collectOperationUnresolvedDefRefs returns all `#/$defs/<Name>` names referenced by detail's primary request or response schemas
+// that are not already satisfied by local `$defs` embedded directly on that schema.
+func collectOperationUnresolvedDefRefs(detail *api.ServiceOperationDetail) []string {
+	// Nil operation details carry no schemas to inspect.
+	if detail == nil {
+		return nil
+	}
+	var unresolved []string
+	// Check primary request representation schema for external definition references.
+	if detail.RequestContent != nil {
+		if rep := selectPrimaryRequestRepresentation(detail.RequestContent); rep != nil {
+			if reqSchema := representationSchemaToJSONSchema(rep.Schema, rep.ItemSchema); reqSchema != nil {
+				unresolved = append(unresolved, unresolvedDefRefsInRoot(reqSchema)...)
+			}
+		}
+	}
+	// Check primary success response representation schema for external definition references.
+	if resp := selectPrimarySuccessResponse(detail.Responses); resp != nil {
+		if rep := selectPrimaryResponseRepresentation(resp); rep != nil {
+			if respSchema := representationSchemaToJSONSchema(rep.Schema, rep.ItemSchema); respSchema != nil {
+				unresolved = append(unresolved, unresolvedDefRefsInRoot(respSchema)...)
+			}
+		}
+	}
+	return unresolved
+}
+
+// unresolvedDefRefsInRoot returns `#/$defs/<Name>` references in root that are absent from root["$defs"].
+func unresolvedDefRefsInRoot(root map[string]any) []string {
+	localDefs, _ := root["$defs"].(map[string]any)
+	refs := collectSharedDefRefs(root)
+	var missing []string
+	for _, name := range refs {
+		// Inspect local definitions transitively when present; only request remote lookup for missing names.
+		if localDef, exists := localDefs[name]; exists {
+			for _, nested := range collectSharedDefRefs(localDef) {
+				if _, nestedLocal := localDefs[nested]; !nestedLocal {
+					missing = append(missing, nested)
+				}
+			}
+			continue
+		}
+		missing = append(missing, name)
+	}
+	return missing
 }
 
 // resolveSurgicalServices maps every unique service slug in refs to its enabled workspace service ID and active version.
@@ -862,8 +1029,9 @@ func resolveSurgicalServices(services []api.WorkspaceService, refs []surgicalOpe
 			return nil, fmt.Errorf("service %q has no active non-deprecated enabled versions in this workspace", ref.ServiceSlug)
 		}
 		resolved[ref.ServiceSlug] = resolvedSurgicalService{
-			serviceID: svc.ServiceID,
-			version:   version,
+			serviceID:        svc.ServiceID,
+			serviceVersionID: workspaceServiceVersionID(svc, version),
+			version:          version,
 		}
 	}
 	return resolved, nil
@@ -923,12 +1091,19 @@ func mergeSurgicalDescriptorsIntoFile(descriptors []api.CatalogOperationDescript
 	return written, nil
 }
 
-// catalogDescriptorFromOperationDetail converts a Registry ServiceOperationDetail into a flat CatalogOperationDescriptor.
-func catalogDescriptorFromOperationDetail(serviceSlug string, detail *api.ServiceOperationDetail) api.CatalogOperationDescriptor {
-	inputSchema, inputOptional := buildSurgicalInputSchema(detail)
-	outputSchema := buildSurgicalOutputSchema(detail)
+// catalogDescriptorFromOperationDetail converts a ServiceOperationDetail into a surface-qualified
+// CatalogOperationDescriptor (`<service>:<op>`, `<service>/mcp:<op>`, or `<service>/a2a:<action>`)
+// with Target kept on base serviceSlug and transitively referenced shared definitions attached under "$defs".
+func catalogDescriptorFromOperationDetail(
+	serviceSlug string,
+	surface string,
+	detail *api.ServiceOperationDetail,
+	sharedDefs map[string]api.ServiceRuntimeSchemaContract,
+) api.CatalogOperationDescriptor {
+	inputSchema, inputOptional := buildSurgicalInputSchemaWithDefs(detail, sharedDefs)
+	outputSchema := buildSurgicalOutputSchemaWithDefs(detail, sharedDefs)
 	return api.CatalogOperationDescriptor{
-		Operation:     serviceSlug + ":" + detail.Name,
+		Operation:     configfile.FormatOperationTarget(serviceSlug, surface) + ":" + detail.Name,
 		Kind:          "service",
 		Target:        serviceSlug,
 		Version:       detail.Version,
@@ -939,15 +1114,32 @@ func catalogDescriptorFromOperationDetail(serviceSlug string, detail *api.Servic
 	}
 }
 
-// buildSurgicalInputSchema merges operation parameters and primary request-body projection properties
-// into Fused's flat operation input JSON Schema.
+// buildSurgicalInputSchema merges operation parameters and primary request-body properties into Fused's flat operation input JSON Schema.
 func buildSurgicalInputSchema(detail *api.ServiceOperationDetail) (map[string]any, *bool) {
+	return buildSurgicalInputSchemaWithDefs(detail, nil)
+}
+
+// mergedRequestBodyMeta captures local $defs and explicit open-dictionary metadata extracted while flattening RequestContent.
+type mergedRequestBodyMeta struct {
+	localDefs                  map[string]any
+	preservedAdditionalProps   any
+	hasOpenAdditionalProps     bool
+	openAdditionalBodyRequired bool
+}
+
+// buildSurgicalInputSchemaWithDefs merges operation parameters and request-body properties into Fused's flat input JSON Schema
+// and attaches any transitively referenced shared definitions under "$defs".
+func buildSurgicalInputSchemaWithDefs(
+	detail *api.ServiceOperationDetail,
+	sharedDefs map[string]api.ServiceRuntimeSchemaContract,
+) (map[string]any, *bool) {
 	properties := make(map[string]any)
 	requiredSet := make(map[string]bool)
+	var bodyMeta mergedRequestBodyMeta
 
-	// Merge request body schema projection first so rich object schemas are preserved alongside scalar params.
+	// Merge request body schema first so rich object schemas and $ref-backed request bodies flatten cleanly alongside scalar params.
 	if detail.RequestContent != nil {
-		mergeRequestContentIntoInput(detail.RequestContent, properties, requiredSet)
+		bodyMeta = mergeRequestContentIntoInputWithDefs(detail.RequestContent, sharedDefs, len(detail.Parameters) == 0, properties, requiredSet)
 	}
 	for _, param := range detail.Parameters {
 		name := strings.TrimSpace(param.Name)
@@ -965,7 +1157,23 @@ func buildSurgicalInputSchema(detail *api.ServiceOperationDetail) (map[string]an
 		}
 	}
 
-	// Operations taking neither parameters nor request body emit an optional empty closed object schema.
+	// Preserve free-form open dictionary bodies (additionalProperties: true or schema) when no named properties exist.
+	if len(properties) == 0 && bodyMeta.hasOpenAdditionalProps {
+		openSchema := map[string]any{
+			"type":                 "object",
+			"additionalProperties": bodyMeta.preservedAdditionalProps,
+		}
+		// Copy any local $defs hoisted from the body schema before attaching shared definitions.
+		if len(bodyMeta.localDefs) > 0 {
+			openSchema["$defs"] = cloneStringAnyMap(bodyMeta.localDefs)
+		}
+		attachSharedSchemaDefinitions(openSchema, sharedDefs)
+		opt := !bodyMeta.openAdditionalBodyRequired
+		return openSchema, &opt
+	}
+
+	// Operations taking zero parameters and zero body properties (including 0-arg GraphQL queries and 0-arg MCP tools)
+	// emit an optional empty closed object schema.
 	if len(properties) == 0 {
 		optTrue := true
 		return map[string]any{
@@ -978,6 +1186,16 @@ func buildSurgicalInputSchema(detail *api.ServiceOperationDetail) (map[string]an
 		"type":       "object",
 		"properties": properties,
 	}
+	// Preserve open-object index signatures when a parameterless object body also permits arbitrary extra keys.
+	if bodyMeta.hasOpenAdditionalProps {
+		schema["additionalProperties"] = bodyMeta.preservedAdditionalProps
+	}
+	// Carry forward local $defs from a flattened body schema before resolving shared definitions.
+	if len(bodyMeta.localDefs) > 0 {
+		schema["$defs"] = cloneStringAnyMap(bodyMeta.localDefs)
+	}
+	attachSharedSchemaDefinitions(schema, sharedDefs)
+
 	// Mark input required only when at least one flat input property is required.
 	if len(requiredSet) > 0 {
 		reqKeys := make([]string, 0, len(requiredSet))
@@ -1000,45 +1218,84 @@ func buildSurgicalInputSchema(detail *api.ServiceOperationDetail) (map[string]an
 // mergeRequestContentIntoInput flattens object request-body properties directly into properties or wraps
 // non-object payloads under PayloadParameter (defaulting to "body").
 func mergeRequestContentIntoInput(content *api.ServiceRuntimeRequestContent, properties map[string]any, requiredSet map[string]bool) {
+	_ = mergeRequestContentIntoInputWithDefs(content, nil, true, properties, requiredSet)
+}
+
+// mergeRequestContentIntoInputWithDefs flattens inline or $ref-backed object request bodies into properties,
+// treats empty 0-property object schemas (such as 0-arg GraphQL queries and 0-arg MCP tools) as empty flat inputs,
+// and wraps non-object or explicitly named payloads under PayloadParameter (defaulting to "body").
+func mergeRequestContentIntoInputWithDefs(
+	content *api.ServiceRuntimeRequestContent,
+	sharedDefs map[string]api.ServiceRuntimeSchemaContract,
+	hasNoParams bool,
+	properties map[string]any,
+	requiredSet map[string]bool,
+) mergedRequestBodyMeta {
+	var meta mergedRequestBodyMeta
+	// Guard against nil request content contracts.
+	if content == nil {
+		return meta
+	}
+	payloadParam := strings.TrimSpace(content.PayloadParameter)
 	rep := selectPrimaryRequestRepresentation(content)
-	// Skip body merging when no representation declares a schema projection.
+	// Skip body merging when no representation exists on the request contract.
 	if rep == nil {
-		return
+		return meta
 	}
 	bodySchema := representationSchemaToJSONSchema(rep.Schema, rep.ItemSchema)
-	// Fall back to a payload parameter placeholder when a representation has no structured projection.
-	if bodySchema == nil {
-		return
+	// Explicitly named payload parameters always wrap their schema under payloadParam.
+	if payloadParam != "" {
+		// Fall back to a generic object schema only when an explicitly named payload omitted a schema.
+		if bodySchema == nil {
+			bodySchema = map[string]any{"type": "object"}
+		} else {
+			bodySchema, meta.localDefs = hoistLocalSchemaDefs(bodySchema, meta.localDefs)
+		}
+		properties[payloadParam] = bodySchema
+		// Mark the named payload parameter required when the request content contract requires a body.
+		if content.Required {
+			requiredSet[payloadParam] = true
+		}
+		return meta
 	}
-	// Flatten object-shaped body properties directly into the top-level flat operation input object.
-	if bodyProps, ok := bodySchema["properties"].(map[string]any); ok && len(bodyProps) > 0 {
-		for propName, propSchema := range bodyProps {
-			properties[propName] = propSchema
+	// Representations without a schema (such as 0-argument GraphQL queries) contribute zero flat input fields.
+	if bodySchema == nil {
+		return meta
+	}
+	bodySchema, meta.localDefs = hoistLocalSchemaDefs(bodySchema, meta.localDefs)
+	effectiveBody := resolveFlattenableBodySchema(bodySchema, meta.localDefs, sharedDefs)
+	// Flatten object-shaped request bodies (including 0-property MCP inputSchema: {type:"object", properties:{}}) directly into flat input.
+	if isObjectJSONSchema(effectiveBody) {
+		effectiveBody, meta.localDefs = hoistLocalSchemaDefs(effectiveBody, meta.localDefs)
+		// Copy declared object properties into the top-level flat input map.
+		if bodyProps, ok := effectiveBody["properties"].(map[string]any); ok {
+			for propName, propSchema := range bodyProps {
+				properties[propName] = propSchema
+			}
 		}
 		// Promote body-required properties to top-level required fields when the request body itself is required.
 		if content.Required {
-			// Copy each required property name declared on the body object projection.
-			if rawReq, ok := bodySchema["required"].([]any); ok {
-				for _, item := range rawReq {
-					// Admit only valid string property names from the projection required list.
-					if name, isStr := item.(string); isStr && name != "" {
-						requiredSet[name] = true
-					}
-				}
+			for _, name := range extractSchemaRequiredNames(effectiveBody["required"]) {
+				requiredSet[name] = true
 			}
 		}
-		return
+		// Preserve explicit open additionalProperties (true or value schema) on parameterless operations.
+		if hasNoParams {
+			if addl, exists := effectiveBody["additionalProperties"]; exists && !isExplicitFalseBool(addl) {
+				meta.preservedAdditionalProps = addl
+				meta.hasOpenAdditionalProps = true
+				meta.openAdditionalBodyRequired = content.Required
+			}
+		}
+		return meta
 	}
-	payloadParam := strings.TrimSpace(content.PayloadParameter)
-	// Default non-object body wrapper parameter to "body" to match Engine request mapping.
-	if payloadParam == "" {
-		payloadParam = "body"
-	}
-	properties[payloadParam] = bodySchema
-	// Mark the payload parameter required when the request content contract requires a body.
+	// Wrap non-object payloads (arrays, primitives, or unresolved non-object $refs) under "body".
+	properties["body"] = bodySchema
+	// Mark "body" required when the non-object request content contract requires a body.
 	if content.Required {
-		requiredSet[payloadParam] = true
+		requiredSet["body"] = true
 	}
+	return meta
 }
 
 // selectPrimaryRequestRepresentation picks the authoritative request media representation using
@@ -1077,8 +1334,17 @@ func selectPrimaryRequestRepresentation(content *api.ServiceRuntimeRequestConten
 	return nil
 }
 
-// buildSurgicalOutputSchema converts the primary 2xx (or default) response schema projection to JSON Schema.
+// buildSurgicalOutputSchema converts the primary 2xx (or default) response schema to JSON Schema.
 func buildSurgicalOutputSchema(detail *api.ServiceOperationDetail) map[string]any {
+	return buildSurgicalOutputSchemaWithDefs(detail, nil)
+}
+
+// buildSurgicalOutputSchemaWithDefs converts the primary 2xx (or default) response schema to JSON Schema
+// and attaches any transitively referenced shared definitions under "$defs".
+func buildSurgicalOutputSchemaWithDefs(
+	detail *api.ServiceOperationDetail,
+	sharedDefs map[string]api.ServiceRuntimeSchemaContract,
+) map[string]any {
 	resp := selectPrimarySuccessResponse(detail.Responses)
 	// Return nil (rendered as unknown) when no success response contract exists.
 	if resp == nil {
@@ -1089,7 +1355,12 @@ func buildSurgicalOutputSchema(detail *api.ServiceOperationDetail) map[string]an
 	if rep == nil {
 		return nil
 	}
-	return representationSchemaToJSONSchema(rep.Schema, rep.ItemSchema)
+	outSchema := representationSchemaToJSONSchema(rep.Schema, rep.ItemSchema)
+	// Attach transitive shared definitions when a valid response schema is present.
+	if outSchema != nil {
+		attachSharedSchemaDefinitions(outSchema, sharedDefs)
+	}
+	return outSchema
 }
 
 // selectPrimarySuccessResponse picks the primary 2xx response contract (preferring numeric 2xx ascending,
@@ -1159,26 +1430,106 @@ func selectPrimaryResponseRepresentation(resp *api.ServiceRuntimeResponseContrac
 	return nil
 }
 
-// representationSchemaToJSONSchema converts a representation's Registry schema projection (never raw) into JSON Schema.
+// representationSchemaToJSONSchema converts a representation's Registry SchemaContract into JSON Schema,
+// preferring SchemaContract.Raw (with normalized #/$defs/ pointers) and falling back to SchemaContract.Projection.
 func representationSchemaToJSONSchema(schema, itemSchema *api.ServiceRuntimeSchemaContract) map[string]any {
-	// Prefer primary schema projection over streaming item schema when present.
+	// Prefer primary schema contract over streaming item schema when present.
 	if schema != nil {
-		// Consume strictly the Registry-owned runtime projection, never reinterpreting raw schema bytes.
-		if converted := runtimeSchemaToJSONSchema(schema.Projection, 0); converted != nil {
+		// Decode Raw JSON Schema when available, otherwise fall back to Projection (including $ref).
+		if converted := schemaContractToJSONSchema(schema); converted != nil {
 			return converted
 		}
 	}
-	// Wrap item_schema projections (such as JSON Lines or SSE item contracts) as an array of items.
+	// Wrap item_schema contracts (such as JSON Lines or SSE item contracts) as an array of items.
 	if itemSchema != nil {
-		// Consume strictly the Registry-owned item schema projection.
-		if elem := runtimeSchemaToJSONSchema(itemSchema.Projection, 0); elem != nil {
-			return map[string]any{
+		// Decode item schema contract and hoist any local $defs to the outer array root so pointers stay valid.
+		if elem := schemaContractToJSONSchema(itemSchema); elem != nil {
+			elemClean, hoisted := hoistLocalSchemaDefs(elem, nil)
+			arr := map[string]any{
 				"type":  "array",
-				"items": elem,
+				"items": elemClean,
 			}
+			// Preserve hoisted local $defs at the root of the array schema.
+			if len(hoisted) > 0 {
+				arr["$defs"] = hoisted
+			}
+			return arr
 		}
 	}
 	return nil
+}
+
+// schemaContractToJSONSchema converts a ServiceRuntimeSchemaContract to a JSON Schema map,
+// preferring Raw (rewriting "#/components/schemas/<Name>" to "#/$defs/<Name>") and falling back to Projection.
+func schemaContractToJSONSchema(contract *api.ServiceRuntimeSchemaContract) map[string]any {
+	// Nil contracts carry no schema structure.
+	if contract == nil {
+		return nil
+	}
+	// Prefer SchemaContract.Raw when present so enums, consts, combinators, nullability, and $refs survive intact.
+	if len(contract.Raw) > 0 {
+		var rawObj map[string]any
+		// Use decoded Raw object whenever it unmarshals cleanly as a non-empty JSON Schema object.
+		if json.Unmarshal(contract.Raw, &rawObj) == nil && len(rawObj) > 0 {
+			if normalized, ok := normalizeRawJSONSchemaNode(rawObj, 0).(map[string]any); ok && len(normalized) > 0 {
+				return normalized
+			}
+		}
+	}
+	return runtimeSchemaToJSONSchema(contract.Projection, 0)
+}
+
+// normalizeSchemaRefPointer rewrites OpenAPI "#/components/schemas/<Name>" pointers onto canonical "#/$defs/<Name>".
+func normalizeSchemaRefPointer(ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	// Rewrite OpenAPI component pointers so all shared definitions resolve uniformly from root["$defs"].
+	if strings.HasPrefix(trimmed, "#/components/schemas/") {
+		return "#/$defs/" + strings.TrimPrefix(trimmed, "#/components/schemas/")
+	}
+	return trimmed
+}
+
+// normalizeRawJSONSchemaNode deep-copies a decoded JSON Schema value while rewriting "#/components/schemas/..." refs to "#/$defs/...".
+func normalizeRawJSONSchemaNode(node any, depth int) any {
+	// Bound recursion depth identically to runtimeSchemaToJSONSchema so pathological documents stay bounded.
+	if depth > maxSurgicalSchemaDepth+4 || node == nil {
+		return nil
+	}
+	// Normalize JSON objects and arrays recursively while passing primitive values through unchanged.
+	switch typed := node.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, val := range typed {
+			// Rewrite JSON Schema $ref string targets onto canonical #/$defs/<Name> pointers.
+			if key == "$ref" {
+				if refStr, isStr := val.(string); isStr {
+					out["$ref"] = normalizeSchemaRefPointer(refStr)
+					continue
+				}
+			}
+			// Normalize property/definition maps value-by-value without treating user property names as JSON Schema keywords.
+			if key == "properties" || key == "$defs" || key == "definitions" {
+				if subMap, isMap := val.(map[string]any); isMap {
+					normSub := make(map[string]any, len(subMap))
+					for subKey, subVal := range subMap {
+						normSub[subKey] = normalizeRawJSONSchemaNode(subVal, depth+1)
+					}
+					out[key] = normSub
+					continue
+				}
+			}
+			out[key] = normalizeRawJSONSchemaNode(val, depth+1)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, elem := range typed {
+			out[i] = normalizeRawJSONSchemaNode(elem, depth+1)
+		}
+		return out
+	default:
+		return node
+	}
 }
 
 // runtimeSchemaToJSONSchema recursively translates a Registry ServiceRuntimeSchema projection into a JSON Schema map.
@@ -1187,14 +1538,23 @@ func runtimeSchemaToJSONSchema(schema api.ServiceRuntimeSchema, depth int) map[s
 	if depth > maxSurgicalSchemaDepth {
 		return nil
 	}
-	// Treat completely empty projection structs as unconstrained (unknown).
-	if schema.Type == "" && len(schema.Properties) == 0 && schema.Items == nil && schema.AdditionalProperties == nil && len(schema.Required) == 0 {
+	ref := normalizeSchemaRefPointer(schema.Ref)
+	// Treat completely empty projection structs (including no $ref) as unconstrained (unknown).
+	if ref == "" && schema.Type == "" && len(schema.Properties) == 0 && schema.Items == nil && schema.AdditionalProperties == nil && len(schema.Required) == 0 {
 		return nil
 	}
 	out := make(map[string]any)
+	// Emit normalized local $ref pointer when projected so named GraphQL/OpenAPI types resolve via $defs.
+	if ref != "" {
+		out["$ref"] = ref
+	}
 	// Preserve explicit JSON Schema primitive/composite type when supplied.
 	if schema.Type != "" {
 		out["type"] = schema.Type
+	}
+	// Preserve optional JSON Schema format annotations when supplied.
+	if schema.Format != "" {
+		out["format"] = schema.Format
 	}
 	// Convert nested object properties recursively.
 	if len(schema.Properties) > 0 {
@@ -1208,8 +1568,8 @@ func runtimeSchemaToJSONSchema(schema api.ServiceRuntimeSchema, depth int) map[s
 			props[key] = child
 		}
 		out["properties"] = props
-		// Infer object type when properties exist on a projection omitting explicit "type".
-		if schema.Type == "" {
+		// Infer object type when properties exist on a projection omitting explicit "type" and "$ref".
+		if schema.Type == "" && ref == "" {
 			out["type"] = "object"
 		}
 	}
@@ -1231,8 +1591,8 @@ func runtimeSchemaToJSONSchema(schema api.ServiceRuntimeSchema, depth int) map[s
 			itemSchema = map[string]any{}
 		}
 		out["items"] = itemSchema
-		// Infer array type when items exist on a projection omitting explicit "type".
-		if schema.Type == "" {
+		// Infer array type when items exist on a projection omitting explicit "type" and "$ref".
+		if schema.Type == "" && ref == "" {
 			out["type"] = "array"
 		}
 	}
@@ -1247,6 +1607,267 @@ func runtimeSchemaToJSONSchema(schema api.ServiceRuntimeSchema, depth int) map[s
 		}
 	}
 	return out
+}
+
+// isObjectJSONSchema reports whether a JSON Schema map describes an object schema eligible for flat-input property merging.
+func isObjectJSONSchema(schema map[string]any) bool {
+	// Nil schemas cannot represent object payloads.
+	if schema == nil {
+		return false
+	}
+	// Explicit type == "object" always identifies an object schema even when properties is empty or omitted.
+	if typ, ok := schema["type"].(string); ok && typ == "object" {
+		return true
+	}
+	// Reject schemas declaring an explicit non-object scalar or array type.
+	if typ, hasType := schema["type"].(string); hasType && typ != "" && typ != "object" {
+		return false
+	}
+	// Combinators, enums, consts, or unresolved $refs without type:"object" are not plain flattenable object schemas.
+	if _, hasRef := schema["$ref"]; hasRef {
+		return false
+	}
+	if _, hasProps := schema["properties"]; hasProps {
+		return true
+	}
+	_, hasAddl := schema["additionalProperties"]
+	return hasAddl
+}
+
+// isExplicitFalseBool reports whether v is the boolean literal false.
+func isExplicitFalseBool(v any) bool {
+	flag, ok := v.(bool)
+	return ok && !flag
+}
+
+// hoistLocalSchemaDefs extracts any top-level "$defs" map from schema into dst and returns a shallow copy without "$defs".
+func hoistLocalSchemaDefs(schema map[string]any, dst map[string]any) (map[string]any, map[string]any) {
+	defs, ok := schema["$defs"].(map[string]any)
+	// Return schema unchanged when no local "$defs" block is attached.
+	if !ok || len(defs) == 0 {
+		return schema, dst
+	}
+	if dst == nil {
+		dst = make(map[string]any, len(defs))
+	}
+	for k, v := range defs {
+		// Preserve earlier local definitions if multiple layers carried the same key.
+		if _, exists := dst[k]; !exists {
+			dst[k] = v
+		}
+	}
+	cleaned := make(map[string]any, len(schema)-1)
+	for k, v := range schema {
+		// Strip nested "$defs" because cataloggen resolves "#/$defs/..." strictly from the root schema.
+		if k == "$defs" {
+			continue
+		}
+		cleaned[k] = v
+	}
+	return cleaned, dst
+}
+
+// cloneStringAnyMap returns a shallow copy of src.
+func cloneStringAnyMap(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+// resolveFlattenableBodySchema follows root "#/$defs/<Name>" references so $ref-backed request body objects
+// flatten identically to inline object schemas.
+func resolveFlattenableBodySchema(
+	bodySchema map[string]any,
+	localDefs map[string]any,
+	sharedDefs map[string]api.ServiceRuntimeSchemaContract,
+) map[string]any {
+	current := bodySchema
+	visited := make(map[string]bool)
+	for current != nil && !isObjectJSONSchema(current) {
+		ref, ok := current["$ref"].(string)
+		// Stop traversal when the current root is not a canonical #/$defs/ reference.
+		if !ok || !strings.HasPrefix(ref, "#/$defs/") {
+			return bodySchema
+		}
+		defName := extractSharedDefName(ref)
+		// Guard against empty tokens or cyclic root $ref chains.
+		if defName == "" || visited[defName] {
+			return bodySchema
+		}
+		visited[defName] = true
+		// Prefer local $defs on the request body document before consulting service-wide shared definitions.
+		if localTarget, isMap := localDefs[defName].(map[string]any); isMap && localTarget != nil {
+			current = localTarget
+			continue
+		}
+		// Stop when no shared definition dictionary entry matches defName.
+		if len(sharedDefs) == 0 {
+			return bodySchema
+		}
+		defContract, exists := sharedDefs[defName]
+		if !exists {
+			return bodySchema
+		}
+		current = schemaContractToJSONSchema(&defContract)
+	}
+	// Return the resolved object schema when found, otherwise keep the original root schema.
+	if isObjectJSONSchema(current) {
+		return current
+	}
+	return bodySchema
+}
+
+// extractSchemaRequiredNames normalizes JSON Schema "required" lists from either []string or []any.
+func extractSchemaRequiredNames(raw any) []string {
+	// Accept both Go string slices and JSON-decoded []any arrays.
+	switch list := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			// Skip blank property names defensively.
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			// Admit only non-empty string entries from JSON arrays.
+			if str, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(str); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// attachSharedSchemaDefinitions transitively attaches referenced sharedDefs entries onto schema["$defs"]
+// whenever schema references "#/$defs/<Name>".
+func attachSharedSchemaDefinitions(
+	schema map[string]any,
+	sharedDefs map[string]api.ServiceRuntimeSchemaContract,
+) {
+	// Nothing to attach when the root schema is nil.
+	if schema == nil {
+		return
+	}
+	queue := collectSharedDefRefs(schema)
+	// Avoid attaching an unused "$defs" key when the schema makes zero "#/$defs/" references.
+	if len(queue) == 0 {
+		return
+	}
+	defsMap := make(map[string]any)
+	// Preserve any local "$defs" entries already present on the root schema.
+	if existing, ok := schema["$defs"].(map[string]any); ok {
+		for k, v := range existing {
+			defsMap[k] = v
+		}
+	}
+	visited := make(map[string]bool, len(queue))
+	added := false
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		// Visit each definition name at most once so recursive schemas terminate cleanly.
+		if name == "" || visited[name] {
+			continue
+		}
+		visited[name] = true
+		// Keep local definitions authoritative while still scanning them for transitive shared references.
+		if localDef, exists := defsMap[name]; exists {
+			queue = append(queue, collectSharedDefRefs(localDef)...)
+			continue
+		}
+		// Skip remote lookup when no shared definitions were loaded for this service version.
+		if len(sharedDefs) == 0 {
+			continue
+		}
+		defContract, exists := sharedDefs[name]
+		// Ignore unknown definition names without inventing placeholder schemas.
+		if !exists {
+			continue
+		}
+		defValue := decodeSharedSchemaDefinition(&defContract)
+		// Skip empty or unparseable definition contracts defensively.
+		if defValue == nil {
+			continue
+		}
+		defsMap[name] = defValue
+		added = true
+		queue = append(queue, collectSharedDefRefs(defValue)...)
+	}
+	// Attach "$defs" whenever shared definitions were resolved or local definitions already existed.
+	if added || len(defsMap) > 0 {
+		schema["$defs"] = defsMap
+	}
+}
+
+// decodeSharedSchemaDefinition decodes a shared ServiceRuntimeSchemaContract into a normalized JSON Schema map or boolean schema.
+func decodeSharedSchemaDefinition(contract *api.ServiceRuntimeSchemaContract) any {
+	// Prefer object schema decoding (Raw with normalized refs, or Projection).
+	if obj := schemaContractToJSONSchema(contract); obj != nil {
+		return obj
+	}
+	// Support valid boolean JSON Schemas (true/false) in shared dictionaries when present in Raw.
+	if contract != nil && len(contract.Raw) > 0 {
+		var b bool
+		if json.Unmarshal(contract.Raw, &b) == nil {
+			return b
+		}
+	}
+	return nil
+}
+
+// collectSharedDefRefs recursively collects all "#/$defs/<Name>" target names referenced inside node (excluding root "$defs" entries).
+func collectSharedDefRefs(node any) []string {
+	var refs []string
+	// Traverse JSON Schema maps and slices while ignoring scalar values.
+	switch typed := node.(type) {
+	case map[string]any:
+		// Extract the referenced definition name whenever "$ref" targets "#/$defs/...".
+		if refStr, ok := typed["$ref"].(string); ok {
+			normalized := normalizeSchemaRefPointer(refStr)
+			if strings.HasPrefix(normalized, "#/$defs/") {
+				if name := extractSharedDefName(normalized); name != "" {
+					refs = append(refs, name)
+				}
+			}
+		}
+		for key, child := range typed {
+			// Skip already-attached "$defs" buckets; attachSharedSchemaDefinitions scans referenced entries explicitly.
+			if key == "$defs" {
+				continue
+			}
+			refs = append(refs, collectSharedDefRefs(child)...)
+		}
+	case []any:
+		for _, item := range typed {
+			refs = append(refs, collectSharedDefRefs(item)...)
+		}
+	}
+	return refs
+}
+
+// extractSharedDefName extracts and RFC-6901-unescapes the top-level definition key from a "#/$defs/<Name>[/...]" pointer.
+func extractSharedDefName(ref string) string {
+	// Accept only canonical local shared-definition pointers.
+	if !strings.HasPrefix(ref, "#/$defs/") {
+		return ""
+	}
+	rest := strings.TrimPrefix(ref, "#/$defs/")
+	token, _, _ := strings.Cut(rest, "/")
+	// Empty tokens cannot identify a definition dictionary key.
+	if token == "" {
+		return ""
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")
 }
 
 // parameterTypeToJSONSchema maps an OpenAPI parameter type string onto a safe JSON Schema node.

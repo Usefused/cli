@@ -15,7 +15,7 @@ func TestEveryServiceFlagSharesTheMultiSelectorContract(t *testing.T) {
 		"fused-cli bucket set":                           true,
 		"fused-cli grant approve":                        true,
 		"fused-cli grant reject":                         true,
-		"fused-cli grant revoke-approval":                true,
+		"fused-cli grant revoke":                         true,
 		"fused-cli workspace team access operation list": true,
 	}
 	found := make([]string, 0)

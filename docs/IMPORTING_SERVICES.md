@@ -29,7 +29,13 @@ fused-cli service apply acme-billing
 and `headers` overlays into ImportOverlay v2 JSON without mutating Registry or
 Engine. `service apply` imports the primary contract first, attaches declared
 `a2a`/`mcp` surfaces onto the exact Registry version returned, and activates the
-service in your workspace. See [Config as code](CONFIG_AS_CODE.md) and the
+service in your workspace. For auth-gated or OAuth remote MCP servers and A2A
+agents, set `discovery: { skip: true }` in `fused/services/<name>.ts` to
+register the endpoint without credentials at definition time (or
+`discovery: { secret: "<secret-name>", bucket?: "<bucket>" }` for authenticated
+static discovery), then sync bucket-scoped MCP catalogs in Engine. Imported MCP
+operations are always addressed as `<service>/mcp:<operation>` (zero `mcp_`
+prefixing) and A2A actions as `<service>/a2a:<action>`. See [Config as code](CONFIG_AS_CODE.md) and the
 bundled `fused-workspace` skill for `service(...)`, `ownerTeam`, `usePii(...)`,
 and `cache`.
 

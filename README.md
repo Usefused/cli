@@ -59,29 +59,19 @@ fused-cli service apply acme-billing
 
 ### 3. Create an Execution Grant, mint tokens, and sync typed definitions
 
-Scaffold a declarative Execution Grant at `fused/grants/<grant-name>.ts` (or create one directly via `fused-cli grant create`), bind a credential bucket and explicit operation allowlist, and apply it:
+Browse available `<service>:<operation>`, `<service>/mcp:<operation>` (zero `mcp_` prefixing), `<service>/a2a:<action>`, and `<app>:<function>` IDs interactively with `fused-cli find` (or `fused-cli find --grant <name>` to include bucket-synced MCP catalogs), scaffold a declarative Execution Grant at `fused/grants/<grant-name>.ts`, bind a credential bucket and explicit operation allowlist, and apply it:
 
 ```bash
+fused-cli find
 fused-cli grant init billing-worker \
   --bucket default \
   --allow hubspot:getContact \
-  --allow stripe:listInvoices \
-  --allow-developer-mint
+  --allow stripe:listInvoices
 fused-cli grant plan billing-worker
 fused-cli grant apply billing-worker
 ```
 
-Or create the Grant imperatively in one command:
-
-```bash
-fused-cli grant create billing-worker \
-  --bucket default \
-  --allow hubspot:getContact \
-  --allow stripe:listInvoices \
-  --allow-developer-mint
-```
-
-Generate typed local catalog declarations for `@fused/runtime` (TypeScript, Python, or Go) directly from the Grant with zero static secrets, and mint a short-lived local dev JWT (or pass `--static --name <label>` when break-glass static tokens are enabled on the Grant):
+Generate typed local catalog declarations for `@fused/runtime` (TypeScript, Python, or Go) directly from the Grant with zero static secrets, and mint a short-lived revocable opaque local dev token `fused-tok-...` (or pass `--static --name <label>` when break-glass static tokens are enabled on the Grant):
 
 ```bash
 fused-cli grant sync billing-worker --language typescript
@@ -98,14 +88,14 @@ fused-cli app init customer-brief --owner-team team-crm
 fused-cli app plan customer-brief
 fused-cli app apply customer-brief
 fused-cli app list
-fused-cli app versions list customer-brief
+fused-cli app show customer-brief@1.0.0
 ```
 
-Fused Apps never hardcode credentials or buckets—credentials and caller access are assigned via Execution Grants (`fused-cli grant init` / `fused/grants/*.ts` or `fused-cli grant create`). Authorize callers by granting only the app function (`--allow customer-brief:run`) plus a credential bucket; internal `fused.call(...)` operations remain private to the compiled app. See [Fused Apps](docs/UNIFIED_APPS.md) and [configuration and deployment](docs/CONFIG_AS_CODE.md).
+Fused Apps never hardcode credentials or buckets—credentials and caller access are assigned via Execution Grants (`fused-cli grant init` / `fused/grants/*.ts`). Authorize callers by granting only the app function (`--allow customer-brief:run`) plus a credential bucket; internal `fused.call(...)` operations remain private to the compiled app. See [Fused Apps](docs/UNIFIED_APPS.md) and [configuration and deployment](docs/CONFIG_AS_CODE.md).
 
 ### 5. Team ownership and per-operation access
 
-Declare `ownerTeam` directly in `fused/services/*.ts` (`fused-cli service init --owner-team <team-slug>`), `fused/apps/*.ts` (`fused-cli app init --owner-team <team-slug>`), and `fused/grants/*.ts` (`fused-cli grant init --owner-team <team-slug>`) so owning teams review and approve Grants targeting their resources (`fused-cli grant approvals|approve|reject|revoke-approval`). For narrow least-privilege delegation to a single provider operation instead of full service-wide access, manage Stage 1 per-operation team grants:
+Declare `ownerTeam` directly in `fused/services/*.ts` (`fused-cli service init --owner-team <team-slug>`), `fused/apps/*.ts` (`fused-cli app init --owner-team <team-slug>`), and `fused/grants/*.ts` (`fused-cli grant init --owner-team <team-slug>`) so owning teams review and approve Grants targeting their resources (`fused-cli grant show <grant> --approvals`, `fused-cli grant approve`, `fused-cli grant reject`, `fused-cli grant revoke <grant> --approval`). For narrow least-privilege delegation to a single provider operation instead of full service-wide access, manage Stage 1 per-operation team grants:
 
 ```bash
 fused-cli workspace team access operation grant platform billing rest:POST:/v1/charges

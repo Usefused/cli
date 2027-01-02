@@ -34,8 +34,7 @@ Grants. Initialization also installs local TypeScript declarations for
 when absent) so editors and tsc resolve @fused/unified-app offline. Pass
 --owner-team <team-slug> to emit declarative team ownership in
 export default app(...). Deploy with 'fused-cli app plan' and 'fused-cli app apply',
-then grant callers access to the app function with 'fused-cli grant init' or
-'fused-cli grant create'.`,
+then grant callers access to the app function with 'fused-cli grant init'.`,
 		Args: cobra.ExactArgs(1),
 		RunE: WithTelemetry("cli.app.init", func(cmd *cobra.Command, args []string) error {
 			defer resetLocalCommandFlags(cmd)
@@ -199,7 +198,6 @@ func renderCapabilityAppScaffold(name, version, ownerTeam, description, targetPa
 	}
 
 	// Engine permits `{ version, ownerTeam? }` in app(...); place description strictly on useFunction({ description, ... }).
-	// Bind `{ fused: _fused }` without `void fused;` so Engine's strict AST compiler accepts newly initialized Apps verbatim.
 	source := fmt.Sprintf(`import * as z from "zod/mini";
 import { app, useFunction } from "@fused/unified-app";
 
@@ -211,10 +209,10 @@ export default app(%s, %s, () => {
     input: z.object({}),
     output: z.object({ ok: z.boolean() }),
     idempotency: "off",
-    async execute(_input, { fused: _fused }) {
-      // Rename _fused to fused to call workspace services by "<service>:<operation>" ID:
+    async execute(_input, { fused }) {
+      // Call workspace services by "<service>:<operation>" ID:
       //   const result = await fused.call("service-name:operationName", { /* input */ });
-      // Find operations interactively:  fused-cli service operation find
+      // Find operations interactively:  fused-cli find
       // Sync IDE autocomplete types:    fused-cli app sync %s
       return { ok: true };
     },

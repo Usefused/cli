@@ -53,8 +53,7 @@ func TestFusedGrantSkillFrontmatterAndGuidance(t *testing.T) {
 	// Core Execution Grant workflows and SDK guidance must stay present in the skill body.
 	for _, want := range []string{
 		"fused-cli grant init",
-		"fused-cli grant export",
-		"fused-cli grant tokens",
+		"fused-cli grant show",
 		"fused-cli grant mint",
 		"trust.github",
 		"trust.k8s",
@@ -70,7 +69,7 @@ func TestFusedGrantSkillFrontmatterAndGuidance(t *testing.T) {
 		}
 	}
 	// Removed CLI commands must never appear in the skill.
-	for _, forbidden := range []string{"reissue-token", "grant substitute"} {
+	for _, forbidden := range []string{"reissue-token", "grant substitute", "grant create", "grant export", "grant bind-oidc", "grant unbind-oidc", "grant get", "grant tokens", "grant approvals", "grant revoke-token", "grant revoke-approval", "grant provider get"} {
 		if strings.Contains(content, forbidden) {
 			t.Errorf("fused-grant skill must not mention removed %q command", forbidden)
 		}

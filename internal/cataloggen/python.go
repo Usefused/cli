@@ -1133,7 +1133,7 @@ func writePythonStringTupleConstant(buf *bytes.Buffer, name string, values []str
 	buf.WriteString(")\n")
 }
 
-// writePythonClientClass emits FusedClient or AsyncFusedClient with overloaded .call(...) and .execute_raw(...) stubs.
+// writePythonClientClass emits FusedClient or AsyncFusedClient with overloaded .call(...) stubs returning ExecutionReceipt.
 func writePythonClientClass(buf *bytes.Buffer, className, baseClass string, isAsync bool, ops []pythonRenderedOp) {
 	buf.WriteString("class ")
 	buf.WriteString(className)
@@ -1141,26 +1141,20 @@ func writePythonClientClass(buf *bytes.Buffer, className, baseClass string, isAs
 	buf.WriteString(baseClass)
 	buf.WriteString("):\n")
 
-	// When zero operations exist, emit un-decorated fallback call and execute_raw methods (PEP 484 forbids lone @overload).
+	// When zero operations exist, emit an un-decorated fallback call method (PEP 484 forbids lone @overload).
 	if len(ops) == 0 {
-		writePythonClientMethod(buf, "call", isAsync, false, "str", "Any", true, "Any")
-		writePythonClientMethod(buf, "execute_raw", isAsync, false, "str", "Any", true, "fused_runtime.ExecutionReceipt[Any]")
+		writePythonClientMethod(buf, "call", isAsync, false, "str", "Any", true, "fused_runtime.ExecutionReceipt[Any]")
 		return
 	}
 	for _, op := range ops {
 		opAnnotation := "Literal[" + quotePythonString(op.operation) + "]"
-		writePythonClientMethod(buf, "call", isAsync, true, opAnnotation, op.inputType, op.inputOptional, op.outputType)
-	}
-	writePythonClientMethod(buf, "call", isAsync, true, "str", "Any", true, "Any")
-	for _, op := range ops {
-		opAnnotation := "Literal[" + quotePythonString(op.operation) + "]"
 		receiptReturn := "fused_runtime.ExecutionReceipt[" + op.outputType + "]"
-		writePythonClientMethod(buf, "execute_raw", isAsync, true, opAnnotation, op.inputType, op.inputOptional, receiptReturn)
+		writePythonClientMethod(buf, "call", isAsync, true, opAnnotation, op.inputType, op.inputOptional, receiptReturn)
 	}
-	writePythonClientMethod(buf, "execute_raw", isAsync, true, "str", "Any", true, "fused_runtime.ExecutionReceipt[Any]")
+	writePythonClientMethod(buf, "call", isAsync, true, "str", "Any", true, "fused_runtime.ExecutionReceipt[Any]")
 }
 
-// writePythonClientMethod writes one sync or async `call(...)` or `execute_raw(...)` signature block
+// writePythonClientMethod writes one sync or async `call(...)` signature block
 // matching the exact keyword-only parameter contract of fused_runtime.FusedClient / AsyncFusedClient.
 func writePythonClientMethod(buf *bytes.Buffer, methodName string, isAsync, withOverload bool, opAnnotation, inputType string, inputOptional bool, returnType string) {
 	// Prefix with @overload when multiple operation signatures are declared on the client class.

@@ -212,12 +212,12 @@ func ValidateGoCatalog(content []byte) error {
 	return nil
 }
 
-// writeGoWrapperFunc writes one typed wrapper delegating to fused.Call[In, Out].
+// writeGoWrapperFunc writes one typed wrapper delegating to fused.Call[In, Out] and returning ExecutionReceipt[Out].
 func writeGoWrapperFunc(buf *bytes.Buffer, op goRenderedOp) {
 	fmt.Fprintf(buf, "// %s invokes the %s Fused catalog operation.\n", op.funcName, strconv.Quote(op.operation))
 	fmt.Fprintf(
 		buf,
-		"func %s(ctx context.Context, client *fused.Client, input %s, opts ...fused.CallOption) (%s, error) {\n",
+		"func %s(ctx context.Context, client *fused.Client, input %s, opts ...fused.CallOption) (fused.ExecutionReceipt[%s], error) {\n",
 		op.funcName, op.inputTypeName, op.outputTypeName,
 	)
 	fmt.Fprintf(

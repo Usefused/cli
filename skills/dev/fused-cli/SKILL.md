@@ -43,11 +43,11 @@ fused-cli app sync --operation acme-billing:getInvoice
 fused-cli app runtime-client --out ./vendor
 ```
 
-Fused Apps are TypeScript files (`fused/apps/<name>.ts`) defining reusable functions compiled by Engine during `app plan` and invoked via Engine's single `POST /v1/execute` and `/mcp` surfaces; credentials and caller access are assigned via Execution Grants. Destructive version actions (`app deactivate`) and exact version inspection (`app show`) require `name@version` or an immutable version ID. Execution Grants declare target buckets, OIDC trust rules, and explicit operation/event allowlists (`<service>:<operation>`, `<app>:<function>`, or `<service>:*`) without storing secrets; see the `fused-grant` skill for OIDC minting, team approvals, break-glass `--static` tokens, and `grant export`.
+Fused Apps are TypeScript files (`fused/apps/<name>.ts`) defining reusable functions compiled by Engine during `app plan` and invoked via Engine's single `POST /v1/execute` and `/mcp` surfaces; credentials and caller access are assigned via Execution Grants. Destructive version actions (`app deactivate`) and exact version inspection (`app show`) require `name@version` or an immutable version ID. Execution Grants declare target buckets (with base-service `serviceBuckets`/`webhookBuckets`/`versionPins`), OIDC trust rules, shared multi-replica quotas (`FUSED_TOKEN_QUOTAS`), and explicit operation/event allowlists (`<service>:<operation>`, `<service>/mcp:<operation>` with zero `mcp_` prefixing, `<service>/a2a:<action>`, `<app>:<function>`, or wildcards `<service>:*`, `<service>/mcp:*`, `<service>/a2a:*`) without storing secrets; see the `fused-grant` skill for OIDC minting of revocable opaque tokens (`fused-tok-...` / `fused-sub-...`), team approvals, and break-glass `--static` tokens.
 
-Service reads default to enabled workspace services: `service list`, `service version list`, `service operation list`, and interactive `service operation find [service-slug]` (humans in a TTY; automation should use `service operation list <service-slug> --search <query> --json`). Add `--registry` for catalog reads, for example `service list --registry --search gmail`. Use `--search` consistently for list filtering. Use `connect <service-name>` to set up or edit provider authentication (the picker highlights configured methods, `--bucket` defaults to `default`, and one quoted `"name=value, name=value"` argument with `--no-input` supports automation, including shell-expanded values). Manage bucket entries with `bucket set <name>[=<value>]`, `bucket get <name>`, and `bucket remove <name>` using `--bucket` and `--type secret|env|cert` (default `secret`), or pass `--service <slug>` (with `--location` on `set`) for service-scoped values and provider credential deletion. Inspect bucket contents with `bucket show <bucket>` (`--services`, `--connections`, `--secrets`, `--values`), and manage opt-in secret reveal via `bucket secret reveal|exportable`.
+Service reads default to enabled workspace services: `service list`, `service version list`, and `service operation list`, while top-level interactive `fused-cli find [target-slug]` (including `--grant <name>` to include bucket-synced MCP catalogs) searches across enabled workspace services (primary, `/mcp`, and `/a2a` surfaces) and deployed Fused Apps (humans in a TTY; automation should use `service operation list <service-slug> --search <query> --json` or `app show <app-name@version> --json`). Add `--registry` for catalog reads, for example `service list --registry --search gmail` or `find stripe --registry`. Use `fused-cli logs <execution-id> [--full]` to inspect execution attribution (`bucket_id`, `grant_id`, `token_id`) and payloads omitted from runtime `ExecutionReceipt`s. Use `--search` consistently for list filtering. Use `connect <service-name>` to set up or edit provider authentication (the picker highlights configured methods, `--bucket` defaults to `default`, and one quoted `"name=value, name=value"` argument with `--no-input` supports automation, including shell-expanded values). Manage bucket entries with `bucket set <name>[=<value>]`, `bucket get <name>`, and `bucket remove <name>` using `--bucket` and `--type secret|env|cert` (default `secret`), or pass `--service <slug>` (with `--location` on `set`) for service-scoped values and provider credential deletion. Inspect bucket contents with `bucket show <bucket>` (`--services`, `--connections`, `--secrets`, `--values`), and manage opt-in secret reveal via `bucket secret reveal|exportable`.
 
-For external applications that authenticate workspace users into Fused Engine's OAuth 2.0 authorization server (control-plane management APIs), register permanent OAuth clients in the Engine dashboard under **Settings → Advanced → OAuth Clients**, or call `POST <engine-url>/oauth/register` directly for temporary one-hour clients (`https://` or HTTP loopback redirect URIs; query `GET <engine-url>/.well-known/oauth-authorization-server` for `scopes_supported`). Registration grants no workspace access until a user signs in, approves consent, and completes Authorization Code with PKCE S256. For CLI and script management access, use `fused-cli login` or personal API keys (`fused-cli workspace user credential issue`). This is separate from storing third-party provider OAuth credentials with `fused-cli connect` and from runtime Execution Grants (`fused-cli grant`).
+For external applications that authenticate workspace users into Fused Engine's OAuth 2.0 authorization server (control-plane management APIs), register permanent OAuth clients in the Engine dashboard under **Settings → OAuth Clients**, or call `POST <engine-url>/oauth/register` directly for temporary one-hour clients (`https://` or HTTP loopback redirect URIs; query `GET <engine-url>/.well-known/oauth-authorization-server` for `scopes_supported`). Registration grants no workspace access until a user signs in, approves consent, and completes Authorization Code with PKCE S256. For CLI and script management access, use `fused-cli login` or personal API keys (`fused-cli workspace user credential issue`). This is separate from storing third-party provider OAuth credentials with `fused-cli connect` and from runtime Execution Grants (`fused-cli grant`).
 
 For deleting an owned Registry service, scheduling its deletion, or keeping named
 audit history, use `service registry lifecycle|delete|deprecate|cancel-deletion`.
@@ -214,8 +214,8 @@ in any of these skills as a starting point for what's likely available, not
 the final word on exact syntax.
 
 Command grammar is action-first after each resource group because every action
-is a real Cobra subcommand. For example, use `grant create <grant-name>`,
-`grant mint <grant-name>`, `grant revoke <grant-name>`, `service add <service-slug>`, and
+is a real Cobra subcommand. For example, use `grant init <grant-name>`,
+`grant show <grant-name>`, `grant mint <grant-name>`, `grant revoke <grant-name>`, `service add <service-slug>`, and
 `app deactivate <app-name@version>`. Running a group without an
 action or passing an unexpected positional argument is an error; use the
 group's `--help` output to choose the exact subcommand.
@@ -224,7 +224,7 @@ group's `--help` output to choose the exact subcommand.
 
 Use `--json` whenever the confirmed command help exposes it. This includes
 read/list/show/validate commands, plan commands, `service import apply`, `app init`, `app apply`,
-`app deactivate`, `service sync`, `grant init|create|list|get|mint|export|tokens|revoke|revoke-token|bind-oidc|unbind-oidc|approvals|approve|reject|revoke-approval|provider`,
+`app deactivate`, `service sync`, `grant init|validate|plan|apply|list|show|mint|approve|reject|revoke|delete|provider`,
 `workspace team access operation grant|list|impact|revoke`, `app sync`, and `grant sync`. Do not
 scrape IDs, minted or static tokens, receipt fields, retry timing, or execution results
 from human output. A command without `--json` must be treated as a human-only
@@ -284,8 +284,7 @@ services -> Fused Apps -> Execution Grants.
 
 Use `service init` (or `service sync` to pull active workspace services from
 Engine) for TypeScript service modules, `app init <app-name>` for a Fused App,
-and `grant init <grant-name>` (or `grant export --format ts` for an existing
-live Grant) for an Execution Grant:
+and `grant init <grant-name>` for an Execution Grant:
 
 ```shell
 fused-cli service init <service-name> --openapi fused/specs/<name>.yaml --owner-team <team-slug>
@@ -326,7 +325,7 @@ preserve an existing file's permission mode.
 `app apply --json` returns the confirmed deployment receipt array containing
 `config_key`, `plan_id`, `status`, `app_family_id`, `app_id`, and the single
 `execution_url` (`<engine-url>/v1/execute`). Authorize callers separately with an
-Execution Grant (`fused-cli grant create` or `fused/grants/*.ts`,
+Execution Grant (`fused-cli grant init` + `fused-cli grant plan` + `fused-cli grant apply`,
 then `fused-cli grant mint` or OIDC workload exchange).
 
 An active apply lease returns `plan_apply_in_progress` with HTTP `Retry-After`,
@@ -765,14 +764,15 @@ fused-cli workspace connection resources list <connection-id> --json
 fused-cli workspace connection resources set-default <connection-id> <resource-id>
 ```
 
-Create an Execution Grant against that bucket, sync typed definitions
-with zero static tokens, and mint a short-lived local dev JWT (or use
+Scaffold, plan, and apply an Execution Grant against that bucket, sync typed definitions
+with zero static tokens, and mint a short-lived local dev token (`fused-tok-...`, or use
 `auth: oidc({ grant: "jira-worker" })` in `@fused/runtime`):
 
 ```shell
-fused-cli grant create jira-worker --bucket default \
-  --allow jira:getIssue --allow jira:createIssue \
-  --allow-developer-mint --json
+fused-cli grant init jira-worker --bucket default \
+  --allow jira:getIssue,jira:createIssue --json
+fused-cli grant plan jira-worker --json
+fused-cli grant apply jira-worker --json
 fused-cli grant sync jira-worker --language typescript
 fused-cli grant mint jira-worker
 fused-cli app runtime-client --out ./vendor
@@ -787,7 +787,7 @@ minted Execution Grant token and Fused selectors, never raw provider tokens or s
 |---|---|
 | `fused-workspace` | Workspace services, visibility, advisory deprecation, and owner-only Registry deletion or deletion dates |
 | `fused-unified-app` | Building and deploying Fused Apps (`kind: unified_app`) with `useFunction` and `fused.call` |
-| `fused-grant` | Execution Grants (`fused/grants/*.ts`, `fused-cli grant`), OIDC workload identity minting, owning-team service/app approvals, break-glass static tokens, and `grant export` |
+| `fused-grant` | Execution Grants (`fused/grants/*.ts`, `fused-cli grant`), OIDC workload identity minting, owning-team service/app approvals, and break-glass static tokens |
 | `fused-bucket` | Credential containers: secrets, static values, registering a service's OAuth/OIDC app, starting an OAuth connect session, managing a connected user's resources |
 | `fused-config` | Cross-cutting config owned by no single concept above: execution policy (rate limits/retries/pagination/outbound webhook verification, local-workspace-effect vs. Registry-publish), connection profiles (auth + dynamic request routing), and the OpenAPI/Postman `x-fused-connect` equivalent |
 | `fused-notifications` | Reading, not authoring: what a `plan`/`apply` notification block means, `registry_*` vs. `workspace_*` types, severity, and how/where one gets marked read or dismissed (UI only, not `fused-cli`) |

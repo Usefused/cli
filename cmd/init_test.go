@@ -33,7 +33,7 @@ func TestAppInitCreatesBucketFreeTSCapabilityApp(t *testing.T) {
 		t.Fatalf("parse generated Capability App: %v", err)
 	}
 	// Omitting --owner-team emits strictly `{ version }` on app(...) and places --description on useFunction.
-	// Bind `{ fused: _fused }` without `void fused;` so Engine's strict AST compiler accepts the scaffold unmodified.
+	// Bind `{ fused }` directly without `void fused;` so Engine's strict AST compiler accepts the scaffold unmodified.
 	if parsed.Kind != configfile.KindUnifiedApp ||
 		parsed.UnifiedApp.Name != "billing-ops" ||
 		parsed.UnifiedApp.Version != "1.2.0" ||
@@ -44,9 +44,9 @@ func TestAppInitCreatesBucketFreeTSCapabilityApp(t *testing.T) {
 		strings.Contains(parsed.UnifiedApp.Source, "void fused") ||
 		!strings.Contains(parsed.UnifiedApp.Source, `export default app("billing-ops", { version: "1.2.0" }, () => {`) ||
 		!strings.Contains(parsed.UnifiedApp.Source, `description: "Reconcile \"open\" invoices"`) ||
-		!strings.Contains(parsed.UnifiedApp.Source, `async execute(_input, { fused: _fused }) {`) ||
+		!strings.Contains(parsed.UnifiedApp.Source, `async execute(_input, { fused }) {`) ||
 		!strings.Contains(parsed.UnifiedApp.Source, `//   const result = await fused.call("service-name:operationName", { /* input */ });`) ||
-		!strings.Contains(parsed.UnifiedApp.Source, `// Find operations interactively:  fused-cli service operation find`) ||
+		!strings.Contains(parsed.UnifiedApp.Source, `// Find operations interactively:  fused-cli find`) ||
 		!strings.Contains(parsed.UnifiedApp.Source, `// Sync IDE autocomplete types:    fused-cli app sync billing-ops`) {
 		t.Fatalf("unexpected Capability App manifest: %#v", parsed.UnifiedApp)
 	}

@@ -56,7 +56,7 @@ func applyPreparedExecution(client *api.Client, cfg *configfile.ParsedConfig, re
 	}
 	fmt.Printf("Applied Fused App %s (version %s).\n", cfg.UnifiedApp.Name, cfg.UnifiedApp.Version)
 	fmt.Printf("  App ID: %s\n  Version ID: %s\n  Execution URL: %s\n", result.AppFamilyID, result.AppID, result.ExecutionURL)
-	fmt.Printf("  Authorize callers with 'fused-cli grant create <grant-name> --bucket <bucket> --allow %s:<function>'.\n", cfg.UnifiedApp.Name)
+	fmt.Printf("  Authorize callers with 'fused-cli grant init <grant-name> --bucket <bucket> --allow %s:<function>'.\n", cfg.UnifiedApp.Name)
 	return nil
 }
 

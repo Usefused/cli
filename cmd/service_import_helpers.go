@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Usefused/cli/internal/api"
 	"github.com/Usefused/cli/internal/configfile"
@@ -17,17 +19,94 @@ import (
 // maxLocalSpecBytes bounds local spec files read during `fused-cli service plan|apply` before upload to Registry.
 const maxLocalSpecBytes = 16 << 20
 
+// discoveryCLIOptions captures optional CLI flag overrides for authenticated remote spec, MCP, or GraphQL URL discovery.
+type discoveryCLIOptions struct {
+	secret        string
+	secretChanged bool
+	bucket        string
+	bucketChanged bool
+	header        string
+	headerChanged bool
+}
+
 // preparedServiceSourceImport bundles one primary SpecImportPlanRequest with its ordered A2A/MCP attachment requests.
 type preparedServiceSourceImport struct {
-	name       string
-	sourceFile string
-	req        api.SpecImportPlanRequest
-	attach     []api.SpecImportPlanRequest
+	name          string
+	sourceFile    string
+	req           api.SpecImportPlanRequest
+	attach        []api.SpecImportPlanRequest
+	discoveryAuth *api.SpecImportDiscoveryAuth
+}
+
+// cloneSpecImportDiscoveryAuth returns an independent copy of auth when non-nil so requests never alias mutable pointers.
+func cloneSpecImportDiscoveryAuth(auth *api.SpecImportDiscoveryAuth) *api.SpecImportDiscoveryAuth {
+	// Preserve nil when unauthenticated URL discovery is used.
+	if auth == nil {
+		return nil
+	}
+	copied := *auth
+	return &copied
+}
+
+// resolveEffectiveDiscoveryAuth merges declarative source.Discovery settings with any CLI --discovery-* flag overrides.
+func resolveEffectiveDiscoveryAuth(decl *configfile.ServiceSourceDiscovery, cliOpts discoveryCLIOptions) *api.SpecImportDiscoveryAuth {
+	var secret, bucket, header string
+	// Seed defaults from the declarative service(...) discovery option when present.
+	if decl != nil {
+		secret = strings.TrimSpace(decl.Secret)
+		bucket = strings.TrimSpace(decl.Bucket)
+		header = strings.TrimSpace(decl.Header)
+	}
+	// Explicit --discovery-secret overrides declarative discovery.secret.
+	if cliOpts.secretChanged {
+		secret = strings.TrimSpace(cliOpts.secret)
+		// Apply the --discovery-bucket flag default ("default") when neither .ts nor explicit --discovery-bucket set a bucket.
+		if !cliOpts.bucketChanged && bucket == "" && strings.TrimSpace(cliOpts.bucket) != "" {
+			bucket = strings.TrimSpace(cliOpts.bucket)
+		}
+	}
+	// Without any configured secret name, no discovery_auth block should be sent.
+	if secret == "" {
+		return nil
+	}
+	// Explicit --discovery-bucket overrides declarative discovery.bucket.
+	if cliOpts.bucketChanged {
+		bucket = strings.TrimSpace(cliOpts.bucket)
+	}
+	// Explicit --discovery-header overrides declarative discovery.header.
+	if cliOpts.headerChanged {
+		header = strings.TrimSpace(cliOpts.header)
+	}
+	return &api.SpecImportDiscoveryAuth{
+		Bucket: bucket,
+		Secret: secret,
+		Header: header,
+	}
 }
 
 // prepareWorkspaceServiceSourceImports normalizes each spec-backed service's path from any working directory,
 // builds its primary and attachment import requests, and computes deterministic SHA-256 content hashes for drift checks.
 func prepareWorkspaceServiceSourceImports(sources []configfile.ServiceSourceDecl) ([]preparedServiceSourceImport, []string, error) {
+	return prepareWorkspaceServiceSourceImportsWithDiscovery(sources, discoveryCLIOptions{})
+}
+
+// prepareWorkspaceServiceSourceImportsWithDiscovery prepares spec-backed service imports while applying any CLI discovery overrides.
+func prepareWorkspaceServiceSourceImportsWithDiscovery(sources []configfile.ServiceSourceDecl, cliDiscovery discoveryCLIOptions) ([]preparedServiceSourceImport, []string, error) {
+	// Reject orphaned --discovery-bucket or --discovery-header flags when neither --discovery-secret nor any service discovery block sets a secret.
+	if (cliDiscovery.bucketChanged || cliDiscovery.headerChanged) && !cliDiscovery.secretChanged {
+		hasDeclarativeSecret := false
+		for _, src := range sources {
+			// Check only spec-backed service declarations that participate in URL discovery.
+			if !src.IsEngineExtension() && src.Discovery != nil && strings.TrimSpace(src.Discovery.Secret) != "" {
+				hasDeclarativeSecret = true
+				break
+			}
+		}
+		// Fail closed rather than silently ignoring --discovery-bucket or --discovery-header without a secret.
+		if !hasDeclarativeSecret {
+			return nil, nil, errors.New("--discovery-bucket and --discovery-header require --discovery-secret or a service discovery.secret declaration")
+		}
+	}
 	prepared := make([]preparedServiceSourceImport, 0, len(sources))
 	hashes := make([]string, 0, len(sources))
 	for _, src := range sources {
@@ -56,7 +135,8 @@ func prepareWorkspaceServiceSourceImports(sources []configfile.ServiceSourceDecl
 		}
 		normalized := src
 		normalized.SourceFile = filepath.ToSlash(relSource)
-		item, err := buildPreparedServiceSourceImport(absRoot, normalized)
+		effectiveDiscovery := resolveEffectiveDiscoveryAuth(normalized.Discovery, cliDiscovery)
+		item, err := buildPreparedServiceSourceImportWithDiscovery(absRoot, normalized, effectiveDiscovery)
 		// Surface missing, escaping, symlinked, or malformed local specs before contacting Engine.
 		if err != nil {
 			return nil, nil, err
@@ -74,18 +154,24 @@ func prepareWorkspaceServiceSourceImports(sources []configfile.ServiceSourceDecl
 
 // buildPreparedServiceSourceImport builds one primary spec import request and all ordered attachment requests confined to absRoot.
 func buildPreparedServiceSourceImport(absRoot string, src configfile.ServiceSourceDecl) (preparedServiceSourceImport, error) {
-	req, err := buildServiceSourceImportRequest(absRoot, src)
+	return buildPreparedServiceSourceImportWithDiscovery(absRoot, src, resolveEffectiveDiscoveryAuth(src.Discovery, discoveryCLIOptions{}))
+}
+
+// buildPreparedServiceSourceImportWithDiscovery builds one primary spec import request and all ordered attachment requests using discoveryAuth for remote URLs.
+func buildPreparedServiceSourceImportWithDiscovery(absRoot string, src configfile.ServiceSourceDecl, discoveryAuth *api.SpecImportDiscoveryAuth) (preparedServiceSourceImport, error) {
+	req, err := buildServiceSourceImportRequestWithDiscovery(absRoot, src, discoveryAuth)
 	// Fail closed locally when a spec path escapes root, is missing, or has invalid auth/security/headers.
 	if err != nil {
 		return preparedServiceSourceImport{}, fmt.Errorf("service %q: %w", src.Name, err)
 	}
 	item := preparedServiceSourceImport{
-		name:       src.Name,
-		sourceFile: src.SourceFile,
-		req:        req,
+		name:          src.Name,
+		sourceFile:    src.SourceFile,
+		req:           req,
+		discoveryAuth: cloneSpecImportDiscoveryAuth(discoveryAuth),
 	}
 	for _, surface := range src.Attach {
-		attachReq, err := buildServiceSourceAttachmentRequest(absRoot, src, surface)
+		attachReq, err := buildServiceSourceAttachmentRequestWithDiscovery(absRoot, src, surface, discoveryAuth)
 		// Attachment specs are read and validated up front so a bad agent card never half-applies a sync or apply.
 		if err != nil {
 			return preparedServiceSourceImport{}, fmt.Errorf("service %q %s attachment: %w", src.Name, surface.Kind, err)
@@ -96,14 +182,26 @@ func buildPreparedServiceSourceImport(absRoot string, src configfile.ServiceSour
 }
 
 // hashPreparedServiceSourceImport computes a deterministic SHA-256 digest over the prepared primary request and all attachments
-// so any local spec, attachment, or overlay edit invalidates saved workspace plan receipts fail-closed.
+// (excluding transient DiscoveryAuth overrides) so local spec, attachment, or overlay edits invalidate receipts fail-closed
+// while CLI --discovery-* flag usage remains compatible across `service plan` and `service apply`.
 func hashPreparedServiceSourceImport(item preparedServiceSourceImport) (string, error) {
+	primary := item.req
+	primary.DiscoveryAuth = nil
+	var attach []api.SpecImportPlanRequest
+	// Strip transient DiscoveryAuth from attachment copies so plan and apply compute identical spec hashes.
+	if len(item.attach) > 0 {
+		attach = make([]api.SpecImportPlanRequest, len(item.attach))
+		for i, a := range item.attach {
+			a.DiscoveryAuth = nil
+			attach[i] = a
+		}
+	}
 	payload := struct {
 		Primary api.SpecImportPlanRequest   `json:"primary"`
 		Attach  []api.SpecImportPlanRequest `json:"attach,omitempty"`
 	}{
-		Primary: item.req,
-		Attach:  item.attach,
+		Primary: primary,
+		Attach:  attach,
 	}
 	encoded, err := json.Marshal(payload)
 	// Encoding failure must abort rather than returning a weak or empty drift digest.
@@ -123,8 +221,8 @@ func shouldApplySpecImportPlan(planResp *api.SpecImportPlanResponse) bool {
 	// Dispatch on the trimmed Registry action so no-op outcomes never trigger redundant apply calls.
 	switch strings.TrimSpace(planResp.Action) {
 	case "no_change":
-		// Skip apply when Registry reports that the contract and overlay are already up to date.
-		return false
+		// Still apply when Registry's diff records removed operations or changed settings (for example clearing a detached mcp_catalog or agent_card).
+		return planResp.Diff.SettingsChanged || planResp.Diff.Added > 0 || planResp.Diff.Changed > 0 || planResp.Diff.Removed > 0
 	default:
 		// Mutating plans (create_service, create_version, update_version, etc.) must be applied.
 		return true
@@ -178,6 +276,12 @@ func submitServiceSourceAttachments(client *api.Client, item preparedServiceSour
 // buildServiceSourceAttachmentRequest builds an additive Registry import (target agent or mcp) for one attached surface.
 // Auth and static headers stay on the primary overlay because they describe the shared service version.
 func buildServiceSourceAttachmentRequest(absRoot string, src configfile.ServiceSourceDecl, surface configfile.ServiceSourceSurface) (api.SpecImportPlanRequest, error) {
+	return buildServiceSourceAttachmentRequestWithDiscovery(absRoot, src, surface, resolveEffectiveDiscoveryAuth(src.Discovery, discoveryCLIOptions{}))
+}
+
+// buildServiceSourceAttachmentRequestWithDiscovery builds an additive Registry import for one attached surface,
+// attaching discoveryAuth whenever the surface fetches a remote HTTP(S) URL.
+func buildServiceSourceAttachmentRequestWithDiscovery(absRoot string, src configfile.ServiceSourceDecl, surface configfile.ServiceSourceSurface, discoveryAuth *api.SpecImportDiscoveryAuth) (api.SpecImportPlanRequest, error) {
 	sourceFormat, targetType, err := mapServiceSourceFormat(surface.Kind)
 	// Only protocols with an additive Registry target (agent, mcp) can attach onto an existing version.
 	if err != nil || (targetType != "agent" && targetType != "mcp") {
@@ -189,8 +293,133 @@ func buildServiceSourceAttachmentRequest(absRoot string, src configfile.ServiceS
 		SourceFormat: sourceFormat,
 		TargetType:   targetType,
 	}
+	// Validate MCP attachment endpoints strictly as credential/query/fragment-free HTTP(S) URLs before planning.
+	if targetType == "mcp" {
+		validatedURL, urlErr := validateServiceAttachmentHTTPURL("MCP server URL", surface.Location)
+		// Reject malformed or non-HTTP(S) MCP attachment URLs up front during plan preparation.
+		if urlErr != nil {
+			return api.SpecImportPlanRequest{}, urlErr
+		}
+		req.SourceURL = validatedURL
+		// Forward endpoint-only registration when discovery.skip is declared on the service module.
+		if src.Discovery != nil && src.Discovery.Skip {
+			req.SkipDiscovery = true
+		} else if discoveryAuth != nil && req.SourceURL != "" && req.SourceContent == "" {
+			// Attach bucket-secret discovery credentials whenever a remote MCP server URL is discovered.
+			req.DiscoveryAuth = cloneSpecImportDiscoveryAuth(discoveryAuth)
+		}
+		return req, nil
+	}
+	loc := strings.TrimSpace(surface.Location)
+	// Validate remote A2A Agent Card URLs up front rather than falling through to local file resolution on non-HTTP schemes.
+	if isURL(loc) || strings.Contains(loc, "://") {
+		validatedURL, urlErr := validateServiceAttachmentHTTPURL("A2A Agent Card URL", surface.Location)
+		// Reject malformed, credential-bearing, query-bearing, or fragment-bearing remote Agent Card URLs before planning.
+		if urlErr != nil {
+			return api.SpecImportPlanRequest{}, urlErr
+		}
+		req.SourceURL = validatedURL
+		// Forward endpoint-only registration when discovery.skip is declared on the service module.
+		if src.Discovery != nil && src.Discovery.Skip {
+			req.SkipDiscovery = true
+		} else if discoveryAuth != nil && req.SourceURL != "" && req.SourceContent == "" {
+			// Attach bucket-secret discovery credentials whenever a remote A2A Agent Card URL is fetched.
+			req.DiscoveryAuth = cloneSpecImportDiscoveryAuth(discoveryAuth)
+		}
+		return req, nil
+	}
 	req.SourceURL, req.SourceContent, err = readServiceSourceLocation(absRoot, src.SourceFile, surface.Location)
-	return req, err
+	// Propagate missing, escaping, symlinked, or oversized local Agent Card path failures before content parsing.
+	if err != nil {
+		return api.SpecImportPlanRequest{}, err
+	}
+	// Ensure local A2A Agent Card files contain a valid non-empty JSON or YAML mapping object before planning primary specs.
+	if err := validateLocalA2ACardContent(surface.Location, req.SourceContent); err != nil {
+		return api.SpecImportPlanRequest{}, err
+	}
+	return req, nil
+}
+
+// validateServiceAttachmentHTTPURL verifies raw is a well-formed http:// or https:// URL without credentials, query, or fragment.
+func validateServiceAttachmentHTTPURL(label, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	// Reject blank or whitespace-containing URLs before net/url parsing.
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", fmt.Errorf("invalid %s %q: expected an http:// or https:// URL without credentials, query string, or fragment", label, raw)
+	}
+	parsed, err := url.Parse(trimmed)
+	// Require explicit http/https scheme, non-empty hostname, and zero embedded credentials, query parameters, or fragments.
+	if err != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" ||
+		parsed.Hostname() == "" ||
+		parsed.User != nil ||
+		parsed.RawQuery != "" ||
+		parsed.ForceQuery ||
+		parsed.Fragment != "" ||
+		strings.Contains(trimmed, "#") {
+		return "", fmt.Errorf("invalid %s %q: expected an http:// or https:// URL without credentials, query string, or fragment", label, raw)
+	}
+	return trimmed, nil
+}
+
+// validateLocalA2ACardContent ensures a local A2A Agent Card file is non-empty valid UTF-8 JSON or YAML object data.
+func validateLocalA2ACardContent(location, content string) error {
+	// Reject invalid UTF-8 bytes so binary files never pass plan pre-validation silently.
+	if !utf8.ValidString(content) {
+		return fmt.Errorf("A2A Agent Card %q must be valid UTF-8 JSON or YAML", location)
+	}
+	trimmed := strings.TrimSpace(content)
+	// Reject empty or whitespace-only Agent Card files before contacting Registry.
+	if trimmed == "" {
+		return fmt.Errorf("A2A Agent Card %q is empty; expected a non-empty JSON or YAML object", location)
+	}
+	lowerLoc := strings.ToLower(strings.TrimSpace(location))
+	isJSONFile := strings.HasSuffix(lowerLoc, ".json")
+	// Parse strictly as a single non-empty JSON object whenever the file ends in .json, starts with JSON delimiters, or is valid JSON.
+	if isJSONFile || trimmed[0] == '{' || trimmed[0] == '[' || json.Valid([]byte(trimmed)) {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		var obj map[string]any
+		// Reject malformed JSON, arrays, scalars, or trailing tokens after the root object.
+		if err := dec.Decode(&obj); err != nil || dec.Decode(new(any)) != io.EOF {
+			return fmt.Errorf("A2A Agent Card %q is not a valid JSON object", location)
+		}
+		// Reject empty `{}` placeholders that lack A2A Agent Card fields.
+		if len(obj) == 0 {
+			return fmt.Errorf("A2A Agent Card %q must be a non-empty JSON object", location)
+		}
+		return nil
+	}
+	// Without an external YAML dependency in cli/go.mod, verify YAML Agent Cards declare at least one top-level key: value mapping entry.
+	hasMappingKey := false
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmedLine := strings.TrimSpace(line)
+		// Skip blank lines, YAML comments, and document stream markers.
+		if trimmedLine == "" || strings.HasPrefix(trimmedLine, "#") || trimmedLine == "---" || trimmedLine == "..." {
+			continue
+		}
+		isIndented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+		// Indented continuation lines belong to an earlier block scalar, list, or nested mapping.
+		if isIndented {
+			continue
+		}
+		// Top-level YAML sequences (`- item`) cannot represent an A2A Agent Card object.
+		if strings.HasPrefix(trimmedLine, "- ") || trimmedLine == "-" {
+			return fmt.Errorf("A2A Agent Card %q must be a YAML mapping object, not a sequence", location)
+		}
+		key, rest, hasColon := strings.Cut(trimmedLine, ":")
+		// Every unindented top-level YAML line in an Agent Card mapping must carry a non-empty mapping key followed by end-of-line or space.
+		if !hasColon || strings.TrimSpace(key) == "" || (rest != "" && rest[0] != ' ' && rest[0] != '\t') {
+			return fmt.Errorf("A2A Agent Card %q is not a valid JSON or YAML mapping object", location)
+		}
+		hasMappingKey = true
+	}
+	// Reject comment-only YAML documents that declare zero mapping entries.
+	if !hasMappingKey {
+		return fmt.Errorf("A2A Agent Card %q must be a non-empty JSON or YAML object", location)
+	}
+	return nil
 }
 
 // readServiceSourceLocation returns either a pass-through HTTP(S) source URL or bounded local file content resolved
@@ -224,8 +453,25 @@ func readServiceSourceLocation(absRoot, sourceFile, rawLocation string) (string,
 	return "", string(data), nil
 }
 
+// isPrimaryEndpointContractKind reports whether fromKind is an endpoint-bearing primary contract (not standalone mcp, a2a, or engine).
+func isPrimaryEndpointContractKind(fromKind string) bool {
+	// Match all supported endpoint/event spec formats whose attached mcp/a2a surfaces should be cleared when detached.
+	switch strings.TrimSpace(fromKind) {
+	case "openapi", "swagger2", "graphql", "postman", "googleDiscovery", "google_discovery", "asyncapi":
+		return true
+	default:
+		return false
+	}
+}
+
 // buildServiceSourceImportRequest translates a static service(...) declaration into a SpecImportPlanRequest plus compiled ImportOverlay.
 func buildServiceSourceImportRequest(absRoot string, src configfile.ServiceSourceDecl) (api.SpecImportPlanRequest, error) {
+	return buildServiceSourceImportRequestWithDiscovery(absRoot, src, resolveEffectiveDiscoveryAuth(src.Discovery, discoveryCLIOptions{}))
+}
+
+// buildServiceSourceImportRequestWithDiscovery translates a static service(...) declaration into a SpecImportPlanRequest,
+// attaching discoveryAuth for remote SourceURL fetches and ClearMCP/ClearAgent flags for primary endpoint contracts.
+func buildServiceSourceImportRequestWithDiscovery(absRoot string, src configfile.ServiceSourceDecl, discoveryAuth *api.SpecImportDiscoveryAuth) (api.SpecImportPlanRequest, error) {
 	// Surface static parse or header validation failures captured during declaration scanning immediately.
 	if src.ParseError != "" {
 		return api.SpecImportPlanRequest{}, errors.New(src.ParseError)
@@ -251,6 +497,44 @@ func buildServiceSourceImportRequest(absRoot string, src configfile.ServiceSourc
 	// Unreadable, escaping, or malformed contract locations fail before overlay compilation or network calls.
 	if err != nil {
 		return api.SpecImportPlanRequest{}, err
+	}
+	// Validate standalone remote MCP URLs and standalone A2A cards up front using the same surface rules as attachments.
+	if targetType == "mcp" && req.SourceURL != "" {
+		if _, urlErr := validateServiceAttachmentHTTPURL("MCP server URL", req.SourceURL); urlErr != nil {
+			return api.SpecImportPlanRequest{}, urlErr
+		}
+	} else if targetType == "agent" {
+		// Validate standalone remote Agent Card URLs or local Agent Card files before planning.
+		if req.SourceURL != "" {
+			if _, urlErr := validateServiceAttachmentHTTPURL("A2A Agent Card URL", req.SourceURL); urlErr != nil {
+				return api.SpecImportPlanRequest{}, urlErr
+			}
+		} else if err := validateLocalA2ACardContent(src.Location, req.SourceContent); err != nil {
+			return api.SpecImportPlanRequest{}, err
+		}
+	}
+	// Forward endpoint-only registration for remote MCP and A2A URLs when discovery.skip is declared.
+	if src.Discovery != nil && src.Discovery.Skip && (targetType == "mcp" || targetType == "agent") && req.SourceURL != "" && req.SourceContent == "" {
+		req.SkipDiscovery = true
+	} else if discoveryAuth != nil && req.SourceURL != "" && req.SourceContent == "" {
+		// Attach bucket-secret discovery credentials whenever the primary contract fetches a remote HTTP(S) SourceURL.
+		req.DiscoveryAuth = cloneSpecImportDiscoveryAuth(discoveryAuth)
+	}
+	// Clear any detached MCP catalog or A2A Agent Card on in-place same-version re-imports of primary endpoint contracts.
+	if isPrimaryEndpointContractKind(src.FromKind) {
+		hasMCPAttachment := false
+		hasA2AAttachment := false
+		for _, surface := range src.Attach {
+			// Check each declared attachment kind so still-attached surfaces are retained while removed ones are cleared.
+			switch strings.TrimSpace(surface.Kind) {
+			case "mcp":
+				hasMCPAttachment = true
+			case "a2a", "a2a_agent_card":
+				hasA2AAttachment = true
+			}
+		}
+		req.ClearMCP = !hasMCPAttachment
+		req.ClearAgent = !hasA2AAttachment
 	}
 	overlay, err := compileServiceSourceImportOverlay(src)
 	// Overlay compilation errors reject malformed headers or auth declarations locally.
@@ -334,13 +618,14 @@ type overlaySecurityAlternative struct {
 // importOverlayPayload mirrors backend/internal/registry/importoverlay ImportOverlay schema v2 fields needed for service sync.
 type importOverlayPayload struct {
 	SchemaVersion          int                          `json:"schema_version"`
+	BaseURL                string                       `json:"base_url,omitempty"`
 	DefaultHeaders         map[string]string            `json:"default_headers,omitempty"`
 	OverrideDefaultHeaders bool                         `json:"override_default_headers,omitempty"`
 	AuthConfigs            []overlayAuthConfig          `json:"auth_configs,omitempty"`
 	SecurityRequirements   []overlaySecurityAlternative `json:"security_requirements,omitempty"`
 }
 
-// compileServiceSourceImportOverlay compiles static headers, auth schemes, and security tuples into ImportOverlay schema v2.
+// compileServiceSourceImportOverlay compiles base_url, static headers, auth schemes, and security tuples into ImportOverlay schema v2.
 func compileServiceSourceImportOverlay(src configfile.ServiceSourceDecl) (*importOverlayPayload, error) {
 	// Propagate any parse error recorded during static TypeScript scanning.
 	if src.ParseError != "" {
@@ -354,11 +639,19 @@ func compileServiceSourceImportOverlay(src configfile.ServiceSourceDecl) (*impor
 	if src.HasAuth && strings.TrimSpace(src.RawAuthSpec) == "" {
 		return nil, errors.New("compile auth overlay: auth declaration cannot be empty")
 	}
-	// Return nil when neither auth, security, nor headers were declared so ordinary specs skip an empty overlay.
-	if !src.HasAuth && !src.HasSecurity && !src.HasHeaders && len(src.Headers) == 0 {
+	baseURL := ""
+	// Forward executionPolicy.baseUrl into the primary import overlay so specs without embedded server URLs (such as GraphQL SDL) populate service_versions.base_url.
+	if src.ExecutionPolicy != nil && src.ExecutionPolicy.BaseURL != nil {
+		baseURL = strings.TrimSpace(*src.ExecutionPolicy.BaseURL)
+	}
+	// Return nil when neither base_url, auth, security, nor headers were declared so ordinary specs skip an empty overlay.
+	if baseURL == "" && !src.HasAuth && !src.HasSecurity && !src.HasHeaders && len(src.Headers) == 0 {
 		return nil, nil
 	}
-	overlay := &importOverlayPayload{SchemaVersion: 2}
+	overlay := &importOverlayPayload{
+		SchemaVersion: 2,
+		BaseURL:       baseURL,
+	}
 	// Validate and copy static default headers using Registry's canonical default_headers rules.
 	if src.HasHeaders || len(src.Headers) > 0 {
 		// Reject malformed, protected, templated, or secret-shaped headers before emitting an overlay.
@@ -384,8 +677,8 @@ func compileServiceSourceImportOverlay(src configfile.ServiceSourceDecl) (*impor
 		overlay.AuthConfigs = authConfigs
 		overlay.SecurityRequirements = secReqs
 	}
-	// Omit the overlay envelope completely if only an empty headers `{}` literal was supplied without auth.
-	if len(overlay.DefaultHeaders) == 0 && len(overlay.AuthConfigs) == 0 && len(overlay.SecurityRequirements) == 0 {
+	// Omit the overlay envelope completely if only an empty headers `{}` literal was supplied without base_url or auth.
+	if overlay.BaseURL == "" && len(overlay.DefaultHeaders) == 0 && len(overlay.AuthConfigs) == 0 && len(overlay.SecurityRequirements) == 0 {
 		return nil, nil
 	}
 	return overlay, nil

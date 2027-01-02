@@ -689,6 +689,20 @@ declare module "@fused/services" {
     readonly replacement?: string;
   }
 
+  export type ServiceDiscoveryConfig =
+    | {
+        readonly skip: true;
+        readonly secret?: never;
+        readonly bucket?: never;
+        readonly header?: never;
+      }
+    | {
+        readonly skip?: false;
+        readonly secret: string;
+        readonly bucket?: string;
+        readonly header?: string;
+      };
+
   export interface ServiceConfig {
     readonly serviceId?: string;
     readonly version?: string;
@@ -696,6 +710,7 @@ declare module "@fused/services" {
     readonly ownerTeam?: string;
     readonly public?: boolean;
     readonly from?: ServiceFrom;
+    readonly discovery?: ServiceDiscoveryConfig;
     readonly auth?: ServiceAuth;
     readonly security?: readonly ServiceSecurityTuple[];
     readonly headers?: Readonly<Record<string, string>>;
@@ -706,6 +721,8 @@ declare module "@fused/services" {
     readonly after?: () => void;
   }
 
+  export type ServiceOptions = ServiceConfig;
+
   export interface ServiceDefinition {
     readonly kind: "service";
     readonly slug: string;
@@ -715,6 +732,7 @@ declare module "@fused/services" {
     readonly ownerTeam?: string;
     readonly public?: boolean;
     readonly from?: ServiceFrom;
+    readonly discovery?: ServiceDiscoveryConfig;
     readonly executionPolicy?: ExecutionPolicyConfig;
     readonly connectionProfiles?: readonly ConnectionProfileConfig[];
     readonly deprecations?: readonly ServiceDeprecationConfig[];

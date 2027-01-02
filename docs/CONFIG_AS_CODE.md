@@ -10,8 +10,7 @@ supported in Fused v1.
 All three primitives share a symmetric `<resource> init|validate|plan|apply|sync`
 lifecycle. Use `service init` (or `service sync` to pull active Engine services)
 for TypeScript service modules, `app init <app-name>` for Fused Apps, and
-`grant init <grant-name>` (or `grant export --format ts` for an existing live
-Grant) for Execution Grants:
+`grant init <grant-name>` for Execution Grants:
 
 ```bash
 fused-cli service init acme-billing --openapi fused/specs/acme-billing.yaml --owner-team team-billing
@@ -19,7 +18,6 @@ fused-cli service init stripe --engine stripe@2026-08-01 --owner-team team-payme
 fused-cli service sync
 fused-cli app init customer-brief --version 1.0.0 --owner-team team-crm --description "Summarize customer records"
 fused-cli grant init billing-worker --bucket default --allow acme-billing:getInvoice,customer-brief:run --owner-team checkout-devs
-fused-cli grant export billing-worker --format ts --out fused/grants/billing-worker.ts
 ```
 
 Default project discovery scans each primitive's own TypeScript directory:
@@ -77,7 +75,10 @@ fused-cli service apply acme-billing
 the service requires owning-team approval. Post-call `after()` hooks accept one
 or more `usePii(...)` calls (method shorthand `after() { ... }` or arrow
 function `after: () => { ... }`; array syntax is not supported) and stay
-workspace-local.
+workspace-local. For remote auth-gated or OAuth MCP servers and A2A agents, add
+`discovery: { skip: true }` to register the endpoint without credentials at
+definition time (or `discovery: { secret: "<secret-name>", bucket?: "<bucket>" }`
+for authenticated static discovery), then sync per-bucket MCP catalogs in Engine.
 
 To configure an existing Engine/Registry service without uploading a new spec,
 omit `from` (or pass `from: { engine: "<slug>[@<version>]" }`) and declare any
@@ -157,7 +158,7 @@ The standalone `app validate` command remains available for offline-only checks.
 Set `ownerTeam` inside `app(...)` when a workspace team owns the app and must
 approve Execution Grants referencing it; omit it for personal ownership.
 Credential buckets, OIDC trust bindings, and operation allowlists live in
-Execution Grants (`fused/grants/*.ts` or `fused-cli grant create`), never inside
+Execution Grants (`fused/grants/*.ts`), never inside
 Fused App source files.
 
 ## Execution Grant configuration (`fused/grants/*.ts`)
@@ -177,17 +178,31 @@ fused-cli grant init checkout-backend \
 
 Execution Grants (`kind: grant`) declare runtime authority in Git without storing
 credentials, using OIDC workload trust rules (`trust.github`, `trust.k8s`,
-`trust.gcp`, or generic `trust.oidc`):
+`trust.gcp`, or generic `trust.oidc`). Primary contracts and Capability Apps use
+`<service>:<operation>` / `<app>:<function>`, MCP operations always use
+`<service>/mcp:<operation>` (zero cross-surface `mcp_` prefixing), and A2A
+actions always use `<service>/a2a:<action>` (`sendMessage`, `getTask`,
+`cancelTask`). `<service>:*` narrows monotonically to `<service>/mcp:*` or
+`<service>/a2a:*`, while `serviceBuckets`, `webhookBuckets`, and `versionPins`
+remain keyed strictly on the base `<service>` slug. `rateLimitRpm` and
+`concurrencyLimit` ceilings are shared across `[token, parent, grant]` tiers and
+coordinated across Engine replicas via NATS JetStream KV (`FUSED_TOKEN_QUOTAS`):
 
 ```ts
 import { grant, trust } from "@fused/runtime";
 
 export default grant("checkout-backend", {
   bucket: "prod-billing",
+  serviceBuckets: {
+    github: "github-oauth",
+  },
   ownerTeam: "checkout-devs",
   allow: [
     "acme-billing:getInvoice",
     "customer-brief:run",
+    "github:get_me",
+    "github/mcp:get_me",
+    "dispute-agent/a2a:sendMessage",
   ],
   transports: ["runtime", "mcp"],
   actorMode: "optional",
@@ -195,6 +210,8 @@ export default grant("checkout-backend", {
   maxTtl: "15m",
   allowDeveloperMint: true,
   canDelegate: true,
+  rateLimitRpm: 120,
+  concurrencyLimit: 8,
   trust: [
     trust.github({
       name: "ci-deploy",
@@ -246,7 +263,7 @@ const fused = createFused({
 For narrow Stage 1 per-operation team permissions instead of service-wide access,
 use `fused-cli workspace team access operation {grant,list,impact,revoke}`. See
 the bundled `fused-grant` skill for OIDC provider setup, team approvals,
-break-glass static tokens, and `grant export`.
+and break-glass static tokens.
 
 ## Workspace service composition
 

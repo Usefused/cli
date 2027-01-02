@@ -250,7 +250,7 @@ func renderGrantScaffold(spec grantInitSpec, targetPath string) ([]byte, error) 
 	b.WriteString("// Declares allowed operations, the target credential bucket, and optional OIDC workload trust rules.\n")
 	fmt.Fprintf(&b, "export default grant(%s, {\n", nameJS)
 	fmt.Fprintf(&b, "  bucket: %s,\n", bucketJS)
-	// Emit ownerTeam only when --owner-team was explicitly supplied.
+	// Emit ownerTeam when --owner-team was supplied, or leave a commented example so team ownership stays discoverable.
 	if spec.ownerTeam != "" {
 		ownerTeamJS, err := jsStringLiteral(spec.ownerTeam)
 		// Reject string encoding failures before emitting TypeScript.
@@ -258,6 +258,9 @@ func renderGrantScaffold(spec grantInitSpec, targetPath string) ([]byte, error) 
 			return nil, err
 		}
 		fmt.Fprintf(&b, "  ownerTeam: %s,\n", ownerTeamJS)
+	} else {
+		b.WriteString("  // Uncomment to set an owning workspace team (omit for personal ownership):\n")
+		b.WriteString("  // ownerTeam: \"team-platform\",\n")
 	}
 	// Mark starter placeholder operations clearly when --allow was omitted so authors replace them before apply.
 	if spec.usesDefaultAllow {
@@ -273,32 +276,27 @@ func renderGrantScaffold(spec grantInitSpec, targetPath string) ([]byte, error) 
 		fmt.Fprintf(&b, "    %s,\n", opJS)
 	}
 	b.WriteString("  ],\n")
-	// Emit break-glass static token opt-in only when explicitly enabled.
-	if spec.allowStaticTokens {
-		b.WriteString("  allowStaticTokens: true,\n")
-	}
-	// Keep allowDeveloperMint explicit so local developer minting intent is obvious in code review.
+	// Explain allowDeveloperMint inline so authors know what false blocks (CLI developer minting & cliDevAuth).
+	b.WriteString("  // Lets logged-in developers mint temporary local JWTs via `fused-cli grant mint <name>` (and `cliDevAuth()`).\n")
+	b.WriteString("  // Set to false on production-only Grants so only OIDC workloads matching `trust` below can mint tokens.\n")
 	fmt.Fprintf(&b, "  allowDeveloperMint: %t,\n", spec.allowDeveloperMint)
-	// Emit depth-1 delegation opt-in only when explicitly enabled.
-	if spec.canDelegate {
-		b.WriteString("  canDelegate: true,\n")
+	// Emit allowStaticTokens active when --allow-static-tokens was set, or commented out so authors can enable it easily later.
+	if spec.allowStaticTokens {
+		b.WriteString("  // Allows issuing static `fused-tok-...` secrets via `fused-cli grant mint <name> --static`.\n")
+		b.WriteString("  allowStaticTokens: true,\n")
+	} else {
+		b.WriteString("  // Uncomment to allow issuing static `fused-tok-...` secrets via `fused-cli grant mint <name> --static`:\n")
+		b.WriteString("  // allowStaticTokens: true,\n")
 	}
-	b.WriteString("  // Uncomment to authorize CI/production workloads via OIDC without static secrets:\n")
-	b.WriteString("  // trust: [\n")
-	b.WriteString("  //   trust.github({\n")
-	b.WriteString("  //     name: \"ci-deploy\",\n")
-	b.WriteString("  //     ownerId: \"12345678\",\n")
-	b.WriteString("  //     repo: \"your-org/your-repo\",\n")
-	b.WriteString("  //     env: \"production\",\n")
-	b.WriteString("  //   }),\n")
-	b.WriteString("  //   trust.k8s({\n")
-	b.WriteString("  //     name: \"workload-pod\",\n")
-	b.WriteString("  //     provider: \"k8s-prod\",\n")
-	b.WriteString("  //     namespace: \"default\",\n")
-	b.WriteString("  //     serviceAccount: \"your-service-account\",\n")
-	b.WriteString("  //   }),\n")
-	b.WriteString("  // ],\n")
-	b.WriteString("});\n")
+	// Emit canDelegate active when --can-delegate was set, or commented out so depth-1 delegation stays discoverable.
+	if spec.canDelegate {
+		b.WriteString("  // Allows minted tokens to derive narrowed depth-1 substitute tokens via SDK `fused.tokens.createSubstitute(...)`.\n")
+		b.WriteString("  canDelegate: true,\n")
+	} else {
+		b.WriteString("  // Uncomment to allow minted tokens to derive narrowed depth-1 substitute tokens in the SDK:\n")
+		b.WriteString("  // canDelegate: true,\n")
+	}
+	b.WriteString(renderGrantInitCommentedOptions())
 
 	data := []byte(b.String())
 	// Prove the rendered TypeScript satisfies both generic configfile.Parse and direct ParseGrantSource before touching disk.
@@ -306,6 +304,36 @@ func renderGrantScaffold(spec grantInitSpec, targetPath string) ([]byte, error) 
 		return nil, err
 	}
 	return data, nil
+}
+
+// renderGrantInitCommentedOptions returns commented-out starter examples for optional Grant scope, TTL/quota, and OIDC trust settings.
+func renderGrantInitCommentedOptions() string {
+	return `  // Uncomment to customize transports, webhook events, version/bucket pins, TTLs, or quotas:
+  // transports: ["runtime", "mcp", "webhooks"],
+  // events: ["example-service:item.created"],
+  // versionPins: { "example-service": "1.0.0" },
+  // serviceBuckets: { "example-service": "default" },
+  // defaultTtl: "10m",
+  // maxTtl: "15m",
+  // rateLimitRpm: 120,
+  // concurrencyLimit: 10,
+  // Uncomment (along with ` + "`{ grant, trust }`" + ` above) to authorize CI/production workloads via OIDC without static secrets:
+  // trust: [
+  //   trust.github({
+  //     name: "ci-deploy",
+  //     ownerId: "12345678",
+  //     repo: "your-org/your-repo",
+  //     env: "production",
+  //   }),
+  //   trust.k8s({
+  //     name: "workload-pod",
+  //     provider: "k8s-prod",
+  //     namespace: "default",
+  //     serviceAccount: "your-service-account",
+  //   }),
+  // ],
+});
+`
 }
 
 // validateGrantScaffold verifies candidate parses cleanly through both configfile.Parse and configfile.ParseGrantSource.

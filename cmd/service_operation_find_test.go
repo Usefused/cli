@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,15 +13,19 @@ import (
 
 	cliapi "github.com/Usefused/cli/internal/api"
 	"github.com/Usefused/cli/internal/cataloggen"
+	"github.com/Usefused/cli/internal/configfile"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
 )
 
-// mockOperationFinderClient records search and detail calls deterministically for TUI unit tests.
+// mockOperationFinderClient records search, Fused App, and detail calls deterministically for TUI unit tests.
 type mockOperationFinderClient struct {
 	mu                sync.Mutex
 	workspaceServices []cliapi.WorkspaceService
+	appFamilies       []cliapi.ApplicationSummary
+	appVersions       map[string][]cliapi.AppSummary
+	appsByID          map[string]*cliapi.AppSummary
 	serviceInfos      map[string]*cliapi.ServiceInfo
 	versionSummaries  map[string][]cliapi.ServiceVersionSummary
 	searchResults     map[string][]cliapi.Integration
@@ -43,6 +48,35 @@ func (m *mockOperationFinderClient) ListWorkspaceServices(_ ...string) ([]cliapi
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]cliapi.WorkspaceService(nil), m.workspaceServices...), nil
+}
+
+// ListApplications returns the configured Fused App family fixtures.
+func (m *mockOperationFinderClient) ListApplications(_ string, _ cliapi.PageOptions) (*cliapi.ApplicationPage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items := append([]cliapi.ApplicationSummary(nil), m.appFamilies...)
+	return &cliapi.ApplicationPage{Items: items, Total: len(items)}, nil
+}
+
+// ListAppVersions returns the configured Fused App version fixtures for reference.
+func (m *mockOperationFinderClient) ListAppVersions(_, reference string, _ cliapi.PageOptions) (*cliapi.AppSummaryPage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items := append([]cliapi.AppSummary(nil), m.appVersions[reference]...)
+	return &cliapi.AppSummaryPage{Items: items, Total: len(items)}, nil
+}
+
+// GetApp returns the configured Fused App version detail (including entries) by version ID.
+func (m *mockOperationFinderClient) GetApp(appID string) (*cliapi.AppSummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	app := m.appsByID[appID]
+	// Return a clear not-found error when no app fixture exists for appID.
+	if app == nil {
+		return nil, errors.New("app not found")
+	}
+	copied := *app
+	return &copied, nil
 }
 
 // GetServiceInfo returns the configured Registry service metadata for serviceSlug.
@@ -177,7 +211,7 @@ func TestExecuteFinderSearchServicePrefixAndFuzzyAcrossWorkspace(t *testing.T) {
 
 	// Case 1: `"stripe:"` (service filter + empty opQuery) searches ONLY stripe with q="" and filters retired SOAP.
 	client := newClient()
-	items, _, err := executeFinderSearch(client, targets, "stripe:", finderDefaultLimit)
+	items, _, err := executeFinderSearch(client, targets, "stripe:", finderDefaultLimit, nil)
 	// Exact service prefix with blank query must return all visible Stripe operations immediately.
 	if err != nil || len(items) != 2 {
 		t.Fatalf(`"stripe:" items=%#v err=%v`, items, err)
@@ -189,7 +223,7 @@ func TestExecuteFinderSearchServicePrefixAndFuzzyAcrossWorkspace(t *testing.T) {
 
 	// Case 2: `"stripe:refund"` searches ONLY stripe with q="refund".
 	client = newClient()
-	items, _, err = executeFinderSearch(client, targets, "stripe:refund", finderDefaultLimit)
+	items, _, err = executeFinderSearch(client, targets, "stripe:refund", finderDefaultLimit, nil)
 	// Service-scoped fuzzy query must return only Stripe's refund operation.
 	if err != nil || len(items) != 1 || items[0].CallID != "stripe:createRefund" {
 		t.Fatalf(`"stripe:refund" items=%#v err=%v`, items, err)
@@ -200,7 +234,7 @@ func TestExecuteFinderSearchServicePrefixAndFuzzyAcrossWorkspace(t *testing.T) {
 
 	// Case 3: `"@acme/billing:invoice"` matches provider-scoped ref and emits clean unambiguous bare slug `"billing:*"`.
 	client = newClient()
-	items, _, err = executeFinderSearch(client, targets, "@acme/billing:invoice", finderDefaultLimit)
+	items, _, err = executeFinderSearch(client, targets, "@acme/billing:invoice", finderDefaultLimit, nil)
 	// Provider-scoped prefix must match @acme/billing cleanly and emit clean bare call IDs when unambiguous.
 	if err != nil || len(items) != 2 || items[0].Target.ServiceSlug != "@acme/billing" || items[0].CallID != "billing:getInvoice" {
 		t.Fatalf(`"@acme/billing:invoice" items=%#v err=%v`, items, err)
@@ -212,7 +246,7 @@ func TestExecuteFinderSearchServicePrefixAndFuzzyAcrossWorkspace(t *testing.T) {
 	// Case 4: bare fuzzy `"refund invoice"` searches across ALL workspace services (capped at 5 per service)
 	// and floats multi-token matches (refundInvoice / createRefund) to the top.
 	client = newClient()
-	items, _, err = executeFinderSearch(client, targets, "refund invoice", finderDefaultLimit)
+	items, _, err = executeFinderSearch(client, targets, "refund invoice", finderDefaultLimit, nil)
 	// Cross-service fuzzy search must contact all 3 enabled services with per-service cap 5.
 	if err != nil || len(client.searchCalls) != 3 {
 		t.Fatalf(`"refund invoice" calls=%#v err=%v`, client.searchCalls, err)
@@ -230,7 +264,7 @@ func TestExecuteFinderSearchServicePrefixAndFuzzyAcrossWorkspace(t *testing.T) {
 
 	// Case 5: unknown service prefix returns 0 hits with 0 network calls and no error.
 	client = newClient()
-	items, _, err = executeFinderSearch(client, targets, "nonexistent:foo", finderDefaultLimit)
+	items, _, err = executeFinderSearch(client, targets, "nonexistent:foo", finderDefaultLimit, nil)
 	if err != nil || len(items) != 0 || len(client.searchCalls) != 0 {
 		t.Fatalf("unknown service prefix items=%#v calls=%#v err=%v", items, client.searchCalls, err)
 	}
@@ -603,11 +637,11 @@ func TestOperationFinderInlineCompactRendering(t *testing.T) {
 	}
 
 	// Verify command default --limit is 10 and Long help reflects Enter-to-search inline UX.
-	if def := serviceOperationFindCmd.Flags().Lookup("limit").DefValue; def != "10" {
+	if def := findCmd.Flags().Lookup("limit").DefValue; def != "10" {
 		t.Fatalf("expected default --limit=10, got %q", def)
 	}
-	if !strings.Contains(serviceOperationFindCmd.Long, "press Enter to search") {
-		t.Fatalf("expected updated Enter-to-search help text, got:\n%s", serviceOperationFindCmd.Long)
+	if !strings.Contains(findCmd.Long, "press Enter to search") {
+		t.Fatalf("expected updated Enter-to-search help text, got:\n%s", findCmd.Long)
 	}
 }
 
@@ -631,11 +665,11 @@ func TestOperationFinderCommandGuardsAndEndToEndSelection(t *testing.T) {
 		args []string
 		want string
 	}{
-		{name: "version without slug", args: []string{"service", "operation", "find", "--version", "v1"}, want: "--version requires a <service-slug>"},
-		{name: "registry without slug", args: []string{"service", "operation", "find", "--registry"}, want: "--registry requires a <service-slug>"},
-		{name: "blank version", args: []string{"service", "operation", "find", "stripe", "--version", "  "}, want: "--version cannot be empty"},
-		{name: "zero limit", args: []string{"service", "operation", "find", "--limit", "0"}, want: "--limit must be between 1 and 100"},
-		{name: "over max limit", args: []string{"service", "operation", "find", "--limit", "101"}, want: "--limit must be between 1 and 100"},
+		{name: "version without slug", args: []string{"find", "--version", "v1"}, want: "--version requires a <target-slug>"},
+		{name: "registry without slug", args: []string{"find", "--registry"}, want: "--registry requires a <target-slug>"},
+		{name: "blank version", args: []string{"find", "stripe", "--version", "  "}, want: "--version cannot be empty"},
+		{name: "zero limit", args: []string{"find", "--limit", "0"}, want: "--limit must be between 1 and 100"},
+		{name: "over max limit", args: []string{"find", "--limit", "101"}, want: "--limit must be between 1 and 100"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			msg := runCommandInDirExpectError(t, t.TempDir(), "http://unused.invalid", tc.args)
@@ -655,8 +689,8 @@ func TestOperationFinderCommandGuardsAndEndToEndSelection(t *testing.T) {
 			flag.Changed = false
 		}
 	})
-	nonTTYErr := runCommandInDirExpectError(t, t.TempDir(), "http://unused.invalid", []string{"--no-input", "service", "operation", "find", "stripe", "-q", "refund"})
-	if !strings.Contains(nonTTYErr, `fused-cli service operation list stripe --search "refund" --json`) {
+	nonTTYErr := runCommandInDirExpectError(t, t.TempDir(), "http://unused.invalid", []string{"--no-input", "find", "stripe", "-q", "refund"})
+	if !strings.Contains(nonTTYErr, `fused-cli service operation list stripe --search "refund" --json`) || !strings.Contains(nonTTYErr, "fused-cli app show") {
 		t.Fatalf("unexpected non-TTY remediation error: %q", nonTTYErr)
 	}
 	// Restore NoInput immediately after exercising --no-input and verify non-TTY buffer stdout also fails cleanly.
@@ -665,7 +699,7 @@ func TestOperationFinderCommandGuardsAndEndToEndSelection(t *testing.T) {
 		_ = flag.Value.Set("false")
 		flag.Changed = false
 	}
-	pipedErr := runCommandInDirExpectError(t, t.TempDir(), "http://unused.invalid", []string{"service", "operation", "find", "--registry", "github"})
+	pipedErr := runCommandInDirExpectError(t, t.TempDir(), "http://unused.invalid", []string{"find", "--registry", "github"})
 	if !strings.Contains(pipedErr, `fused-cli service operation list --registry github --search "<query>" --json`) {
 		t.Fatalf("unexpected piped non-TTY remediation error: %q", pipedErr)
 	}
@@ -745,7 +779,7 @@ func TestOperationFinderCommandGuardsAndEndToEndSelection(t *testing.T) {
 		return m, nil
 	}
 
-	out := runFinderCommandForTest(t, workDir, []string{"service", "operation", "find", "--sync"})
+	out := runFinderCommandForTest(t, workDir, []string{"find", "--sync"})
 	// Workspace target resolution must select active v2 and skip deprecated v3.
 	if len(sawLoadedTargets) != 1 || sawLoadedTargets[0].Version != "v2" {
 		t.Fatalf("unexpected resolved workspace targets: %#v", sawLoadedTargets)
@@ -766,7 +800,7 @@ func TestOperationFinderCommandGuardsAndEndToEndSelection(t *testing.T) {
 		m.cancelled = true
 		return m, nil
 	}
-	escOut := runFinderCommandForTest(t, workDir, []string{"service", "operation", "find", "--registry", "github"})
+	escOut := runFinderCommandForTest(t, workDir, []string{"find", "--registry", "github"})
 	// Registry target resolution must pick active 2025-01 and skip deprecated 2026-01.
 	if len(sawLoadedTargets) != 1 || sawLoadedTargets[0].ServiceID != "svc-gh" || sawLoadedTargets[0].Version != "2025-01" {
 		t.Fatalf("unexpected --registry targets: %#v", sawLoadedTargets)
@@ -787,7 +821,7 @@ func TestSanitizeTerminalTextStripsANSIEscapes(t *testing.T) {
 	}
 }
 
-// runFinderCommandForTest runs `fused-cli service operation find ...` through RootCmd inside dir and returns stdout.
+// runFinderCommandForTest runs `fused-cli find ...` through RootCmd inside dir and returns stdout.
 func runFinderCommandForTest(t *testing.T, dir string, args []string) string {
 	t.Helper()
 	oldwd, err := os.Getwd()
@@ -881,7 +915,7 @@ func TestFinderCanonicalCallSlugDisambiguation(t *testing.T) {
 
 	// 2. Both `"stripe:"` and `"@local/stripe:"` match `@local/stripe` and emit `stripe:GetWebhookEndpoints`.
 	for _, q := range []string{"stripe:", "@local/stripe:"} {
-		items, _, searchErr := executeFinderSearch(client, targets, q, finderDefaultLimit)
+		items, _, searchErr := executeFinderSearch(client, targets, q, finderDefaultLimit, nil)
 		// Both bare and provider-qualified prefixes must resolve to clean `stripe:GetWebhookEndpoints`.
 		if searchErr != nil || len(items) != 1 || items[0].CallID != "stripe:GetWebhookEndpoints" {
 			t.Fatalf("executeFinderSearch(%q) = (%#v, %v), want [stripe:GetWebhookEndpoints]", q, items, searchErr)
@@ -889,7 +923,7 @@ func TestFinderCanonicalCallSlugDisambiguation(t *testing.T) {
 	}
 
 	// 3. Ambiguous `"billing:"` returns BOTH `@acme/billing:getInvoice` and `@partner/billing:getInvoice` without collision.
-	billingItems, _, err := executeFinderSearch(client, targets, "billing:", finderDefaultLimit)
+	billingItems, _, err := executeFinderSearch(client, targets, "billing:", finderDefaultLimit, nil)
 	if err != nil || len(billingItems) != 2 {
 		t.Fatalf(`executeFinderSearch("billing:") = (%#v, %v), want 2 items`, billingItems, err)
 	}
@@ -918,7 +952,7 @@ func TestFinderCanonicalCallSlugDisambiguation(t *testing.T) {
 	if err := os.Chdir(workDir); err != nil {
 		t.Fatal(err)
 	}
-	stripeItems, _, err := executeFinderSearch(client, targets, "stripe:", finderDefaultLimit)
+	stripeItems, _, err := executeFinderSearch(client, targets, "stripe:", finderDefaultLimit, nil)
 	if err != nil || len(stripeItems) != 1 {
 		t.Fatalf("stripe search failed: %#v %v", stripeItems, err)
 	}
@@ -929,5 +963,380 @@ func TestFinderCanonicalCallSlugDisambiguation(t *testing.T) {
 	_, desc, err := defaultFinderSyncHandler(stripeItems[0], detail, nil)
 	if err != nil || desc.Operation != "stripe:GetWebhookEndpoints" {
 		t.Fatalf("defaultFinderSyncHandler = (%+v, %v), want stripe:GetWebhookEndpoints", desc, err)
+	}
+}
+
+// TestFinderDiscoversSearchesAndSyncsFusedAppFunctions verifies `fused-cli find` loads deployed Fused Apps
+// alongside workspace services, searches `<app>:` and cross-target fuzzy queries, renders required params
+// and idempotency badges immediately without extra RPCs, and surgically syncs `<app>:<function>` types.
+func TestFinderDiscoversSearchesAndSyncsFusedAppFunctions(t *testing.T) {
+	inputOptionalFalse := false
+	client := &mockOperationFinderClient{
+		workspaceServices: []cliapi.WorkspaceService{
+			{
+				ServiceID:   "svc-stripe",
+				ServiceName: "Stripe",
+				ServiceSlug: "stripe",
+				Version:     "2026-01",
+				EnabledVersions: []cliapi.WorkspaceServiceVersion{
+					{Version: "2026-01", Status: "active", EnabledAt: "2026-01-01T00:00:00Z"},
+				},
+			},
+		},
+		appFamilies: []cliapi.ApplicationSummary{
+			{
+				AppFamilyID:     "fam-billing-ops",
+				Kind:            "unified_app",
+				Name:            "billing-ops",
+				VersionCount:    1,
+				LatestVersion:   "1.0.0",
+				LatestVersionID: "app-billing-ops-v1",
+				LatestStatus:    "active",
+			},
+		},
+		appVersions: map[string][]cliapi.AppSummary{
+			"billing-ops": {
+				{
+					AppFamilyID: "fam-billing-ops",
+					AppID:       "app-billing-ops-v1",
+					Name:        "billing-ops",
+					Version:     "1.0.0",
+					Kind:        "unified_app",
+					Status:      "active",
+				},
+			},
+		},
+		appsByID: map[string]*cliapi.AppSummary{
+			"app-billing-ops-v1": {
+				AppFamilyID: "fam-billing-ops",
+				AppID:       "app-billing-ops-v1",
+				Name:        "billing-ops",
+				Version:     "1.0.0",
+				Kind:        "unified_app",
+				Status:      "active",
+				Entries: []cliapi.AppEntrySummary{
+					{
+						Name:          "refundInvoice",
+						Description:   "Verify an invoice and issue a full refund.",
+						Idempotency:   "required",
+						InputOptional: &inputOptionalFalse,
+						InputSchema: map[string]any{
+							"type":     "object",
+							"required": []any{"invoiceId", "reason"},
+							"properties": map[string]any{
+								"invoiceId": map[string]any{"type": "string"},
+								"reason":    map[string]any{"type": "string"},
+								"dryRun":    map[string]any{"type": "boolean"},
+							},
+						},
+						OutputSchema: map[string]any{
+							"type":     "object",
+							"required": []any{"refundId"},
+							"properties": map[string]any{
+								"refundId": map[string]any{"type": "string"},
+							},
+						},
+					},
+				},
+			},
+		},
+		searchResults: map[string][]cliapi.Integration{
+			"svc-stripe@2026-01": {
+				{ID: "op-s1", Name: "createRefund", Method: "POST", Path: "/v1/refunds", Description: "Create a Stripe refund"},
+			},
+		},
+	}
+
+	// 1. Workspace-wide loading includes both `stripe` service and `billing-ops` Fused App.
+	targets, err := loadFinderServiceTargets(client, finderOptions{limit: finderDefaultLimit})
+	if err != nil || len(targets) != 2 {
+		t.Fatalf("loadFinderServiceTargets = (%#v, %v), want 2 targets (service + app)", targets, err)
+	}
+
+	// 2. Scoped `"billing-ops:"` returns `billing-ops:refundInvoice` with 0 SearchEndpointsPage RPCs.
+	appOnlyItems, _, err := executeFinderSearch(client, targets, "billing-ops:", finderDefaultLimit, nil)
+	if err != nil || len(appOnlyItems) != 1 || appOnlyItems[0].CallID != "billing-ops:refundInvoice" || len(client.searchCalls) != 0 {
+		t.Fatalf(`"billing-ops:" items=%#v calls=%d err=%v`, appOnlyItems, len(client.searchCalls), err)
+	}
+
+	// 3. Bare fuzzy `"refund"` returns BOTH `billing-ops:refundInvoice` and `stripe:createRefund`.
+	combinedItems, _, err := executeFinderSearch(client, targets, "refund", finderDefaultLimit, nil)
+	if err != nil || len(combinedItems) != 2 {
+		t.Fatalf(`"refund" combinedItems=%#v err=%v`, combinedItems, err)
+	}
+
+	// 4. Single-target `fused-cli find billing-ops` resolves the Fused App directly without `--registry`.
+	singleAppTargets, err := loadFinderServiceTargets(client, finderOptions{serviceSlug: "billing-ops", limit: finderDefaultLimit})
+	if err != nil || len(singleAppTargets) != 1 || !singleAppTargets[0].IsApp || singleAppTargets[0].Version != "1.0.0" {
+		t.Fatalf("single-app target = (%#v, %v)", singleAppTargets, err)
+	}
+
+	// 5. Detail pane & snippet render immediately (no "Loading parameters & schema...") and surgical sync writes `billing-ops:refundInvoice`.
+	model := newOperationFinderModel(client, targets, finderOptions{limit: finderDefaultLimit})
+	model.hasSearched = true
+	model.items = appOnlyItems
+	view := model.View()
+	for _, want := range []string{
+		"(1 workspace service, 1 Fused App)",
+		"billing-ops:refundInvoice",
+		"APP · idempotency: required",
+		"Required: invoiceId (string), reason (string)",
+		"Optional: dryRun (boolean)",
+		`const result = await fused.call("billing-ops:refundInvoice", {`,
+		`invoiceId: "",`,
+		`reason: "",`,
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("app finder view missing %q:\n%s", want, view)
+		}
+	}
+
+	workDir := t.TempDir()
+	oldwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	typesOut, desc, err := defaultFinderSyncHandler(appOnlyItems[0], nil, nil)
+	if err != nil || desc.Kind != "app" || desc.Operation != "billing-ops:refundInvoice" {
+		t.Fatalf("app surgical sync failed: out=%q desc=%+v err=%v", typesOut, desc, err)
+	}
+	syncedRaw, err := os.ReadFile(filepath.Join(workDir, defaultRuntimeTypesOutPath))
+	if err != nil || cataloggen.ValidateTypeScript(syncedRaw) != nil || !strings.Contains(string(syncedRaw), `"billing-ops:refundInvoice"`) {
+		t.Fatalf("unexpected synced app TypeScript types: err=%v content=%q", err, string(syncedRaw))
+	}
+}
+
+// TestFinderWriteTargetStaysOpenForMultipleSelections verifies that pressing Enter in --app/--grant
+// mode writes the selected operation(s) inline and keeps the finder open so users can add multiple operations.
+func TestFinderWriteTargetStaysOpenForMultipleSelections(t *testing.T) {
+	targets := []finderServiceTarget{{
+		ServiceID:   "svc-stripe",
+		ServiceSlug: "stripe",
+		Version:     "2026-09-30",
+	}}
+	model := newOperationFinderModel(nil, targets, finderOptions{
+		limit: finderDefaultLimit,
+		writeTarget: finderWriteTarget{
+			kind: finderWriteApp,
+			path: "fused/apps/payment.ts",
+		},
+	})
+	model.focus = finderFocusList
+	model.hasSearched = true
+	model.items = []finderResultItem{
+		{
+			Target:      targets[0],
+			Integration: cliapi.Integration{Name: "GetWebhookEndpoints", Method: "GET", Path: "/v1/webhook_endpoints"},
+			CallID:      "stripe:GetWebhookEndpoints",
+		},
+		{
+			Target:      targets[0],
+			Integration: cliapi.Integration{Name: "PostPaymentIntents", Method: "POST", Path: "/v1/payment_intents"},
+			CallID:      "stripe:PostPaymentIntents",
+		},
+	}
+
+	var appliedBatches [][]string
+	model.applyHandler = func(target finderWriteTarget, selections []finderSelection) (string, error) {
+		var ids []string
+		for _, sel := range selections {
+			ids = append(ids, sel.Item.CallID)
+		}
+		appliedBatches = append(appliedBatches, ids)
+		return fmt.Sprintf("Added %s to %s", strings.Join(ids, ", "), target.path), nil
+	}
+	model.syncHandler = nil
+
+	// First Enter adds GetWebhookEndpoints inline without quitting the TUI.
+	nextModel, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatalf("expected inline apply command on Enter in --app mode")
+	}
+	msg := cmd()
+	// Ensure the returned command is an apply result, not tea.QuitMsg.
+	if _, isQuit := msg.(tea.QuitMsg); isQuit {
+		t.Fatalf("expected finder to stay open after adding first operation, got tea.QuitMsg")
+	}
+	nextModel, _ = nextModel.Update(msg)
+	updated := nextModel.(operationFinderModel)
+	if len(updated.appliedCallIDs) != 1 || updated.appliedCallIDs[0] != "stripe:GetWebhookEndpoints" {
+		t.Fatalf("unexpected appliedCallIDs after first Enter: %#v", updated.appliedCallIDs)
+	}
+
+	// Move down and press Enter again to add a second operation in the same session.
+	nextModel, _ = updated.Update(tea.KeyMsg{Type: tea.KeyDown})
+	nextModel, cmd = nextModel.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatalf("expected inline apply command on second Enter in --app mode")
+	}
+	msg = cmd()
+	if _, isQuit := msg.(tea.QuitMsg); isQuit {
+		t.Fatalf("expected finder to stay open after adding second operation, got tea.QuitMsg")
+	}
+	nextModel, _ = nextModel.Update(msg)
+	updated = nextModel.(operationFinderModel)
+	if len(updated.appliedCallIDs) != 2 || updated.appliedCallIDs[1] != "stripe:PostPaymentIntents" {
+		t.Fatalf("unexpected appliedCallIDs after second Enter: %#v", updated.appliedCallIDs)
+	}
+	if len(appliedBatches) != 2 {
+		t.Fatalf("expected 2 inline apply batches, got %#v", appliedBatches)
+	}
+	view := updated.View()
+	if !strings.Contains(view, "[2 added]") || !strings.Contains(view, "[✓]") {
+		t.Fatalf("expected view to show [2 added] and [✓] checkmarks:\n%s", view)
+	}
+
+	// Esc closes cleanly while preserving all appliedCallIDs for the exit summary.
+	nextModel, escCmd := updated.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if escCmd == nil {
+		t.Fatalf("expected Esc to return tea.Quit")
+	}
+	if _, isQuit := escCmd().(tea.QuitMsg); !isQuit {
+		t.Fatalf("expected Esc command to emit tea.QuitMsg")
+	}
+	finalModel := nextModel.(operationFinderModel)
+	if len(finalModel.appliedCallIDs) != 2 {
+		t.Fatalf("expected finalModel to retain 2 appliedCallIDs on Esc, got %#v", finalModel.appliedCallIDs)
+	}
+}
+
+// mockBucketMCPFinderClient extends mockOperationFinderClient with bucket-scoped MCP catalog responses.
+type mockBucketMCPFinderClient struct {
+	*mockOperationFinderClient
+	bucketCatalogs map[string]*cliapi.MCPCatalogResponse
+	bucketCalls    []string
+}
+
+// GetBucketMCPCatalog records bucket lookups and returns the configured bucket-scoped MCP response.
+func (m *mockBucketMCPFinderClient) GetBucketMCPCatalog(serviceID, versionID, bucket string) (*cliapi.MCPCatalogResponse, error) {
+	key := serviceID + "@" + versionID + "?bucket=" + bucket
+	m.mu.Lock()
+	m.bucketCalls = append(m.bucketCalls, key)
+	resp := m.bucketCatalogs[key]
+	m.mu.Unlock()
+	return resp, nil
+}
+
+// TestExecuteFinderSearchSurfaceQualifiedMCPA2AAndBucketSync verifies surface-qualified `<slug>/mcp:<op>` and
+// `<slug>/a2a:<action>` formatting, zero cross-surface `mcp_` prefixing, surface-prefix filtering, distinct detailKeys,
+// and grant-aware bucket-synced MCP tool discovery.
+func TestExecuteFinderSearchSurfaceQualifiedMCPA2AAndBucketSync(t *testing.T) {
+	base := &mockOperationFinderClient{
+		searchResults: map[string][]cliapi.Integration{
+			"svc-gh@1.0.0": {
+				{ID: "gh-rest-1", Name: "get_me", Method: "GET", Path: "/user", Description: "REST user profile", ProviderProtocol: "rest"},
+				{ID: "gh-rest-2", Name: "get_rate_limit", Method: "GET", Path: "/rate_limit", Description: "REST rate limit", ProviderProtocol: "rest"},
+				{ID: "gh-base-mcp", Name: "stale_baseline_tool", Method: "POST", Path: "/mcp/tools/stale_baseline_tool", ResourceName: "mcp", ProviderProtocol: "mcp", OperationKind: "tool"},
+			},
+			"svc-a2a@1.0.0": {
+				{ID: "a2a-1", Name: "sendMessage", Method: "POST", Path: "/message:send", ResourceName: "a2a", ProviderProtocol: "a2a", OperationKind: "action", Description: "Send message to dispute agent"},
+				{ID: "a2a-2", Name: "getTask", Method: "GET", Path: "/tasks/{id}", ResourceName: "a2a", ProviderProtocol: "a2a", OperationKind: "action", Description: "Retrieve task"},
+			},
+		},
+	}
+	client := &mockBucketMCPFinderClient{
+		mockOperationFinderClient: base,
+		bucketCatalogs: map[string]*cliapi.MCPCatalogResponse{
+			"svc-gh@ver-gh-1?bucket=github-oauth": {
+				Source: "bucket",
+				Catalog: &cliapi.MCPCatalogSnapshot{
+					ID:         "00000000-0000-4000-8000-000000000010",
+					BucketName: "github-oauth",
+					URL:        "https://mcp.github.example/mcp",
+					Catalog: cliapi.MCPCatalog{
+						ProtocolVersion: "2025-03-26",
+						Tools: []json.RawMessage{
+							json.RawMessage(`{"name":"get_me","description":"MCP tool get_me","inputSchema":{"type":"object","required":["include_orgs"],"properties":{"include_orgs":{"type":"boolean"}}}}`),
+							json.RawMessage(`{"name":"search_repositories","description":"Search GitHub repos","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"}}}}`),
+						},
+						Prompts: []json.RawMessage{
+							json.RawMessage(`{"name":"get_me","description":"Prompt colliding with MCP tool"}`),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	targets := []finderServiceTarget{
+		{ServiceID: "svc-gh", ServiceVersionID: "ver-gh-1", ServiceSlug: "@local/github-mcp", ServiceName: "GitHub MCP", Version: "1.0.0"},
+		{ServiceID: "svc-a2a", ServiceVersionID: "ver-a2a-1", ServiceSlug: "dispute-agent", ServiceName: "Dispute Agent", Version: "1.0.0"},
+	}
+	grantCfg := &configfile.GrantConfig{
+		Name:           "multi-surface-demo",
+		DefaultBucket:  "default",
+		ServiceBuckets: map[string]string{"github-mcp": "github-oauth"},
+	}
+
+	// 1. Browsing "github-mcp:" returns primary REST ops alongside bucket-synced MCP ops (replacing stale baseline MCP) with zero mcp_ prefixing.
+	ghItems, _, err := executeFinderSearch(client, targets, "github-mcp:", 20, grantCfg)
+	if err != nil {
+		t.Fatalf("executeFinderSearch(github-mcp:) err=%v", err)
+	}
+	byCallID := make(map[string]finderResultItem, len(ghItems))
+	for _, it := range ghItems {
+		byCallID[it.CallID] = it
+	}
+	// Primary REST get_me and bucket MCP get_me must coexist cleanly with distinct detailKeys and preloaded MCP schemas.
+	if _, ok := byCallID["github-mcp:get_me"]; !ok {
+		t.Fatalf("missing primary REST github-mcp:get_me in %#v", byCallID)
+	}
+	mcpGetMe, ok := byCallID["github-mcp/mcp:get_me"]
+	if !ok || mcpGetMe.BucketMCPDetail == nil {
+		t.Fatalf("missing bucket MCP github-mcp/mcp:get_me with preloaded detail in %#v", byCallID)
+	}
+	if _, ok := byCallID["github-mcp/mcp:search_repositories"]; !ok {
+		t.Fatalf("missing bucket MCP github-mcp/mcp:search_repositories in %#v", byCallID)
+	}
+	// Prompt colliding within /mcp itself disambiguates with prompt_, while stale baseline MCP tool is dropped.
+	if _, ok := byCallID["github-mcp/mcp:prompt_get_me"]; !ok {
+		t.Fatalf("expected intra-MCP prompt disambiguation github-mcp/mcp:prompt_get_me in %#v", byCallID)
+	}
+	if _, stale := byCallID["github-mcp/mcp:stale_baseline_tool"]; stale {
+		t.Fatalf("expected bucket MCP snapshot to replace stale Registry baseline MCP tool")
+	}
+	if byCallID["github-mcp:get_me"].detailKey() == mcpGetMe.detailKey() {
+		t.Fatalf("colliding REST and MCP operations must have distinct detailKeys, got %q", mcpGetMe.detailKey())
+	}
+
+	// 2. Surface-scoped query "github-mcp/mcp:" isolates strictly to /mcp operations.
+	mcpOnly, _, err := executeFinderSearch(client, targets, "github-mcp/mcp:", 20, grantCfg)
+	if err != nil || len(mcpOnly) != 3 {
+		t.Fatalf("github-mcp/mcp: items=%#v err=%v", mcpOnly, err)
+	}
+	for _, it := range mcpOnly {
+		if !strings.HasPrefix(it.CallID, "github-mcp/mcp:") {
+			t.Fatalf("unexpected non-MCP item in github-mcp/mcp: results: %s", it.CallID)
+		}
+	}
+
+	// 3. A2A operations format as `<slug>/a2a:<action>` and filter cleanly under "dispute-agent/a2a:".
+	a2aItems, _, err := executeFinderSearch(client, targets, "dispute-agent/a2a:", 20, grantCfg)
+	if err != nil || len(a2aItems) != 2 {
+		t.Fatalf("dispute-agent/a2a: items=%#v err=%v", a2aItems, err)
+	}
+	a2aIDs := map[string]bool{a2aItems[0].CallID: true, a2aItems[1].CallID: true}
+	if !a2aIDs["dispute-agent/a2a:sendMessage"] || !a2aIDs["dispute-agent/a2a:getTask"] {
+		t.Fatalf("unexpected A2A call IDs: %#v", a2aIDs)
+	}
+
+	// 4. Surgical sync of a bucket-synced MCP tool preserves `<slug>/mcp:<tool>` in index.d.ts with Base target and MCP schema fields.
+	workDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	outPath, desc, syncErr := finderSyncHandlerWithClient(nil, mcpGetMe, mcpGetMe.BucketMCPDetail, nil)
+	if syncErr != nil || desc.Operation != "github-mcp/mcp:get_me" || desc.Target != "github-mcp" {
+		t.Fatalf("finderSyncHandlerWithClient = (%q, %#v, %v)", outPath, desc, syncErr)
+	}
+	rawTypes, err := os.ReadFile(outPath)
+	if err != nil || !strings.Contains(string(rawTypes), `"github-mcp/mcp:get_me"`) || !strings.Contains(string(rawTypes), `include_orgs`) {
+		t.Fatalf("unexpected synced bucket MCP types: err=%v content=%s", err, string(rawTypes))
 	}
 }

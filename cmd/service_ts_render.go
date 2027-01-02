@@ -69,6 +69,10 @@ func renderServiceSourceDecl(decl configfile.ServiceSourceDecl) ([]byte, error) 
 	if len(decl.Attach) > 0 {
 		props = append(props, tsPropEntry{key: "attach", val: renderServiceAttachProp(decl.Attach, 1)})
 	}
+	// Preserve authenticated remote URL discovery secret references across `service sync` re-renders.
+	if decl.Discovery != nil {
+		props = append(props, tsPropEntry{key: "discovery", val: renderServiceDiscoveryProp(decl.Discovery, 1)})
+	}
 	// Emit either concise `version` or structured `versions` depending on version count and per-version metadata.
 	versionKey, versionVal, err := renderServiceVersionProps(decl, 1, &renderImports)
 	if err != nil {
@@ -241,6 +245,20 @@ func renderServiceAttachProp(attach []configfile.ServiceSourceSurface, indent in
 	b.WriteString(pad)
 	b.WriteString("}")
 	return b.String()
+}
+
+// renderServiceDiscoveryProp formats a ServiceSourceDiscovery block deterministically for TypeScript rendering.
+func renderServiceDiscoveryProp(disc *configfile.ServiceSourceDiscovery, indent int) string {
+	fields := []tsPropEntry{{key: "secret", val: strconv.Quote(disc.Secret)}}
+	// Emit explicit bucket override only when non-empty.
+	if strings.TrimSpace(disc.Bucket) != "" {
+		fields = append(fields, tsPropEntry{key: "bucket", val: strconv.Quote(disc.Bucket)})
+	}
+	// Emit explicit discovery header name override only when non-empty.
+	if strings.TrimSpace(disc.Header) != "" {
+		fields = append(fields, tsPropEntry{key: "header", val: strconv.Quote(disc.Header)})
+	}
+	return formatTSPropBlock(fields, indent)
 }
 
 // renderServiceVersionProps emits concise `version` for a single bare version or structured `versions` otherwise.

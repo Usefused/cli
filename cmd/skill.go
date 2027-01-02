@@ -66,7 +66,7 @@ var skillSpecs = []skillSpec{
 	},
 	{
 		name:    "fused-grant",
-		summary: "Execution Grants: OIDC workload minting, team approvals, break-glass static tokens, and grant export",
+		summary: "Execution Grants: declarative TypeScript grants, OIDC workload minting, team approvals, and break-glass static tokens",
 		manifest: []string{
 			"SKILL.md",
 		},

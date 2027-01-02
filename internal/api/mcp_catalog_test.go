@@ -86,3 +86,28 @@ func TestMCPCatalogPreservesConflict(t *testing.T) {
 		t.Fatalf("calls=%d error=%v", calls, err)
 	}
 }
+
+// TestGetBucketMCPCatalogSendsBucketQueryAndDecodesSource verifies bucket-scoped catalog lookups attach ?bucket= and preserve source.
+func TestGetBucketMCPCatalogSendsBucketQueryAndDecodesSource(t *testing.T) {
+	var seenQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenQuery = r.URL.RawQuery
+		// Require GET without unexpected body payloads for bucket-scoped catalog reads.
+		if r.Method != http.MethodGet || r.URL.Path != "/workspace/services/"+mcpTestService+"/versions/"+mcpTestVersion+"/mcp-catalog" {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"source":"bucket","catalog":{"id":%q,"bucket_name":"github-oauth","url":"https://mcp.example.com","catalog":{"protocol_version":"2025-03-26","tools":[{"name":"get_me"}]}}}`, mcpTestDraft)
+	}))
+	defer server.Close()
+
+	resp, err := NewClient(server.URL, "engine-test-key").GetBucketMCPCatalog(mcpTestService, mcpTestVersion, "github-oauth")
+	// Bucket-scoped lookup must succeed and return both source="bucket" and decoded tools.
+	if err != nil || resp == nil || resp.Source != "bucket" || resp.Catalog == nil || len(resp.Catalog.Catalog.Tools) != 1 {
+		t.Fatalf("GetBucketMCPCatalog = (%#v, %v)", resp, err)
+	}
+	// Query string must pass the exact encoded bucket selector to Engine.
+	if seenQuery != "bucket=github-oauth" {
+		t.Fatalf("seenQuery = %q, want bucket=github-oauth", seenQuery)
+	}
+}

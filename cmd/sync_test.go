@@ -1167,3 +1167,89 @@ func TestSurgicalSyncScopedAndUnambiguousBareTargetResolution(t *testing.T) {
 		t.Fatalf("expected ambiguity error for bare billing:getInvoice, got %q", ambigErr)
 	}
 }
+
+// TestSurgicalSyncSurfaceQualifiedMCPAndA2AOperations proves `app sync` extracts and syncs
+// `<slug>/mcp:<tool>`, `<slug>/a2a:<action>`, and `@provider/<slug>/mcp:<tool>` calls cleanly across TS, Python, and Go.
+func TestSurgicalSyncSurfaceQualifiedMCPAndA2AOperations(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Serve bucket-synced MCP catalog for github-mcp so colliding get_me resolves its MCP schema cleanly.
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/mcp-catalog") {
+			_, _ = w.Write([]byte(`{"source":"bucket","catalog":{"id":"00000000-0000-4000-8000-000000000022","bucket_name":"default","url":"https://mcp.github.example/mcp","catalog":{"protocol_version":"2025-03-26","tools":[{"name":"get_me","description":"MCP tool get_me","inputSchema":{"type":"object","required":["include_orgs"],"properties":{"include_orgs":{"type":"boolean"}}}}]}}}`))
+			return
+		}
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode GraphQL body: %v", err)
+		}
+		switch {
+		case r.URL.Path == "/engine/graphql" && strings.Contains(body.Query, "workspaceServicePage"):
+			_, _ = w.Write([]byte(`{"data":{"workspaceServicePage":{"total":2,"data":[
+				{"service_id":"00000000-0000-4000-8000-000000000001","service_name":"GitHub MCP","service_slug":"github-mcp","version":"1.0.0","enabled_versions":[{"service_version_id":"00000000-0000-4000-8000-000000000002","version":"1.0.0","status":"active","enabled_at":"2026-01-01T00:00:00Z"}]},
+				{"service_id":"00000000-0000-4000-8000-000000000003","service_name":"Dispute Agent","service_slug":"dispute-agent","version":"1.0.0","enabled_versions":[{"service_version_id":"00000000-0000-4000-8000-000000000004","version":"1.0.0","status":"active","enabled_at":"2026-01-01T00:00:00Z"}]}
+			]}}}`))
+		case r.URL.Path == "/graphql" && strings.Contains(body.Query, "endpointByName"):
+			opName, _ := body.Variables["name"].(string)
+			svcID, _ := body.Variables["serviceId"].(string)
+			ver, _ := body.Variables["version"].(string)
+			proto := "rest"
+			if svcID == "00000000-0000-4000-8000-000000000003" {
+				proto = "a2a"
+			}
+			_, _ = w.Write([]byte(`{"data":{"endpointByName":{"id":"op-1","service_id":"` + svcID + `","name":"` + opName + `","version":"` + ver + `","method":"POST","path":"/op","provider_protocol":"` + proto + `"}}}`))
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	workDir := t.TempDir()
+	appPath := filepath.Join(workDir, "fused", "apps", "triage.ts")
+	if err := os.MkdirAll(filepath.Dir(appPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	appSrc := `import { app, useFunction } from "@fused/unified-app";
+export default app("triage", { version: "1.0.0" }, () => {
+  const run = useFunction({
+    async execute(_input, { fused }) {
+      await fused.call("github-mcp:get_me", {});
+      await fused.call("github-mcp/mcp:get_me", { include_orgs: true });
+      await fused.call("dispute-agent/a2a:sendMessage", {});
+      return { ok: true };
+    },
+  });
+  return { run };
+});
+`
+	if err := os.WriteFile(appPath, []byte(appSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := runCommandInDirOutput(t, workDir, server.URL, []string{"app", "sync", "triage", "--json"})
+	receipt := decodeRuntimeSyncReceipt(t, out)
+	if !receipt.Written || receipt.OperationCount != 3 {
+		t.Fatalf("unexpected surface-qualified app sync receipt: %#v", receipt)
+	}
+	rawTS, err := os.ReadFile(filepath.Join(workDir, defaultRuntimeTypesOutPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(rawTS)
+	// All three surface-qualified operations must be emitted cleanly with MCP input schema fields intact.
+	for _, want := range []string{`"github-mcp:get_me"`, `"github-mcp/mcp:get_me"`, `"dispute-agent/a2a:sendMessage"`, `include_orgs: boolean`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("synced index.d.ts missing %q:\n%s", want, text)
+		}
+	}
+
+	// Reject unsupported secondary surfaces (e.g. /graphql) locally without contacting Engine.
+	badSurfaceErr := runCommandInDirExpectError(t, workDir, server.URL, []string{
+		"app", "sync", "--operation", "github-mcp/graphql:get_me",
+	})
+	if !strings.Contains(badSurfaceErr, "invalid service slug") {
+		t.Fatalf("expected invalid service slug error for /graphql surface, got %q", badSurfaceErr)
+	}
+}

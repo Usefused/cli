@@ -44,7 +44,7 @@ fused-cli app apply customer-brief --json
 
 ## 3. Authorize and execute (privilege attenuation)
 
-Create an Execution Grant authorizing **only** the Fused App function plus the target credential bucket—declaratively via `fused-cli grant init` (`fused/grants/*.ts`, with optional OIDC workload trust rules `trust.github`, `trust.k8s`, `trust.gcp`, `trust.oidc`) or imperatively via `fused-cli grant create`. Do **not** grant raw downstream service operations (`hubspot:getContact`, `stripe:listInvoices`) to the caller's Grant—internal `fused.call(...)` invocations stay private to the compiled app manifest:
+Create an Execution Grant authorizing **only** the Fused App function plus the target credential bucket declaratively via `fused-cli grant init` (`fused/grants/*.ts`, with optional OIDC workload trust rules `trust.github`, `trust.k8s`, `trust.gcp`, `trust.oidc`). Do **not** grant raw downstream service operations (`hubspot:getContact`, `stripe:listInvoices`) to the caller's Grant—internal `fused.call(...)` invocations stay private to the compiled app manifest:
 
 ```bash
 fused-cli grant init brief-caller \
@@ -55,23 +55,13 @@ fused-cli grant plan brief-caller --json
 fused-cli grant apply brief-caller --json
 ```
 
-Or create it directly without a local file:
-
-```bash
-fused-cli grant create brief-caller \
-  --bucket default \
-  --allow customer-brief:summarize \
-  --allow-developer-mint \
-  --json
-```
-
 If `customer-brief` declares `ownerTeam: "team-crm"`, an active member of `team-crm` approves the Grant before tokens can be minted:
 
 ```bash
 fused-cli grant approve brief-caller --app customer-brief --reason "approved caller scope" --json
 ```
 
-Mint a short-lived local development JWT directly to stdout (no files written; pass `--static --name <label>` only when break-glass static tokens are explicitly enabled on the Grant) and call the function over HTTP:
+Mint a short-lived revocable opaque local dev token (`fused-tok-...`) directly to stdout (no files written; pass `--static --name <label>` only when break-glass static tokens are explicitly enabled on the Grant) and call the function over HTTP:
 
 ```bash
 export FUSED_TOKEN="$(fused-cli grant mint brief-caller)"
@@ -97,9 +87,16 @@ const fused = createFused({
 });
 
 const summary = await fused.call("customer-brief:summarize", { email: "jane@example.com" });
+if (summary.status === "action_required") {
+  console.log("Authorize user:", summary.actionRequired.authorizeUrl);
+} else if (summary.status === "completed") {
+  console.log(summary.output);
+}
 ```
 
-See the bundled `fused-grant` skill and [Config as code](CONFIG_AS_CODE.md) for declarative `fused/grants/*.ts`, OIDC provider registration, team approvals, and programmatic agent token narrowing (`fused.auth.mint` / `fused.tokens.createSubstitute`).
+`fused.call(...)` returns a discriminated `ExecutionReceipt` (`status: "completed" | "action_required" | "failed"`) without exposing internal `bucketId`/`grantId` to callers; operators inspect attribution and payloads via `fused-cli logs <execution-id> [--full]`. Inside a Fused App, call primary service operations as `<service>:<op>`, MCP operations as `<service>/mcp:<op>` (zero cross-surface `mcp_` prefixing), and A2A actions as `<service>/a2a:<action>`.
+
+See the bundled `fused-grant` skill and [Config as code](CONFIG_AS_CODE.md) for declarative `fused/grants/*.ts`, OIDC provider registration, team approvals, multi-replica quotas (`FUSED_TOKEN_QUOTAS`), and programmatic agent token narrowing (`fused.auth.mint` / `fused.tokens.createSubstitute`).
 
 ## 4. Inspect and deactivate versions
 

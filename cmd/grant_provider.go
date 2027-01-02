@@ -43,13 +43,13 @@ var grantProviderListCmd = &cobra.Command{
 	}),
 }
 
-var grantProviderGetCmd = &cobra.Command{
-	Use:   "get <provider-name-or-id>",
+var grantProviderShowCmd = &cobra.Command{
+	Use:   "show <provider-name-or-id>",
 	Short: "Show details for one OIDC provider",
 	Args:  cobra.ExactArgs(1),
-	RunE: WithTelemetry("cli.grant.provider.get", func(cmd *cobra.Command, args []string) error {
+	RunE: WithTelemetry("cli.grant.provider.show", func(cmd *cobra.Command, args []string) error {
 		defer resetLocalCommandFlags(cmd)
-		return runGrantProviderGet(cmd, args[0])
+		return runGrantProviderShow(cmd, args[0])
 	}),
 }
 
@@ -79,7 +79,7 @@ func registerGrantProviderCommands() {
 	grantProviderCmd.AddCommand(
 		grantProviderAddCmd,
 		grantProviderListCmd,
-		grantProviderGetCmd,
+		grantProviderShowCmd,
 		grantProviderDeleteCmd,
 		grantProviderTestCmd,
 	)
@@ -87,7 +87,7 @@ func registerGrantProviderCommands() {
 	addJSONOutputFlag(
 		grantProviderAddCmd,
 		grantProviderListCmd,
-		grantProviderGetCmd,
+		grantProviderShowCmd,
 		grantProviderDeleteCmd,
 		grantProviderTestCmd,
 	)
@@ -306,8 +306,8 @@ func runGrantProviderList(cmd *cobra.Command) error {
 	return writeOIDCProviderTable(cmd.OutOrStdout(), providers)
 }
 
-// runGrantProviderGet inspects one OIDC provider via GET /v1/oidc-providers/{id}.
-func runGrantProviderGet(cmd *cobra.Command, rawRef string) error {
+// runGrantProviderShow inspects one OIDC provider via Engine GraphQL.
+func runGrantProviderShow(cmd *cobra.Command, rawRef string) error {
 	providerRef, err := parseSafePathRefArg("provider-name-or-id", rawRef)
 	// Reject blank, nil-UUID, or path-unsafe provider references locally.
 	if err != nil {

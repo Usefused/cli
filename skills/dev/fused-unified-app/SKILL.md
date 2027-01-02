@@ -40,12 +40,12 @@ export default app("customer-brief", { version: "1.0.0" }, () => {
 });
 ```
 
-Discover workspace service operations interactively (`fused-cli service operation find`) and sync exact IDE autocomplete types for `@fused/unified-app` (`fused.call(...)`) from your app file or explicit operation IDs:
+Discover workspace service operations (primary `<service>:<op>`, MCP `<service>/mcp:<op>` with zero `mcp_` prefixing, and A2A `<service>/a2a:<action>`) and deployed Fused App functions interactively (`fused-cli find`) and sync exact IDE autocomplete types for `@fused/unified-app` (`fused.call(...)`) from your app file or explicit operation IDs:
 
 ```sh
-fused-cli service operation find
+fused-cli find
 fused-cli app sync fused/apps/customer-brief.ts
-fused-cli app sync --operation crm:getCustomer
+fused-cli app sync --operation crm:getCustomer --operation github/mcp:get_me --operation dispute-agent/a2a:sendMessage
 ```
 
 Validate, plan, and apply:
@@ -66,7 +66,7 @@ buckets, credentials, or delivery wrappers in Fused App source files.
 
 ## Authorize and execute (privilege attenuation)
 
-Create an Execution Grant (declaratively via `fused-cli grant init` / `fused/grants/*.ts` with optional OIDC workload trust rules, or imperatively via `fused-cli grant create`) granting
+Scaffold, plan, and apply an Execution Grant (`fused-cli grant init` / `fused/grants/*.ts`, with optional OIDC workload trust rules) granting
 **only** the Fused App function plus the target credential bucket. Do
 **not** grant raw downstream service operations (such as `crm:getCustomer`) to
 the caller's Grant—internal `fused.call(...)` invocations stay private to the
@@ -81,20 +81,11 @@ fused-cli grant plan brief-caller --json
 fused-cli grant apply brief-caller --json
 ```
 
-Or create it directly without a local file:
-
-```sh
-fused-cli grant create brief-caller \
-  --bucket default \
-  --allow customer-brief:summarize \
-  --allow-developer-mint \
-  --json
-```
-
 If the Fused App sets `ownerTeam: "<team-slug>"`, an active member of that
 team must approve the Grant (`fused-cli grant approve brief-caller --app
-customer-brief`) before tokens can be minted. Mint short-lived local dev JWTs
-with `fused-cli grant mint brief-caller` (or pass `--static --name <label>` only
+customer-brief`) before tokens can be minted. Mint short-lived revocable opaque
+tokens (`fused-tok-...`) for local development with
+`fused-cli grant mint brief-caller` (or pass `--static --name <label>` only
 when break-glass static tokens are explicitly enabled on the Grant).
 
 Generate typed local catalog declarations for `@fused/runtime` directly from the
@@ -107,8 +98,12 @@ fused-cli app runtime-client --out ./vendor
 ```
 
 Use `@fused/runtime` with `auth: oidc({ grant: "brief-caller" })` in production
-and local dev. See the `fused-grant` skill for declarative `fused/grants/*.ts`,
-OIDC provider setup, owning-team approvals, and programmatic agent token
+and local dev. `fused.call(...)` returns a discriminated `ExecutionReceipt`
+(`status: "completed" | "action_required" | "failed"`) without exposing internal
+`bucketId`/`grantId` to callers; operators inspect attribution and payloads via
+`fused-cli logs <execution-id> [--full]`. See the `fused-grant` skill for
+declarative `fused/grants/*.ts`, OIDC provider setup, owning-team approvals,
+multi-replica quotas (`FUSED_TOKEN_QUOTAS`), and programmatic agent token
 narrowing.
 
 ## Inspect and deactivate versions

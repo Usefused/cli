@@ -155,22 +155,21 @@ func TestRenderPythonStubDeterministicAndOptionalInputs(t *testing.T) {
 		"        operation: Literal[\"billing-ops:summarizeOpenInvoices\"],\n        input: BillingOpsSummarizeOpenInvoicesInput | None = ...,",
 		"        operation: Literal[\"crm:listContacts\"],\n        input: CrmListContactsInput | None = ...,",
 		"        *,\n        idempotency: bool = ...,\n        idempotency_key: str | None = ...,\n        selector: fused_runtime.RuntimeSelector | Mapping[str, Any] | None = ...,\n        pagination: fused_runtime.RuntimePaginationOptions | Mapping[str, Any] | None = ...,\n        wait_seconds: int | None = ...,\n        async_mode: bool = ...,\n        timeout_ms: int | None = ...,",
-		"    def execute_raw(",
+		"    def call(",
 		"    async def call(",
-		"    async def execute_raw(",
 		") -> fused_runtime.ExecutionReceipt[AcmeBillingGetInvoiceOutput]: ...",
 		") -> fused_runtime.ExecutionReceipt[BillingOpsSummarizeOpenInvoicesOutput]: ...",
 		") -> fused_runtime.ExecutionReceipt[list[str]]: ...",
 		") -> fused_runtime.ExecutionReceipt[Any]: ...",
 	}
 	for _, snippet := range expectedSnippets {
-		// Lock down key Python stub declarations, TypedDict patterns, and exact call/execute_raw parity.
+		// Lock down key Python stub declarations, TypedDict patterns, and consolidated call() signatures.
 		if !strings.Contains(first, snippet) {
 			t.Fatalf("expected Python stub to contain %q, got:\n%s", snippet, first)
 		}
 	}
-	// Verify nonexistent client keyword arguments from earlier drafts are never emitted.
-	for _, forbidden := range []string{"timeout:", "headers:", "**options:"} {
+	// Verify nonexistent client keyword arguments and removed execute_raw methods are never emitted.
+	for _, forbidden := range []string{"timeout:", "headers:", "**options:", "def execute_raw("} {
 		// Fail closed if any unsupported keyword argument drifts into generated client stubs.
 		if strings.Contains(first, forbidden) {
 			t.Fatalf("Python stub must not emit unsupported parameter %q:\n%s", forbidden, first)
@@ -348,15 +347,10 @@ func TestRenderPythonStubJSONSchemaConstructs(t *testing.T) {
 				t.Fatalf("RenderPythonStub(%s): %v", tc.name, err)
 			}
 			assertValidPythonStub(t, rendered)
-			wantReturn := ") -> " + tc.wantType + ": ..."
-			// Verify the exact Python return annotation on client call overloads.
+			wantReturn := ") -> fused_runtime.ExecutionReceipt[" + tc.wantType + "]: ..."
+			// Verify the exact typed ExecutionReceipt return annotation on consolidated client call overloads.
 			if !strings.Contains(rendered, wantReturn) {
-				t.Fatalf("expected return annotation %q in:\n%s", wantReturn, rendered)
-			}
-			wantRawReturn := ") -> fused_runtime.ExecutionReceipt[" + tc.wantType + "]: ..."
-			// Verify the matching typed ExecutionReceipt return annotation on execute_raw overloads.
-			if !strings.Contains(rendered, wantRawReturn) {
-				t.Fatalf("expected execute_raw return annotation %q in:\n%s", wantRawReturn, rendered)
+				t.Fatalf("expected call return annotation %q in:\n%s", wantReturn, rendered)
 			}
 			// Verify expected TypedDict definition when applicable.
 			if tc.wantDef != "" && !strings.Contains(rendered, tc.wantDef) {
@@ -616,8 +610,8 @@ func TestRenderPythonStubValidationAndEmptyCatalog(t *testing.T) {
 		t.Fatalf("RenderPythonStub empty: %v", err)
 	}
 	assertValidPythonStub(t, emptyStub)
-	// Empty stub must declare empty tuples, omit lone @overload decorators, and expose fallback call/execute_raw signatures.
-	if !strings.Contains(emptyStub, "CATALOG_OPERATIONS: tuple[str, ...] = ()") || !strings.Contains(emptyStub, "CATALOG_EVENTS: tuple[str, ...] = ()") || strings.Contains(emptyStub, "@overload\n") || !strings.Contains(emptyStub, "    def execute_raw(") || !strings.Contains(emptyStub, "    async def execute_raw(") {
+	// Empty stub must declare empty tuples, omit lone @overload decorators, and expose fallback call signatures.
+	if !strings.Contains(emptyStub, "CATALOG_OPERATIONS: tuple[str, ...] = ()") || !strings.Contains(emptyStub, "CATALOG_EVENTS: tuple[str, ...] = ()") || strings.Contains(emptyStub, "@overload\n") || !strings.Contains(emptyStub, "    def call(") || !strings.Contains(emptyStub, "    async def call(") || strings.Contains(emptyStub, "execute_raw") {
 		t.Fatalf("unexpected empty Python stub:\n%s", emptyStub)
 	}
 
@@ -635,6 +629,59 @@ func TestRenderPythonStubValidationAndEmptyCatalog(t *testing.T) {
 		// Every malformed or truncated stub must be rejected before atomic publication.
 		if err := ValidatePythonStub(bad); err == nil {
 			t.Fatalf("ValidatePythonStub accepted invalid payload #%d: %q", i, string(bad))
+		}
+	}
+}
+
+// TestRenderPythonStubSurfaceQualifiedOperations verifies colliding primary, `/mcp`, `/a2a`, and scoped `@provider/slug/mcp`
+// operations emit valid, distinct PEP 484 TypedDicts and Literal overloads.
+func TestRenderPythonStubSurfaceQualifiedOperations(t *testing.T) {
+	catalog := &api.CatalogResponse{
+		Operations: []api.CatalogOperationDescriptor{
+			{
+				Operation: "github-mcp:get_me",
+				Kind:      "service",
+				Target:    "github-mcp",
+			},
+			{
+				Operation: "github-mcp/mcp:get_me",
+				Kind:      "service",
+				Target:    "github-mcp",
+				InputSchema: map[string]any{
+					"type":       "object",
+					"required":   []any{"include_orgs"},
+					"properties": map[string]any{"include_orgs": map[string]any{"type": "boolean"}},
+				},
+			},
+			{
+				Operation: "@acme/billing/mcp:search_invoices",
+				Kind:      "service",
+				Target:    "@acme/billing",
+			},
+			{
+				Operation: "dispute-agent/a2a:sendMessage",
+				Kind:      "service",
+				Target:    "dispute-agent",
+			},
+		},
+	}
+
+	rendered, err := RenderPythonStub(catalog)
+	// Surface-qualified MCP and A2A operations must emit valid Python stubs cleanly.
+	if err != nil {
+		t.Fatalf("RenderPythonStub surface-qualified: %v", err)
+	}
+	assertValidPythonStub(t, rendered)
+	for _, want := range []string{
+		`Literal["github-mcp:get_me"]`,
+		`Literal["github-mcp/mcp:get_me"]`,
+		`Literal["@acme/billing/mcp:search_invoices"]`,
+		`Literal["dispute-agent/a2a:sendMessage"]`,
+		`class GithubMcpMcpGetMeInput(TypedDict):`,
+	} {
+		// Every surface-qualified operation must receive a quoted Literal overload and valid TypedDict identifier.
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered Python stub missing %q:\n%s", want, rendered)
 		}
 	}
 }

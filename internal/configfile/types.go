@@ -262,6 +262,14 @@ type GrantConfig struct {
 	OIDCBindings       []GrantOIDCBindingConfig `json:"oidc_bindings,omitempty"`
 }
 
+// ServiceSourceDiscovery configures either endpoint-only registration (Skip) or authenticated remote URL discovery during spec import.
+type ServiceSourceDiscovery struct {
+	Skip   bool   `json:"skip,omitempty"`
+	Secret string `json:"secret,omitempty"`
+	Bucket string `json:"bucket,omitempty"`
+	Header string `json:"header,omitempty"`
+}
+
 // ParsedConfig is a container for the parsed configuration.
 type ParsedConfig struct {
 	Kind           ConfigKind

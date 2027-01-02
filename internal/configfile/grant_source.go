@@ -1088,11 +1088,11 @@ func validateGrantBucketsAndScope(cfg *GrantConfig) error {
 			return fmt.Errorf("grant %q default_bucket_id must be a valid non-nil UUID", cfg.Name)
 		}
 	}
-	// Reject blank entries in allowlists and webhook event lists.
+	// Validate every allow entry against Fused's flat-catalog and surface-qualified target grammar.
 	for i, op := range cfg.Allow {
-		// Every allow entry must identify a non-empty flat-catalog operation.
-		if strings.TrimSpace(op) == "" {
-			return fmt.Errorf("grant %q allow[%d] cannot be empty", cfg.Name, i)
+		// Reject empty entries, malformed target slugs, inline version pins, or unsupported surfaces fail-closed.
+		if err := validateGrantAllowEntry(cfg.Name, i, op); err != nil {
+			return err
 		}
 	}
 	for i, ev := range cfg.Events {
@@ -1111,14 +1111,65 @@ func validateGrantBucketsAndScope(cfg *GrantConfig) error {
 			return fmt.Errorf("grant %q has unsupported transport %q: choose runtime, mcp, or webhooks", cfg.Name, tr)
 		}
 	}
-	// Reject blank keys or values in bucket override and version pin maps.
-	if err := validateNonEmptyStringMap(cfg.Name, "service_buckets", cfg.ServiceBuckets); err != nil {
+	// Bucket overrides and version pins are keyed strictly on base service targets (never surface-qualified /mcp or /a2a keys).
+	if err := validateGrantTargetKeyMap(cfg.Name, "service_buckets", cfg.ServiceBuckets, true); err != nil {
 		return err
 	}
-	if err := validateNonEmptyStringMap(cfg.Name, "webhook_buckets", cfg.WebhookBuckets); err != nil {
+	if err := validateGrantTargetKeyMap(cfg.Name, "webhook_buckets", cfg.WebhookBuckets, true); err != nil {
 		return err
 	}
-	return validateNonEmptyStringMap(cfg.Name, "version_pins", cfg.VersionPins)
+	return validateGrantTargetKeyMap(cfg.Name, "version_pins", cfg.VersionPins, false)
+}
+
+// validateGrantAllowEntry verifies one `allow` entry matches `<target>[/mcp|/a2a]:<op>` or `@<provider>/<slug>[/mcp|/a2a]:<op>` (including `:*` wildcards).
+func validateGrantAllowEntry(grantName string, index int, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	// Every allow entry must identify a non-empty flat-catalog operation.
+	if trimmed == "" {
+		return fmt.Errorf("grant %q allow[%d] cannot be empty", grantName, index)
+	}
+	target, activity, hasColon := strings.Cut(trimmed, ":")
+	// Require explicit `<target>:<operation>` delimiter with a non-empty operation/wildcard segment.
+	if !hasColon || strings.TrimSpace(activity) == "" {
+		return fmt.Errorf("grant %q allow[%d] %q must match <target>[/mcp|/a2a]:<operation>", grantName, index, raw)
+	}
+	// Validate base service/app slug and optional closed-set /mcp or /a2a surface fail-closed.
+	if _, _, _, ok := SplitOperationTarget(target); !ok {
+		return fmt.Errorf("grant %q allow[%d] %q has invalid target %q: expected <slug>[/mcp|/a2a] or @<provider>/<slug>[/mcp|/a2a]", grantName, index, raw, target)
+	}
+	return nil
+}
+
+// validateGrantTargetKeyMap ensures bucket override and version pin maps use non-empty base targets without /mcp or /a2a surface suffixes.
+func validateGrantTargetKeyMap(grantName, fieldName string, values map[string]string, allowUUIDKeys bool) error {
+	for rawKey, rawVal := range values {
+		key := strings.TrimSpace(rawKey)
+		val := strings.TrimSpace(rawVal)
+		// Reject blank map keys or values fail-closed.
+		if key == "" || val == "" {
+			return fmt.Errorf("grant %q %s must use non-empty keys and values", grantName, fieldName)
+		}
+		// Allow non-nil UUID keys on bucket override maps matching Engine's NormalizeBucketMap contract.
+		if allowUUIDKeys {
+			if parsedID, err := uuid.Parse(key); err == nil {
+				// Reject the all-zero nil UUID explicitly.
+				if parsedID == uuid.Nil {
+					return fmt.Errorf("grant %q %s key cannot be the nil UUID", grantName, fieldName)
+				}
+				continue
+			}
+		}
+		lowerKey := strings.ToLower(key)
+		// Reject surface-qualified keys (/mcp, /a2a) explicitly with an actionable message pointing to the base service slug.
+		if baseTarget, surface, hasSurface, ok := SplitOperationTarget(lowerKey); ok && hasSurface {
+			return fmt.Errorf("grant %q %s key %q must use the base service target %q without /%s", grantName, fieldName, rawKey, baseTarget, surface)
+		}
+		// Enforce canonical plain or @provider/slug base target grammar fail-closed.
+		if !ValidServiceSlug(lowerKey) {
+			return fmt.Errorf("grant %q %s key %q must be a valid base service target slug", grantName, fieldName, rawKey)
+		}
+	}
+	return nil
 }
 
 // validateGrantModesAndBounds checks binding_mode, actor_mode, TTL ordering, and positive quota ceilings.
@@ -1248,17 +1299,6 @@ func validateGrantClaimRule(rule GrantClaimRule) error {
 		return nil
 	default:
 		return fmt.Errorf("unsupported op %q: choose eq, in, contains, prefix, or exists", rule.Op)
-	}
-	return nil
-}
-
-// validateNonEmptyStringMap rejects blank keys or blank values inside Grant bucket or version-pin maps.
-func validateNonEmptyStringMap(grantName, fieldName string, values map[string]string) error {
-	for k, v := range values {
-		// Reject blank map keys or values fail-closed.
-		if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
-			return fmt.Errorf("grant %q %s must use non-empty keys and values", grantName, fieldName)
-		}
 	}
 	return nil
 }
